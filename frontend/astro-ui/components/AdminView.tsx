@@ -19,6 +19,7 @@ import {
     Key,
     Layers,
     Activity,
+    Bot,
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { sfx } from '../soundEngine';
@@ -28,7 +29,7 @@ interface Props {
     onOpenServer: (identifier: string) => void;
 }
 
-type AdminTab = 'overview' | 'users' | 'nodes' | 'servers' | 'locations' | 'nests' | 'settings';
+type AdminTab = 'overview' | 'users' | 'nodes' | 'servers' | 'locations' | 'nests' | 'bots' | 'settings';
 
 export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
     const [tab, setTab] = useState<AdminTab>('overview');
@@ -39,6 +40,12 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
     const [locations, setLocations] = useState<any[]>([]);
     const [eggs, setEggs] = useState<any[]>([]);
     const [apiKeys, setApiKeys] = useState<any[]>([]);
+    const [bots, setBots] = useState<any[]>([]);
+    const [botName, setBotName] = useState('');
+    const [botToken, setBotToken] = useState('');
+    const [botGuild, setBotGuild] = useState('');
+    const [botPrefix, setBotPrefix] = useState('!');
+    const [botPerms, setBotPerms] = useState<string[]>(['list_servers', 'server_info', 'power_control', 'create_server']);
     const [appName, setAppName] = useState('Astro Cloud');
     const [appLogo, setAppLogo] = useState('');
     const [copiedText, setCopiedText] = useState<string | null>(null);
@@ -107,7 +114,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
 
     const loadAll = async () => {
         try {
-            const [ov, us, nd, sr, st, lc, ns, ak] = await Promise.all([
+            const [ov, us, nd, sr, st, lc, ns, ak, bt] = await Promise.all([
                 apiRequest<any>('/api/admin/overview'),
                 apiRequest<any>('/api/admin/users'),
                 apiRequest<any>('/api/admin/nodes'),
@@ -116,6 +123,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                 apiRequest<any>('/api/admin/locations'),
                 apiRequest<any>('/api/admin/nests'),
                 apiRequest<any>('/api/admin/api-keys'),
+                apiRequest<any>('/api/admin/bots'),
             ]);
             setOverview(ov);
             setUsers(us.users || []);
@@ -124,6 +132,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
             setLocations(lc.locations || []);
             setEggs(ns.eggs || []);
             setApiKeys(ak.keys || []);
+            setBots(bt.bots || []);
             setAppName(st.settings?.['settings:app:name'] || 'Astro Cloud');
             setAppLogo(st.settings?.['settings:app:logo'] || '');
             if (!srvOwner && sr.users?.[0]) setSrvOwner(String(sr.users[0].id));
@@ -213,6 +222,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                     { id: 'users', label: `Users & Approvals (${pendingUsers.length})`, icon: Users },
                     { id: 'locations', label: 'Locations', icon: MapPin },
                     { id: 'nests', label: 'Nests & API Keys', icon: Layers },
+                    { id: 'bots', label: `Bot Connect (${bots.length}/10)`, icon: Bot },
                     { id: 'settings', label: 'Settings', icon: Settings },
                 ].map((t) => (
                     <button
@@ -692,6 +702,98 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                             <div key={e.id} className="ac-glass" style={{ padding: 10, borderRadius: 9, display: 'flex', justifyContent: 'space-between' }}>
                                 <span><strong>{e.name}</strong> ({e.nest_name})</span>
                                 <span className="ac-badge">{e.software_type}</span>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+
+            {/* BOT CONNECT (UP TO 10 DISCORD BOTS) */}
+            {tab === 'bots' && (
+                <div style={{ display: 'grid', gap: 16 }}>
+                    <div className="ac-card" style={{ padding: 20, display: 'grid', gap: 12 }}>
+                        <h3 className="ac-display" style={{ margin: 0, fontSize: 17 }}>
+                            Bot Connect — Host Discord Deployer Bots ({bots.length}/10)
+                        </h3>
+                        <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ac-muted)' }}>
+                            1. Go to Discord Developer Portal → New Application → Bot → Enable <strong>MESSAGE CONTENT INTENT</strong> → Copy Token.
+                            2. Paste Token below &amp; choose permissions. Users in Discord can run <code>{botPrefix}help</code>, <code>{botPrefix}servers</code>, <code>{botPrefix}info</code>, <code>{botPrefix}power</code>, <code>{botPrefix}create-server</code>!
+                        </p>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 }}>
+                            <input className="ac-input" placeholder="Bot Name (e.g. AstroDeployer)" value={botName} onChange={(e) => setBotName(e.target.value)} />
+                            <input className="ac-input" type="password" placeholder="Discord Bot Token" value={botToken} onChange={(e) => setBotToken(e.target.value)} />
+                            <input className="ac-input" placeholder="Guild ID (optional)" value={botGuild} onChange={(e) => setBotGuild(e.target.value)} />
+                            <input className="ac-input" placeholder="Prefix (!)" value={botPrefix} onChange={(e) => setBotPrefix(e.target.value)} />
+                        </div>
+                        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12.5 }}>
+                            {(['list_servers', 'server_info', 'power_control', 'create_server', 'delete_server'] as const).map((p) => (
+                                <label key={p} style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                                    <input
+                                        type="checkbox"
+                                        checked={botPerms.includes(p)}
+                                        onChange={(e) =>
+                                            setBotPerms((prev) => (e.target.checked ? [...prev, p] : prev.filter((x) => x !== p)))
+                                        }
+                                    />
+                                    {p}
+                                </label>
+                            ))}
+                        </div>
+                        <div>
+                            <button
+                                type="button"
+                                className="ac-btn ac-btn-primary"
+                                onClick={async () => {
+                                    try {
+                                        await apiRequest('/api/admin/bots', {
+                                            method: 'POST',
+                                            body: JSON.stringify({
+                                                name: botName,
+                                                token: botToken,
+                                                guild_id: botGuild || undefined,
+                                                prefix: botPrefix || '!',
+                                                permissions: botPerms,
+                                            }),
+                                        });
+                                        sfx.playBotConnect();
+                                        setBotName('');
+                                        setBotToken('');
+                                        notify('ok', 'Discord Bot created & connecting!');
+                                        void loadAll();
+                                    } catch (err: any) {
+                                        notify('err', err.message);
+                                    }
+                                }}
+                            >
+                                <Plus size={14} /> Create &amp; Host Bot
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="ac-card" style={{ padding: 20, display: 'grid', gap: 10 }}>
+                        <h3 className="ac-display" style={{ margin: 0, fontSize: 16 }}>Hosted Discord Bots</h3>
+                        {bots.map((b) => (
+                            <div key={b.id} className="ac-glass" style={{ padding: 12, borderRadius: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                                <div>
+                                    <strong>{b.name}</strong> {b.botUsername && <span style={{ color: 'var(--ac-accent-2)', fontSize: 12 }}>(@{b.botUsername})</span>}
+                                    <span className="ac-badge" style={{ marginLeft: 8, borderColor: b.liveStatus === 'online' ? '#10b981' : '#f59e0b' }}>
+                                        {b.liveStatus || b.status}
+                                    </span>
+                                    <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', marginTop: 3 }}>
+                                        Prefix: <code>{b.prefix}</code> • Perms: {(b.permissions || []).join(', ')}
+                                    </div>
+                                </div>
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                    <button type="button" className="ac-btn ac-btn-success" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}/start`, { method: 'POST' }); sfx.playBotConnect(); void loadAll(); }}>
+                                        <Play size={13} />
+                                    </button>
+                                    <button type="button" className="ac-btn" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}/stop`, { method: 'POST' }); void loadAll(); }}>
+                                        <Pause size={13} />
+                                    </button>
+                                    <button type="button" className="ac-btn ac-btn-danger" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}`, { method: 'DELETE' }); void loadAll(); }}>
+                                        <Trash2 size={13} />
+                                    </button>
+                                </div>
                             </div>
                         ))}
                     </div>

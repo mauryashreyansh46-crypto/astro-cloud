@@ -10,6 +10,7 @@ import { formatApiError, getRequestHost, isHttpsRequest, requireAdmin } from '..
 import { buildNodeBaseUrl, callRemoteNode, isRemoteNode } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { logActivity } from '../services/activityService';
+import { botManager } from '../services/botManager';
 
 export const nodeAgentRouter = Router();
 
@@ -622,6 +623,63 @@ router.post('/api-keys', async (req: Request, res: Response) => {
 
 router.delete('/api-keys/:id', async (req: Request, res: Response) => {
     await db.execute('DELETE FROM api_keys WHERE id = ? AND key_type = 2', [req.params.id]);
+    res.json({ ok: true });
+});
+
+// =========================================================================
+// Bot Connect (Host up to 10 Discord Deployer/Management Bots)
+// =========================================================================
+
+router.get('/bots', async (_req: Request, res: Response) => {
+    const rows = await db.query<any>('SELECT id, name, guild_id, prefix, permissions, status, created_at FROM discord_bots ORDER BY id DESC');
+    const bots = rows.map((r) => {
+        let perms: string[] = [];
+        try { perms = JSON.parse(r.permissions || '[]'); } catch {}
+        const live = botManager.getLiveStatus(r.id);
+        return { ...r, permissions: perms, liveStatus: live.status, botUsername: live.username, lastError: live.lastError };
+    });
+    res.json({ bots, maxBots: 10 });
+});
+
+router.post('/bots', async (req: Request, res: Response) => {
+    const cnt = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM discord_bots');
+    if (Number(cnt?.cnt || 0) >= 10) {
+        res.status(400).json(formatApiError(400, 'LimitExceeded', 'Maximum 10 Discord bots allowed per panel.'));
+        return;
+    }
+    const { name, token, guild_id, prefix, permissions } = req.body || {};
+    if (!name || !token) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Bot name and Discord Bot Token are required.'));
+        return;
+    }
+    const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : ['list_servers', 'server_info']);
+    const ins = await db.execute(
+        'INSERT INTO discord_bots (name, token, guild_id, prefix, permissions, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [String(name).trim(), String(token).trim(), guild_id ? String(guild_id).trim() : null, String(prefix || '!').trim(), permsJson, 'offline', req.user!.id]
+    );
+    void botManager.startBot(ins.insertId).catch(() => {});
+    res.status(201).json({ ok: true, id: ins.insertId });
+});
+
+router.put('/bots/:id/permissions', async (req: Request, res: Response) => {
+    const perms = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
+    await db.execute('UPDATE discord_bots SET permissions = ? WHERE id = ?', [JSON.stringify(perms), req.params.id]);
+    res.json({ ok: true });
+});
+
+router.post('/bots/:id/start', async (req: Request, res: Response) => {
+    await botManager.startBot(Number(req.params.id));
+    res.json({ ok: true });
+});
+
+router.post('/bots/:id/stop', async (req: Request, res: Response) => {
+    await botManager.stopBot(Number(req.params.id));
+    res.json({ ok: true });
+});
+
+router.delete('/bots/:id', async (req: Request, res: Response) => {
+    await botManager.stopBot(Number(req.params.id));
+    await db.execute('DELETE FROM discord_bots WHERE id = ?', [req.params.id]);
     res.json({ ok: true });
 });
 

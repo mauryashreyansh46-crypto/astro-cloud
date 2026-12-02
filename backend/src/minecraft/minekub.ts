@@ -1,3 +1,4 @@
+import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db } from '../database/connection';
@@ -11,11 +12,31 @@ export interface MinekubeStatus {
     jarFile: string | null;
     endpoint: string | null;
     customName: string | null;
+    customDomain: string | null;
+    cfTunnelHostname: string | null;
+    cfTunnelActive: boolean;
     configExists: boolean;
     platform: string;
 }
 
 const detectedEndpoints = new Map<string, string>();
+const cfTunnelProcs = new Map<string, ChildProcess>();
+
+function ensureSecureProfileDisabled(serverDir: string): void {
+    const propsPath = path.join(serverDir, 'server.properties');
+    try {
+        if (!fs.existsSync(propsPath)) return;
+        let raw = fs.readFileSync(propsPath, 'utf8');
+        if (/^enforce-secure-profile=/m.test(raw)) {
+            raw = raw.replace(/^enforce-secure-profile=.*$/m, 'enforce-secure-profile=false');
+        } else {
+            raw += '\nenforce-secure-profile=false\n';
+        }
+        fs.writeFileSync(propsPath, raw);
+    } catch {
+        // ignore
+    }
+}
 
 export function ingestMinekubeLogLine(serverUuid: string, rawLine: string): string | null {
     const line = rawLine.replace(/\u001b\[[0-9;]*m/g, '').trim();
@@ -60,7 +81,15 @@ function readCustomEndpointName(serverDir: string): string | null {
     }
 }
 
-export function getMinekubeStatus(serverUuid: string, serverDir: string, softwareType = 'paper', dbEndpoint?: string | null, dbEnabled?: number): MinekubeStatus {
+export function getMinekubeStatus(
+    serverUuid: string,
+    serverDir: string,
+    softwareType = 'paper',
+    dbEndpoint?: string | null,
+    dbEnabled?: number,
+    customDomain?: string | null,
+    cfTunnelHostname?: string | null
+): MinekubeStatus {
     const jarFile = findMinekubeJar(serverDir);
     const customName = readCustomEndpointName(serverDir);
     const configExists = fs.existsSync(path.join(serverDir, 'plugins', 'connect', 'config.yml'));
@@ -71,9 +100,78 @@ export function getMinekubeStatus(serverUuid: string, serverDir: string, softwar
         jarFile,
         endpoint: liveEndpoint,
         customName,
+        customDomain: customDomain || null,
+        cfTunnelHostname: cfTunnelHostname || null,
+        cfTunnelActive: cfTunnelProcs.has(serverUuid),
         configExists,
         platform: softwareType,
     };
+}
+
+export async function ensureMinekubeAutoInstalled(
+    serverUuid: string,
+    serverDir: string,
+    softwareType = 'paper',
+    onLog?: (line: string) => void
+): Promise<void> {
+    const sw = softwareType.toLowerCase();
+    if (!['paper', 'purpur', 'folia', 'spigot', 'velocity', 'bungeecord'].includes(sw)) {
+        return;
+    }
+    if (findMinekubeJar(serverDir)) {
+        ensureSecureProfileDisabled(serverDir);
+        return;
+    }
+    try {
+        onLog?.('[Astro Cloud] Auto-installing Minekube Connect for instant public IP...');
+        const res = await installMinekubeConnect(serverUuid, serverDir, sw);
+        onLog?.(`[Astro Cloud] Minekube Connect ready (${res.jarFile}). Public IP will appear in console shortly!`);
+    } catch (err) {
+        onLog?.(`[Astro Cloud] Minekube auto-install skipped: ${(err as Error).message}`);
+    }
+}
+
+export async function saveCustomDomain(serverUuid: string, customDomain: string): Promise<void> {
+    const clean = customDomain.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    await db.execute('UPDATE servers SET custom_domain = ? WHERE uuid = ?', [clean || null, serverUuid]);
+}
+
+export async function startServerCfTunnel(serverUuid: string, token: string, hostname: string): Promise<{ active: boolean; hostname: string }> {
+    const existing = cfTunnelProcs.get(serverUuid);
+    if (existing) {
+        try { existing.kill('SIGTERM'); } catch {}
+        cfTunnelProcs.delete(serverUuid);
+    }
+    const cleanHost = hostname.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    await db.execute('UPDATE servers SET cf_tunnel_token = ?, cf_tunnel_hostname = ? WHERE uuid = ?', [
+        token.trim(),
+        cleanHost || null,
+        serverUuid,
+    ]);
+    if (!token.trim()) {
+        return { active: false, hostname: cleanHost };
+    }
+    const cfBin = fs.existsSync(path.resolve(process.cwd(), 'runtime/bin/cloudflared'))
+        ? path.resolve(process.cwd(), 'runtime/bin/cloudflared')
+        : 'cloudflared';
+    const child = spawn(cfBin, ['tunnel', '--no-autoupdate', 'run', '--token', token.trim()], {
+        stdio: 'ignore',
+        detached: false,
+    });
+    child.on('exit', () => {
+        cfTunnelProcs.delete(serverUuid);
+    });
+    cfTunnelProcs.set(serverUuid, child);
+    return { active: true, hostname: cleanHost };
+}
+
+export async function stopServerCfTunnel(serverUuid: string): Promise<void> {
+    const existing = cfTunnelProcs.get(serverUuid);
+    if (existing) {
+        try { existing.kill('SIGTERM'); } catch {}
+        cfTunnelProcs.delete(serverUuid);
+    }
+    await db.execute('UPDATE servers SET cf_tunnel_token = NULL WHERE uuid = ?', [serverUuid]);
 }
 
 export async function installMinekubeConnect(
@@ -146,6 +244,7 @@ export async function installMinekubeConnect(
         endpointHint,
         serverUuid,
     ]);
+    ensureSecureProfileDisabled(serverDir);
 
     return { jarFile: destName, endpointHint };
 }

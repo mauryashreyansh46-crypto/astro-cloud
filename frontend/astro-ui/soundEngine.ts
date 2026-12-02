@@ -142,6 +142,17 @@ class AstroSoundEngine {
     playPlayerAction(): void {
         this.tone(740, 0.09, 'sine', 0.09, 0, 1120);
     }
+
+    playCopyIp(): void {
+        this.tone(880, 0.07, 'sine', 0.09, 0, 1320);
+        this.tone(1320, 0.10, 'triangle', 0.08, 0.05);
+    }
+
+    playBotConnect(): void {
+        this.tone(523.25, 0.12, 'triangle', 0.10, 0);
+        this.tone(659.25, 0.12, 'triangle', 0.10, 0.08);
+        this.tone(1046.5, 0.22, 'sine', 0.11, 0.16);
+    }
 }
 
 export const sfx = new AstroSoundEngine();

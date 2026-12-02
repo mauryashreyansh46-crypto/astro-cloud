@@ -68,7 +68,7 @@ router.get('/auth/status', async (_req: Request, res: Response) => {
         siteLogo: map.get('settings:app:logo') || '',
         appVersion: config.appVersion,
         registrationEnabled: true,
-        approvalRequired: true,
+        approvalRequired: false,
         hasUsers: Number(totalUsers?.cnt || 0) > 0,
     });
 });
@@ -120,10 +120,12 @@ router.post('/auth/register', authLimiter, async (req: Request, res: Response) =
     const result = await db.execute(
         `INSERT INTO users (
             uuid, username, email, name_first, name_last, password, language,
-            root_admin, gravatar, account_status, theme_preference, sfx_enabled, sfx_volume
-        ) VALUES (?, ?, ?, ?, ?, ?, 'en', 0, 1, 'pending', ?, 1, 0.65)`,
+            root_admin, gravatar, account_status, approved_at, theme_preference, sfx_enabled, sfx_volume
+        ) VALUES (?, ?, ?, ?, ?, ?, 'en', 0, 1, 'approved', CURRENT_TIMESTAMP, ?, 1, 0.65)`,
         [crypto.randomUUID(), username, email, firstName, lastName, hash, themePreference]
     );
+
+    await createSessionForUser(req, res, result.insertId);
 
     await logActivity({
         event: 'auth:register',
@@ -131,16 +133,16 @@ router.post('/auth/register', authLimiter, async (req: Request, res: Response) =
         actorId: result.insertId,
         subjectType: 'user',
         subjectId: result.insertId,
-        properties: { username, email, account_status: 'pending' },
+        properties: { username, email, account_status: 'approved' },
     });
 
     res.status(201).json({
         data: {
-            complete: false,
-            pending_approval: true,
+            complete: true,
+            intended: '/',
             username,
             email,
-            message: 'Account registered! Waiting for Admin approval before you can sign in.',
+            message: 'Account created! Signing you in...',
         },
     });
 });

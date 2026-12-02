@@ -4,7 +4,7 @@ import path from 'node:path';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { ensureJavaRuntime } from '../minecraft/java';
-import { ingestMinekubeLogLine } from '../minecraft/minekub';
+import { ensureMinekubeAutoInstalled, ingestMinekubeLogLine } from '../minecraft/minekub';
 import { playerManager } from '../minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
 import { logger } from '../utils/logger';
@@ -504,6 +504,10 @@ class ServerProcessManager {
         managed.stopRequested = false;
         managed.startedAt = Date.now();
         this.emit(server.uuid, 'status', 'starting');
+
+        await ensureMinekubeAutoInstalled(server.uuid, serverDir, server.software_type || 'paper', (line) => {
+            this.appendLog(server.uuid, managed, line, 'daemon message');
+        });
         this.appendLog(
             server.uuid,
             managed,

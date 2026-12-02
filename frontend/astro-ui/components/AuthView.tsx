@@ -147,8 +147,14 @@ export const AuthView: React.FC<Props> = ({
                 }),
             });
             sfx.playRegister();
-            setNotice(res?.data?.message || 'Registered! Waiting for Admin approval.');
-            setMode('pending');
+            if (res?.data?.complete) {
+                setTimeout(() => {
+                    window.location.href = res.data.intended || '/';
+                }, 320);
+            } else {
+                setNotice(res?.data?.message || 'Registered!');
+                setMode('pending');
+            }
         } catch (err: any) {
             sfx.playError();
             setError(err.message || 'Registration failed');
@@ -469,7 +475,7 @@ export const AuthView: React.FC<Props> = ({
                                     Create Account
                                 </h2>
                                 <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ac-muted)' }}>
-                                    New registrations require Admin approval before login access.
+                                    Instant access — register and launch your servers right away.
                                 </p>
                             </div>
 

@@ -16,7 +16,7 @@ import { db } from '../database/connection';
 import * as fileManager from '../files/fileManager';
 import { PathTraversalError } from '../files/pathSafety';
 import { formatApiError, getRequestHost, isHttpsRequest, requireAuth, requireServerAccess, sha256Hex } from '../middleware/auth';
-import { getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect } from '../minecraft/minekub';
+import { getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect, saveCustomDomain, startServerCfTunnel, stopServerCfTunnel } from '../minecraft/minekub';
 import { installModrinthProject, searchModrinthProjects } from '../minecraft/modrinth';
 import { playerManager } from '../minecraft/playerManager';
 import { fetchVersionsForSoftware, installMinecraftServer, SOFTWARE_DEFINITIONS, SupportedSoftware } from '../minecraft/software';
@@ -1748,7 +1748,35 @@ router.get('/servers/:server/minekube', requireServerAccess(), async (req: Reque
         }
     }
     const serverDir = processManager.getServerDir(server.uuid);
-    res.json(getMinekubeStatus(server.uuid, serverDir, sw, server.minekub_endpoint, server.minekub_enabled));
+    res.json(
+        getMinekubeStatus(
+            server.uuid,
+            serverDir,
+            sw,
+            server.minekub_endpoint,
+            server.minekub_enabled,
+            server.custom_domain,
+            server.cf_tunnel_hostname
+        )
+    );
+});
+
+router.post('/servers/:server/minekube/custom-domain', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const customDomain = String(req.body?.customDomain || '').trim();
+    await saveCustomDomain(req.server!.uuid, customDomain);
+    res.json({ ok: true, customDomain });
+});
+
+router.post('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const token = String(req.body?.token || '').trim();
+    const hostname = String(req.body?.hostname || '').trim();
+    const out = await startServerCfTunnel(req.server!.uuid, token, hostname);
+    res.json({ ok: true, ...out });
+});
+
+router.delete('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    await stopServerCfTunnel(req.server!.uuid);
+    res.status(204).end();
 });
 
 router.post('/servers/:server/minekube', requireServerAccess('file.create'), async (req: Request, res: Response) => {

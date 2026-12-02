@@ -16,6 +16,7 @@ import { runSeeders } from './backend/src/database/seed';
 import { attachSessionUser, csrfProtection } from './backend/src/middleware/auth';
 import { processManager } from './backend/src/processes/ServerProcessManager';
 import { startScheduler, stopScheduler } from './backend/src/scheduler/schedulerEngine';
+import { botManager } from './backend/src/services/botManager';
 import { logger } from './backend/src/utils/logger';
 import { attachWebSocketServer } from './backend/src/websocket/wsServer';
 
@@ -86,6 +87,7 @@ async function bootstrap() {
 
     processManager.startMonitor();
     startScheduler();
+    void botManager.bootAllSavedBots();
 
     httpServer.listen(config.port, '0.0.0.0', () => {
         logger.info(`Astro Cloud Panel listening on http://0.0.0.0:${config.port}`, {

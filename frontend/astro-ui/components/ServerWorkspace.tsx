@@ -87,11 +87,14 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
     const [selectedVer, setSelectedVer] = useState('latest');
     const [swInstalling, setSwInstalling] = useState(false);
 
-    // Minekube
+    // Minekube & Custom IP
     const [minekube, setMinekube] = useState<any>(null);
     const [mkEndpoint, setMkEndpoint] = useState('');
     const [mkBusy, setMkBusy] = useState(false);
-    const [copiedAddr, setCopiedAddr] = useState(false);
+    const [customDomain, setCustomDomain] = useState('');
+    const [cfToken, setCfToken] = useState('');
+    const [cfHost, setCfHost] = useState('');
+    const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
 
     // Modrinth Plugins
     const [pluginQuery, setPluginQuery] = useState('');
@@ -141,6 +144,8 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
             const mk = await apiRequest<any>(`/api/client/servers/${identifier}/minekube`);
             setMinekube(mk);
             if (mk.customName) setMkEndpoint(mk.customName);
+            if (mk.customDomain) setCustomDomain(mk.customDomain);
+            if (mk.cfTunnelHostname) setCfHost(mk.cfTunnelHostname);
         } catch {
             // ignore
         }
@@ -433,16 +438,35 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                     className="ac-btn ac-btn-primary"
                                     style={{ padding: '3px 10px', fontSize: 11.5 }}
                                     onClick={() => {
-                                        sfx.playClick();
+                                        sfx.playCopyIp();
                                         navigator.clipboard?.writeText(minekube.endpoint);
-                                        setCopiedAddr(true);
-                                        setTimeout(() => setCopiedAddr(false), 1600);
+                                        setCopiedAddr('mk');
+                                        setTimeout(() => setCopiedAddr(null), 1600);
                                     }}
                                     title="Click to copy Minekube Public IP"
                                 >
                                     <Globe size={12} />
                                     <span>{minekube.endpoint}</span>
-                                    {copiedAddr ? <Check size={12} /> : <Copy size={12} />}
+                                    {copiedAddr === 'mk' ? <Check size={12} /> : <Copy size={12} />}
+                                </button>
+                            )}
+                            {(minekube?.customDomain || minekube?.cfTunnelHostname) && (
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-success"
+                                    style={{ padding: '3px 10px', fontSize: 11.5 }}
+                                    onClick={() => {
+                                        const dom = minekube.customDomain || minekube.cfTunnelHostname;
+                                        sfx.playCopyIp();
+                                        navigator.clipboard?.writeText(dom);
+                                        setCopiedAddr('custom');
+                                        setTimeout(() => setCopiedAddr(null), 1600);
+                                    }}
+                                    title="Click to copy Custom Domain IP"
+                                >
+                                    <Sparkles size={12} />
+                                    <span>{minekube.customDomain || minekube.cfTunnelHostname}</span>
+                                    {copiedAddr === 'custom' ? <Check size={12} /> : <Copy size={12} />}
                                 </button>
                             )}
                         </div>
@@ -908,14 +932,14 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 type="button"
                                 className="ac-btn ac-btn-primary"
                                 onClick={() => {
-                                    sfx.playClick();
+                                    sfx.playCopyIp();
                                     navigator.clipboard?.writeText(minekube.endpoint);
-                                    setCopiedAddr(true);
-                                    setTimeout(() => setCopiedAddr(false), 1600);
+                                    setCopiedAddr('mk-tab');
+                                    setTimeout(() => setCopiedAddr(null), 1600);
                                 }}
                             >
-                                {copiedAddr ? <Check size={14} /> : <Copy size={14} />}
-                                {copiedAddr ? 'Copied!' : 'Copy IP'}
+                                {copiedAddr === 'mk-tab' ? <Check size={14} /> : <Copy size={14} />}
+                                {copiedAddr === 'mk-tab' ? 'Copied!' : 'Copy IP'}
                             </button>
                         </div>
                     )}
@@ -967,6 +991,100 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 <Trash2 size={14} /> Remove
                             </button>
                         )}
+                    </div>
+
+                    {/* Custom IP Section A: Free Cloudflare Domain (No ZeroTrust / No Tunnel) */}
+                    <div className="ac-glass" style={{ padding: 16, borderRadius: 12, display: 'grid', gap: 10, marginTop: 8 }}>
+                        <div style={{ fontWeight: 700, fontSize: 14 }}>
+                            1. Custom Domain (Free Cloudflare Domain — No ZeroTrust Needed)
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
+                            If you have a free domain in Cloudflare (without ZeroTrust), enter it below and add a{' '}
+                            <code className="ac-mono">CNAME</code> record pointing to{' '}
+                            <code className="ac-mono" style={{ color: 'var(--ac-accent-2)' }}>
+                                {minekube?.endpoint || 'your-server.play.minekube.net'}
+                            </code>{' '}
+                            (DNS Only / Grey Cloud).
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <input
+                                className="ac-input"
+                                style={{ flex: '1 1 240px' }}
+                                placeholder="play.yourdomain.com"
+                                value={customDomain}
+                                onChange={(e) => setCustomDomain(e.target.value)}
+                            />
+                            <button
+                                type="button"
+                                className="ac-btn ac-btn-primary"
+                                onClick={async () => {
+                                    await apiRequest(`/api/client/servers/${identifier}/minekube/custom-domain`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ customDomain }),
+                                    });
+                                    notify('ok', 'Custom Domain saved! Shown in Console header.');
+                                    void loadMinekube();
+                                }}
+                            >
+                                Save Custom Domain
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Custom IP Section B: Cloudflare ZeroTrust Tunnel (With Token) */}
+                    <div className="ac-glass" style={{ padding: 16, borderRadius: 12, display: 'grid', gap: 10 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span style={{ fontWeight: 700, fontSize: 14 }}>
+                                2. Custom IP via Cloudflare ZeroTrust Tunnel (With Token)
+                            </span>
+                            <span className="ac-badge" style={{ borderColor: minekube?.cfTunnelActive ? '#10b981' : undefined }}>
+                                {minekube?.cfTunnelActive ? 'TUNNEL ACTIVE' : 'INACTIVE'}
+                            </span>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+                            <input
+                                className="ac-input"
+                                placeholder="ZeroTrust Hostname (e.g. mc.yourdomain.com)"
+                                value={cfHost}
+                                onChange={(e) => setCfHost(e.target.value)}
+                            />
+                            <input
+                                className="ac-input"
+                                type="password"
+                                placeholder="Cloudflare Tunnel Token (eyJh...)"
+                                value={cfToken}
+                                onChange={(e) => setCfToken(e.target.value)}
+                            />
+                        </div>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                            <button
+                                type="button"
+                                className="ac-btn ac-btn-primary"
+                                onClick={async () => {
+                                    await apiRequest(`/api/client/servers/${identifier}/minekube/cf-tunnel`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ token: cfToken, hostname: cfHost }),
+                                    });
+                                    notify('ok', 'Cloudflare ZeroTrust Tunnel started!');
+                                    void loadMinekube();
+                                }}
+                            >
+                                Start ZeroTrust Tunnel
+                            </button>
+                            {minekube?.cfTunnelActive && (
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-danger"
+                                    onClick={async () => {
+                                        await apiRequest(`/api/client/servers/${identifier}/minekube/cf-tunnel`, { method: 'DELETE' });
+                                        notify('ok', 'ZeroTrust Tunnel stopped.');
+                                        void loadMinekube();
+                                    }}
+                                >
+                                    Stop Tunnel
+                                </button>
+                            )}
+                        </div>
                     </div>
                 </div>
             )}
