@@ -311,14 +311,14 @@ ensure_node_runtime() {
 
     detect_os
     local target_dir="${APP_DIR}/runtime/node"
-    local tarball="node-v${PINNED_NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+    local tarball="node-v${PINNED_NODE_VERSION}-linux-${NODE_ARCH}.tar.gz"
     local url="https://nodejs.org/dist/v${PINNED_NODE_VERSION}/${tarball}"
     local tmp_tar="/tmp/${tarball}"
 
     log "Node.js >= 22 not found. Installing Node.js v${PINNED_NODE_VERSION} LTS..."
     curl -fsSL "$url" -o "$tmp_tar"
     mkdir -p "$target_dir"
-    tar -xJf "$tmp_tar" -C "$target_dir" --strip-components=1
+    tar -xzf "$tmp_tar" -C "$target_dir" --strip-components=1
     rm -f "$tmp_tar"
 
     # Expose globally if /usr/local/bin is writable or sudo is available and system lacks node
@@ -902,8 +902,12 @@ start_cloudflare_pm2_quick() {
     target_url="${target_url:-http://127.0.0.1:${panel_port}}"
 
     local pm2_bin cf_bin
-    pm2_bin="$(find_pm2_bin)"
-    cf_bin="$(find_cloudflared_bin)"
+    pm2_bin="$(find_pm2_bin 2>/dev/null || true)"
+    cf_bin="$(find_cloudflared_bin 2>/dev/null || true)"
+    if [[ -z "$pm2_bin" || -z "$cf_bin" ]]; then
+        err "PM2 or cloudflared binary not found. Please run [1] Panel Install first."
+        return 1
+    fi
 
     step "Starting Cloudflare Quick Tunnel under PM2 (${CF_PM2_APP_NAME})..."
     "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
@@ -1056,8 +1060,12 @@ start_cloudflare_pm2_token() {
     ok "Cloudflare token detected (${tok_len} chars, ${tok_preview})."
 
     local pm2_bin cf_bin
-    pm2_bin="$(find_pm2_bin)"
-    cf_bin="$(find_cloudflared_bin)"
+    pm2_bin="$(find_pm2_bin 2>/dev/null || true)"
+    cf_bin="$(find_cloudflared_bin 2>/dev/null || true)"
+    if [[ -z "$pm2_bin" || -z "$cf_bin" ]]; then
+        err "PM2 or cloudflared binary not found. Please run [1] Panel Install first."
+        return 1
+    fi
 
     step "Starting Named Cloudflare Tunnel under PM2 (${CF_PM2_APP_NAME})..."
     "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
@@ -1259,8 +1267,8 @@ render_main_menu() {
 action_node_connect() {
     print_section_header "6) ASTRO-NODE CONNECT (EXTRA VPS AGENT)"
     ensure_base_tools || return 1
-    ensure_node_22 || return 1
-    ensure_java_25 || return 1
+    ensure_node_runtime || return 1
+    ensure_java_runtime || return 1
     ensure_pm2 || return 1
 
     cd "${APP_DIR}"
