@@ -384,8 +384,17 @@ router.post('/servers', async (req: Request, res: Response) => {
         allocation_id,
         egg_id,
         memory,
+        swap,
         disk,
+        io,
         cpu,
+        database_limit,
+        allocation_limit,
+        backup_limit,
+        image,
+        startup,
+        skip_scripts,
+        start_on_completion,
         minecraft_version,
         description,
     } = req.body || {};
@@ -409,7 +418,7 @@ router.post('/servers', async (req: Request, res: Response) => {
     }
 
     if (!alloc) {
-        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'No free allocation available on selected node.'));
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'No free allocation available on selected node. Add allocations in Nodes tab first.'));
         return;
     }
 
@@ -422,28 +431,36 @@ router.post('/servers', async (req: Request, res: Response) => {
     const uuid = crypto.randomUUID();
     const uuidShort = uuid.split('-')[0];
     const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [alloc.node_id]);
+    const skipScripts = skip_scripts ? 1 : 0;
 
     const resIns = await db.execute(
         `INSERT INTO servers (
             uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id,
             memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id,
             startup, image, allocation_limit, database_limit, backup_limit, installed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 500, ?, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
         [
             uuid,
             uuidShort,
             alloc.node_id,
             String(name).trim(),
             String(description || '').trim(),
-            isRemoteNode(node) ? null : 'installing',
+            skipScripts || isRemoteNode(node) ? null : 'installing',
+            skipScripts,
             Number(owner_id),
             Math.max(0, Number(memory ?? 2048)),
+            Math.max(0, Number(swap ?? 0)),
             Math.max(0, Number(disk ?? 10240)),
+            Math.max(10, Math.min(1000, Number(io ?? 500))),
             Math.max(0, Number(cpu ?? 0)),
             alloc.id,
             egg.nest_id,
             egg.id,
-            egg.startup,
+            String(startup || egg.startup),
+            String(image || 'java:auto'),
+            Math.max(0, Number(allocation_limit ?? 2)),
+            Math.max(0, Number(database_limit ?? 0)),
+            Math.max(0, Number(backup_limit ?? 5)),
         ]
     );
     const serverId = resIns.insertId;
@@ -463,20 +480,27 @@ router.post('/servers', async (req: Request, res: Response) => {
     }
 
     if (isRemoteNode(node)) {
-        try {
-            await callRemoteNode(node, 'POST', `/agent/servers/${uuid}/software`, {
+        if (!skipScripts) {
+            callRemoteNode(node, 'POST', `/agent/servers/${uuid}/software`, {
                 software: egg.software_type || 'paper',
                 mcVersion: minecraft_version || 'latest',
                 jarFile: 'server.jar',
                 port: alloc.port,
                 name: String(name).trim(),
-            });
-        } catch {
-            // Remote node will install on first start if currently unreachable
+            }).catch(() => {});
         }
     } else {
         fs.mkdirSync(path.join(config.paths.serversDir, uuid), { recursive: true });
-        processManager.installServer(serverId).catch(() => {});
+        if (!skipScripts) {
+            processManager
+                .installServer(serverId)
+                .then(async () => {
+                    if (start_on_completion) {
+                        await processManager.startServer(serverId).catch(() => {});
+                    }
+                })
+                .catch(() => {});
+        }
     }
 
     res.status(201).json({ ok: true, id: serverId, uuid });
@@ -537,6 +561,62 @@ router.put('/settings', async (req: Request, res: Response) => {
     } else {
         await db.execute('INSERT INTO settings (`key`, value) VALUES (?, ?)', ['settings:app:name', appName]);
     }
+    res.json({ ok: true });
+});
+
+router.delete('/allocations/:id', async (req: Request, res: Response) => {
+    await db.execute('DELETE FROM allocations WHERE id = ? AND server_id IS NULL', [req.params.id]);
+    res.json({ ok: true });
+});
+
+router.get('/locations', async (_req: Request, res: Response) => {
+    const locations = await db.query<any>(
+        `SELECT l.*, (SELECT COUNT(*) FROM nodes n WHERE n.location_id = l.id) AS nodes_count
+         FROM locations l ORDER BY l.id ASC`
+    );
+    res.json({ locations });
+});
+
+router.post('/locations', async (req: Request, res: Response) => {
+    const short = String(req.body?.short || '').trim();
+    const long = String(req.body?.long || '').trim();
+    if (!short || !long) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Short code and description are required.'));
+        return;
+    }
+    await db.execute('INSERT INTO locations (short, `long`) VALUES (?, ?)', [short, long]);
+    res.status(201).json({ ok: true });
+});
+
+router.get('/nests', async (_req: Request, res: Response) => {
+    const eggs = await db.query<any>(
+        'SELECT e.*, n.name AS nest_name FROM eggs e JOIN nests n ON n.id = e.nest_id ORDER BY n.id ASC, e.id ASC'
+    );
+    res.json({ eggs });
+});
+
+router.get('/api-keys', async (_req: Request, res: Response) => {
+    const keys = await db.query<any>('SELECT id, identifier, memo, created_at FROM api_keys WHERE key_type = 2 ORDER BY id DESC');
+    res.json({ keys });
+});
+
+router.post('/api-keys', async (req: Request, res: Response) => {
+    const memo = String(req.body?.memo || 'Astro Cloud Admin Key').trim();
+    const identifier = crypto.randomBytes(8).toString('hex');
+    const secret = crypto.randomBytes(24).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(secret).digest('hex');
+    await db.execute(
+        `INSERT INTO api_keys (
+            user_id, key_type, identifier, token, memo,
+            r_servers, r_nodes, r_allocations, r_users, r_locations, r_nests, r_eggs, r_database_hosts, r_server_databases
+        ) VALUES (?, 2, ?, ?, ?, 2, 2, 2, 2, 2, 2, 2, 2, 2)`,
+        [req.user!.id, identifier, tokenHash, memo]
+    );
+    res.status(201).json({ ok: true, token: `ptla_${identifier}${secret}` });
+});
+
+router.delete('/api-keys/:id', async (req: Request, res: Response) => {
+    await db.execute('DELETE FROM api_keys WHERE id = ? AND key_type = 2', [req.params.id]);
     res.json({ ok: true });
 });
 
