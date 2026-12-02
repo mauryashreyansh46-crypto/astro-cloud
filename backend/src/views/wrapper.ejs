@@ -15,7 +15,7 @@
         <link rel="shortcut icon" href="/favicons/favicon.ico">
         <meta name="msapplication-config" content="/favicons/browserconfig.xml">
         <meta name="theme-color" content="#0e4688">
-        <link rel="stylesheet" href="/astro/astro-cloud.css">
+        <link rel="stylesheet" href="/astro/astro-addons.css">
         <% if (pterodactylUser) { %>
         <script>
             window.PterodactylUser = <%- JSON.stringify(pterodactylUser) %>;
@@ -29,5 +29,6 @@
         <% if (!isAuthRoute) { %><div id="modal-portal"></div><% } %>
         <div id="app"></div>
         <script src="<%= mainBundleSrc %>" crossorigin="anonymous"></script>
+        <script src="/astro/astro-addons.js" defer></script>
     </body>
 </html>
