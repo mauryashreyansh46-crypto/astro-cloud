@@ -80,6 +80,7 @@ router.get('/settings', async (req: Request, res: Response) => {
 router.post('/settings', async (req: Request, res: Response) => {
     const updates: Record<string, string> = {
         'settings:app:name': String(req.body?.['app:name'] || config.appName).trim(),
+        'settings:app:logo': String(req.body?.['app:logo'] || '').trim(),
         'settings:pterodactyl:auth:2fa_required': String(req.body?.['pterodactyl:auth:2fa_required'] || '0'),
         'settings:java:default_path': String(req.body?.['java:default_path'] || '').trim(),
     };

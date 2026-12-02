@@ -554,12 +554,17 @@ router.get('/settings', async (_req: Request, res: Response) => {
 });
 
 router.put('/settings', async (req: Request, res: Response) => {
-    const appName = String(req.body?.appName || config.appName).trim();
-    const exists = await db.queryOne('SELECT id FROM settings WHERE `key` = ?', ['settings:app:name']);
-    if (exists) {
-        await db.execute('UPDATE settings SET value = ? WHERE `key` = ?', [appName, 'settings:app:name']);
-    } else {
-        await db.execute('INSERT INTO settings (`key`, value) VALUES (?, ?)', ['settings:app:name', appName]);
+    const updates: Record<string, string> = {
+        'settings:app:name': String(req.body?.appName || config.appName).trim(),
+        ...(req.body?.appLogo !== undefined ? { 'settings:app:logo': String(req.body.appLogo || '').trim() } : {}),
+    };
+    for (const [k, v] of Object.entries(updates)) {
+        const exists = await db.queryOne('SELECT id FROM settings WHERE `key` = ?', [k]);
+        if (exists) {
+            await db.execute('UPDATE settings SET value = ? WHERE `key` = ?', [v, k]);
+        } else {
+            await db.execute('INSERT INTO settings (`key`, value) VALUES (?, ?)', [k, v]);
+        }
     }
     res.json({ ok: true });
 });

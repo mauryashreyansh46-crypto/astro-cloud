@@ -14,13 +14,14 @@ import { CommandPalette } from './components/CommandPalette';
 declare global {
     interface Window {
         PterodactylUser?: any;
-        SiteConfiguration?: { name?: string; locale?: string };
+        SiteConfiguration?: { name?: string; logo?: string; locale?: string };
     }
 }
 
 export const App: React.FC = () => {
     const user = window.PterodactylUser || null;
     const siteName = window.SiteConfiguration?.name || 'Astro Cloud';
+    const siteLogo = window.SiteConfiguration?.logo || '';
 
     const [path, setPath] = useState(window.location.pathname);
     const [themeId, setThemeId] = useState<ThemeId>(() => {
@@ -129,6 +130,7 @@ export const App: React.FC = () => {
                 <ThemeCanvas themeId={themeId} />
                 <AuthView
                     siteName={siteName}
+                    siteLogo={siteLogo}
                     themeId={themeId}
                     onSelectTheme={handleSelectTheme}
                     sfxEnabled={sfxEnabled}
@@ -208,9 +210,14 @@ export const App: React.FC = () => {
                                         display: 'grid',
                                         placeItems: 'center',
                                         boxShadow: '0 0 18px var(--ac-glow)',
+                                        overflow: 'hidden',
                                     }}
                                 >
-                                    <Sparkles size={18} color="#fff" />
+                                    {siteLogo ? (
+                                        <img src={siteLogo} alt={siteName} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                    ) : (
+                                        <Sparkles size={18} color="#fff" />
+                                    )}
                                 </span>
                                 <span className="ac-display" style={{ fontSize: 17, fontWeight: 800 }}>
                                     {siteName}

@@ -46,6 +46,13 @@
                                 <p class="text-muted"><small>Default Java executable for Minecraft servers when set to auto-detect.</small></p>
                             </div>
                         </div>
+                        <div class="form-group col-md-12" style="margin-top: 10px;">
+                            <label class="control-label">Custom Panel Logo URL</label>
+                            <div>
+                                <input type="url" class="form-control" name="app:logo" placeholder="https://example.com/logo.png" value="<%= settings['settings:app:logo'] || '' %>" />
+                                <p class="text-muted"><small>Optional image URL (PNG/SVG/WEBP) displayed as your panel logo on Login, Register, and Navbar.</small></p>
+                            </div>
+                        </div>
                     </div>
                 </div>
                 <div class="box-footer">

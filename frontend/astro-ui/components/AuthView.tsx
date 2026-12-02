@@ -20,6 +20,7 @@ import { ThemeBar } from './ThemeBar';
 
 interface Props {
     siteName: string;
+    siteLogo?: string;
     themeId: ThemeId;
     onSelectTheme: (id: ThemeId) => void;
     sfxEnabled: boolean;
@@ -30,6 +31,7 @@ interface Props {
 
 export const AuthView: React.FC<Props> = ({
     siteName,
+    siteLogo,
     themeId,
     onSelectTheme,
     sfxEnabled,
@@ -190,9 +192,14 @@ export const AuthView: React.FC<Props> = ({
                             placeItems: 'center',
                             boxShadow: '0 0 24px var(--ac-glow)',
                             animation: 'acPulseGlow 3.2s ease-in-out infinite',
+                            overflow: 'hidden',
                         }}
                     >
-                        <Sparkles size={22} color="#fff" />
+                        {siteLogo ? (
+                            <img src={siteLogo} alt={siteName} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        ) : (
+                            <Sparkles size={22} color="#fff" />
+                        )}
                     </div>
                     <div>
                         <div className="ac-display" style={{ fontSize: 19, fontWeight: 800 }}>

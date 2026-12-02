@@ -40,6 +40,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
     const [eggs, setEggs] = useState<any[]>([]);
     const [apiKeys, setApiKeys] = useState<any[]>([]);
     const [appName, setAppName] = useState('Astro Cloud');
+    const [appLogo, setAppLogo] = useState('');
     const [copiedText, setCopiedText] = useState<string | null>(null);
     const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -124,6 +125,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
             setEggs(ns.eggs || []);
             setApiKeys(ak.keys || []);
             setAppName(st.settings?.['settings:app:name'] || 'Astro Cloud');
+            setAppLogo(st.settings?.['settings:app:logo'] || '');
             if (!srvOwner && sr.users?.[0]) setSrvOwner(String(sr.users[0].id));
             if (!srvEgg && sr.eggs?.[0]) setSrvEgg(String(sr.eggs[0].id));
         } catch (err: any) {
@@ -698,10 +700,30 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
 
             {/* SETTINGS */}
             {tab === 'settings' && (
-                <div className="ac-card" style={{ padding: 22, display: 'grid', gap: 14, maxWidth: 520 }}>
-                    <h3 className="ac-display" style={{ margin: 0, fontSize: 17 }}>Panel Settings</h3>
-                    <input className="ac-input" value={appName} onChange={(e) => setAppName(e.target.value)} />
-                    <button type="button" className="ac-btn ac-btn-primary" onClick={async () => { await apiRequest('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ appName }) }); notify('ok', 'Settings saved!'); }}>
+                <div className="ac-card" style={{ padding: 22, display: 'grid', gap: 14, maxWidth: 560 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                        <h3 className="ac-display" style={{ margin: 0, fontSize: 17 }}>Panel Branding &amp; Logo</h3>
+                        <a href="/admin-classic/settings" className="ac-btn" style={{ textDecoration: 'none', fontSize: 12 }}>
+                            Open Classic Admin Settings
+                        </a>
+                    </div>
+                    <div>
+                        <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>Custom Panel Name</label>
+                        <input className="ac-input" value={appName} onChange={(e) => setAppName(e.target.value)} placeholder="Astro Cloud" />
+                    </div>
+                    <div>
+                        <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 5 }}>Custom Panel Logo URL</label>
+                        <input className="ac-input" value={appLogo} onChange={(e) => setAppLogo(e.target.value)} placeholder="https://example.com/logo.png" />
+                    </div>
+                    <button
+                        type="button"
+                        className="ac-btn ac-btn-primary"
+                        onClick={async () => {
+                            await apiRequest('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ appName, appLogo }) });
+                            notify('ok', 'Panel Name & Logo saved! Refreshing...');
+                            setTimeout(() => window.location.reload(), 900);
+                        }}
+                    >
                         Save Settings
                     </button>
                 </div>

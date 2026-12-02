@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { sfx } from '../soundEngine';
+import { ConsoleMusicPlayer } from './ConsoleMusicPlayer';
 
 interface Props {
     identifier: string;
@@ -550,6 +551,7 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 </button>
                             </form>
                         </div>
+                        <ConsoleMusicPlayer />
                     </div>
 
                     {/* Right: Integrated Player Management */}

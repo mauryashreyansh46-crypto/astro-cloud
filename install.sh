@@ -6,9 +6,9 @@ set -euo pipefail
 # Built on ptero-js architecture | Zero Docker / Zero systemd required
 # ==============================================================================
 
-GITHUB_REPO_URL="https://github.com/JishnuTheGamer/ptero-js"
-GITHUB_GIT_URL="https://github.com/JishnuTheGamer/ptero-js.git"
-GITHUB_RAW_BASE="https://raw.githubusercontent.com/JishnuTheGamer/ptero-js"
+GITHUB_REPO_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud"
+GITHUB_GIT_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud.git"
+GITHUB_RAW_BASE="https://raw.githubusercontent.com/mauryashreyansh46-crypto/astro-cloud"
 
 PANEL_VERSION="1.15.2"
 PINNED_NODE_VERSION="22.20.0"

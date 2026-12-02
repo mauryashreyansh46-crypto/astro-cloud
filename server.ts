@@ -76,7 +76,7 @@ async function bootstrap() {
     app.use('/api/admin', astroAdminRouter);
     app.use(applicationRouter);
     app.use(daemonRouter);
-    app.use('/admin', adminRouter);
+    app.use('/admin-classic', adminRouter);
     app.use(spaRouter);
 
     const httpServer = http.createServer(app);

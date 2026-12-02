@@ -58,12 +58,14 @@ router.get('/sanctum/csrf-cookie', (req: Request, res: Response) => {
 });
 
 router.get('/auth/status', async (_req: Request, res: Response) => {
-    const siteSetting = await db.queryOne<{ value: string }>(
-        "SELECT value FROM settings WHERE `key` = 'settings:app:name'"
+    const rows = await db.query<{ key: string; value: string }>(
+        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:logo')"
     );
+    const map = new Map(rows.map((r) => [r.key, r.value]));
     const totalUsers = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
     res.json({
-        siteName: siteSetting?.value || config.appName,
+        siteName: map.get('settings:app:name') || config.appName,
+        siteLogo: map.get('settings:app:logo') || '',
         appVersion: config.appVersion,
         registrationEnabled: true,
         approvalRequired: true,

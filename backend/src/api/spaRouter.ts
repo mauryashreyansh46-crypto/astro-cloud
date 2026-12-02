@@ -36,22 +36,23 @@ try {
 const versionedMainBundle = `${cachedMainBundle}?v=${assetVersion}`;
 
 const localeCache = new Map<string, unknown>();
-const SETTINGS_CACHE_TTL_MS = 15_000;
-let settingsCache: { at: number; name: string; locale: string } | null = null;
+const SETTINGS_CACHE_TTL_MS = 3_000;
+let settingsCache: { at: number; name: string; locale: string; logo: string } | null = null;
 
-async function getSiteSettings(): Promise<{ name: string; locale: string }> {
+async function getSiteSettings(): Promise<{ name: string; locale: string; logo: string }> {
     const now = Date.now();
     if (settingsCache && now - settingsCache.at < SETTINGS_CACHE_TTL_MS) {
         return settingsCache;
     }
     const rows = await db.query<{ key: string; value: string }>(
-        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:locale')"
+        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:locale', 'settings:app:logo')"
     );
     const map = new Map(rows.map((r) => [r.key, r.value]));
     settingsCache = {
         at: now,
         name: map.get('settings:app:name') || config.appName,
         locale: map.get('settings:app:locale') || 'en',
+        logo: map.get('settings:app:logo') || '',
     };
     return settingsCache;
 }
@@ -127,6 +128,7 @@ async function renderSpa(req: Request, res: Response) {
 
     const siteConfiguration = {
         name: siteSettings.name,
+        logo: siteSettings.logo,
         locale: siteSettings.locale,
         recaptcha: {
             enabled: false,
@@ -141,13 +143,14 @@ async function renderSpa(req: Request, res: Response) {
         siteConfiguration,
         isAuthRoute,
         bodyClass: isAuthRoute ? 'bg-neutral-900' : 'bg-neutral-800',
-        mainBundleSrc: versionedMainBundle,
+        mainBundleSrc: '/astro/astro-cloud.js',
     });
 }
 
 router.get('/auth*', renderSpa);
 router.get('/account*', renderSpa);
 router.get('/server*', renderSpa);
+router.get('/admin*', renderSpa);
 router.get('/', renderSpa);
 
 export default router;
