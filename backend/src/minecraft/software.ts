@@ -438,3 +438,83 @@ export async function installMinecraftServer(opts: InstallOptions): Promise<{ in
 
     return { installedMcVersion };
 }
+
+export interface SoftwareCatalogItem {
+    id: SupportedSoftware;
+    name: string;
+    category: 'plugins' | 'mods' | 'vanilla' | 'hybrid';
+    description: string;
+    versions: string[];
+}
+
+const versionCache = new Map<string, { at: number; versions: string[] }>();
+const CATALOG_TTL_MS = 10 * 60 * 1000;
+
+const FALLBACK_VERSIONS = [
+    '1.21.11', '1.21.8', '1.21.4', '1.21.1', '1.20.6', '1.20.4', '1.20.1', '1.19.4', '1.18.2', '1.16.5', '1.12.2', '1.8.8',
+];
+
+export async function fetchVersionsForSoftware(software: SupportedSoftware): Promise<string[]> {
+    const cached = versionCache.get(software);
+    if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
+        return cached.versions;
+    }
+
+    let versions: string[] = [];
+    try {
+        if (software === 'paper' || software === 'folia') {
+            const projData = await fetchJson<{ versions: Record<string, string[]> }>(
+                `https://fill.papermc.io/v3/projects/${software}`
+            );
+            versions = Object.values(projData.versions || {})
+                .flat()
+                .filter((v) => !/-(rc|pre|snapshot)/i.test(v));
+        } else if (software === 'purpur') {
+            const projData = await fetchJson<{ versions: string[] }>('https://api.purpurmc.org/v2/purpur');
+            versions = [...(projData.versions || [])].reverse();
+        } else if (software === 'vanilla' || software === 'spigot') {
+            const manifest = await fetchJson<{ versions: Array<{ id: string; type: string }> }>(
+                'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
+            );
+            versions = (manifest.versions || []).filter((v) => v.type === 'release').map((v) => v.id).slice(0, 60);
+        } else if (software === 'fabric') {
+            const gameVersions = await fetchJson<Array<{ version: string; stable: boolean }>>(
+                'https://meta.fabricmc.net/v2/versions/game'
+            );
+            versions = gameVersions.filter((g) => g.stable).map((g) => g.version).slice(0, 60);
+        } else if (software === 'forge') {
+            const promoData = await fetchJson<{ promos: Record<string, string> }>(
+                'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json'
+            );
+            const set = new Set<string>();
+            for (const key of Object.keys(promoData.promos || {})) {
+                const mc = key.replace(/-(recommended|latest)$/, '');
+                if (/^\d+\.\d+/.test(mc)) set.add(mc);
+            }
+            versions = Array.from(set).reverse().slice(0, 45);
+        } else if (software === 'neoforge') {
+            versions = ['1.21.4', '1.21.3', '1.21.1', '1.21', '1.20.6', '1.20.4'];
+        }
+    } catch {
+        versions = [];
+    }
+
+    if (versions.length === 0) {
+        versions = [...FALLBACK_VERSIONS];
+    }
+
+    versionCache.set(software, { at: Date.now(), versions });
+    return versions;
+}
+
+export const SOFTWARE_DEFINITIONS: Array<Omit<SoftwareCatalogItem, 'versions'>> = [
+    { id: 'paper', name: 'PaperMC', category: 'plugins', description: 'High-performance Spigot fork with async chunk loading & plugin support.' },
+    { id: 'purpur', name: 'Purpur', category: 'plugins', description: 'Drop-in Paper fork with extensive gameplay & performance customization.' },
+    { id: 'folia', name: 'Folia', category: 'plugins', description: 'Regionized multithreaded Paper fork for massive player counts.' },
+    { id: 'spigot', name: 'Spigot', category: 'plugins', description: 'Classic Bukkit/Spigot server compiled with BuildTools.' },
+    { id: 'vanilla', name: 'Vanilla', category: 'vanilla', description: 'Official unmodded Mojang Minecraft server.' },
+    { id: 'fabric', name: 'Fabric', category: 'mods', description: 'Fast, lightweight modern modding toolchain.' },
+    { id: 'forge', name: 'Forge', category: 'mods', description: 'Classic Forge mod loader for modpacks.' },
+    { id: 'neoforge', name: 'NeoForge', category: 'mods', description: 'Next-gen Forge fork for modern modded Minecraft.' },
+];
+

@@ -16,6 +16,11 @@ import { db } from '../database/connection';
 import * as fileManager from '../files/fileManager';
 import { PathTraversalError } from '../files/pathSafety';
 import { formatApiError, getRequestHost, isHttpsRequest, requireAuth, requireServerAccess, sha256Hex } from '../middleware/auth';
+import { getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect } from '../minecraft/minekub';
+import { installModrinthProject, searchModrinthProjects } from '../minecraft/modrinth';
+import { playerManager } from '../minecraft/playerManager';
+import { fetchVersionsForSoftware, installMinecraftServer, SOFTWARE_DEFINITIONS, SupportedSoftware } from '../minecraft/software';
+import { callRemoteNode, getNodeForServer, isRemoteNode } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { executeSchedule } from '../scheduler/schedulerEngine';
 import { logActivity } from '../services/activityService';
@@ -460,6 +465,30 @@ router.get('/servers/:server/websocket', requireServerAccess('websocket.connect'
 
 router.get('/servers/:server/resources', requireServerAccess(), async (req: Request, res: Response) => {
     const server = req.server!;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            const stats = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/resources`);
+            res.json({
+                object: 'stats',
+                attributes: {
+                    current_state: stats.state || 'offline',
+                    is_suspended: server.status === 'suspended',
+                    resources: {
+                        memory_bytes: stats.memory_bytes || 0,
+                        cpu_absolute: stats.cpu_absolute || 0,
+                        disk_bytes: stats.disk_bytes || 0,
+                        network_rx_bytes: stats.network?.rx_bytes || 0,
+                        network_tx_bytes: stats.network?.tx_bytes || 0,
+                        uptime: stats.uptime || 0,
+                    },
+                },
+            });
+            return;
+        } catch {
+            // fallback to offline stats if remote node unreachable
+        }
+    }
     const stats = await processManager.getStats(server.id, server.uuid, server.memory);
     res.json({
         object: 'stats',
@@ -519,7 +548,12 @@ router.post('/servers/:server/command', requireServerAccess('control.console'), 
         return;
     }
     try {
-        processManager.sendCommand(server.uuid, command);
+        const node = await getNodeForServer(server.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/command`, { command });
+        } else {
+            processManager.sendCommand(server.uuid, command);
+        }
         await logActivity({
             event: 'server:console.command',
             ip: req.ip,
@@ -553,7 +587,25 @@ router.post('/servers/:server/power', requireServerAccess(), async (req: Request
         return;
     }
     try {
-        await processManager.handlePowerAction(server.id, signal);
+        const node = await getNodeForServer(server.node_id);
+        if (isRemoteNode(node)) {
+            const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
+            const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+            await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/power`, {
+                action: signal,
+                serverMeta: {
+                    software: egg?.software_type || 'paper',
+                    mcVersion: 'latest',
+                    jarFile: 'server.jar',
+                    port: alloc?.port || 25565,
+                    name: server.name,
+                    memory: server.memory,
+                    startup: server.startup,
+                },
+            });
+        } else {
+            await processManager.handlePowerAction(server.id, signal);
+        }
         await logActivity({
             event: `server:power.${signal}`,
             ip: req.ip,
@@ -1468,6 +1520,323 @@ router.put('/servers/:server/settings/docker-image', requireServerAccess('startu
     }
     await db.execute('UPDATE servers SET image = ? WHERE id = ?', [dockerImage, req.server!.id]);
     res.status(204).end();
+});
+
+// =========================================================================
+// Astro Cloud Extensions: Theme/SFX Preferences, Players, Software/Version Changer, Minekube & Modrinth
+// =========================================================================
+
+router.get('/preferences', async (req: Request, res: Response) => {
+    const u = req.user!;
+    res.json({
+        theme: u.theme_preference || 'cosmic-nebula',
+        sfxEnabled: u.sfx_enabled === undefined ? true : Boolean(u.sfx_enabled),
+        sfxVolume: typeof u.sfx_volume === 'number' ? u.sfx_volume : 0.65,
+    });
+});
+
+router.put('/preferences', async (req: Request, res: Response) => {
+    const theme = String(req.body?.theme || 'cosmic-nebula').slice(0, 64);
+    const sfxEnabled = req.body?.sfxEnabled !== false ? 1 : 0;
+    const sfxVolume = Math.min(1, Math.max(0, Number(req.body?.sfxVolume ?? 0.65)));
+    await db.execute(
+        'UPDATE users SET theme_preference = ?, sfx_enabled = ?, sfx_volume = ? WHERE id = ?',
+        [theme, sfxEnabled, sfxVolume, req.user!.id]
+    );
+    res.json({ ok: true, theme, sfxEnabled: Boolean(sfxEnabled), sfxVolume });
+});
+
+router.get('/minecraft/catalog', async (_req: Request, res: Response) => {
+    const eggs = await db.query<any>('SELECT id, name, software_type, description FROM eggs ORDER BY id ASC');
+    res.json({
+        softwares: SOFTWARE_DEFINITIONS,
+        eggs,
+    });
+});
+
+router.get('/minecraft/versions/:software', async (req: Request, res: Response) => {
+    const software = String(req.params.software || 'paper').toLowerCase() as SupportedSoftware;
+    const versions = await fetchVersionsForSoftware(software);
+    res.json({ software, versions });
+});
+
+router.get('/servers/:server/players', requireServerAccess('control.console'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            const snap = await callRemoteNode(node!, 'GET', `/agent/servers/${server.uuid}/players`);
+            res.json(snap);
+            return;
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'DaemonConnectionException', (err as Error).message));
+            return;
+        }
+    }
+    const serverDir = processManager.getServerDir(server.uuid);
+    res.json(playerManager.getSnapshot(server.uuid, serverDir));
+});
+
+router.post('/servers/:server/players/action', requireServerAccess('control.console'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const action = String(req.body?.action || '').trim();
+    const node = await getNodeForServer(server.node_id);
+
+    try {
+        if (isRemoteNode(node)) {
+            const out = await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/players/action`, req.body || {});
+            res.json(out);
+            return;
+        }
+
+        const built = playerManager.buildPlayerCommand(action, req.body || {});
+        processManager.sendCommand(server.uuid, built.command);
+        await logActivity({
+            event: 'server:player.action',
+            ip: req.ip,
+            actorId: req.user!.id,
+            subjectType: 'server',
+            subjectId: server.id,
+            properties: { action, command: built.command, summary: built.eventSummary },
+        });
+        res.json({ ok: true, command: built.command, summary: built.eventSummary });
+    } catch (err) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', (err as Error).message));
+    }
+});
+
+router.get('/servers/:server/software', requireServerAccess('startup.read'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const egg = await db.queryOne<any>('SELECT * FROM eggs WHERE id = ?', [server.egg_id]);
+    const mcVar = await db.queryOne<any>(
+        `SELECT COALESCE(sv.variable_value, ev.default_value) AS val
+         FROM egg_variables ev
+         LEFT JOIN server_variables sv ON sv.variable_id = ev.id AND sv.server_id = ?
+         WHERE ev.egg_id = ? AND ev.env_variable = 'MINECRAFT_VERSION'`,
+        [server.id, server.egg_id]
+    );
+    const jarVar = await db.queryOne<any>(
+        `SELECT COALESCE(sv.variable_value, ev.default_value) AS val
+         FROM egg_variables ev
+         LEFT JOIN server_variables sv ON sv.variable_id = ev.id AND sv.server_id = ?
+         WHERE ev.egg_id = ? AND ev.env_variable = 'SERVER_JARFILE'`,
+        [server.id, server.egg_id]
+    );
+    const eggs = await db.query<any>('SELECT id, name, software_type, description FROM eggs ORDER BY id ASC');
+    res.json({
+        currentSoftware: egg?.software_type || 'paper',
+        currentEggName: egg?.name || 'Paper',
+        currentVersion: mcVar?.val || 'latest',
+        jarFile: jarVar?.val || 'server.jar',
+        softwares: SOFTWARE_DEFINITIONS,
+        eggs,
+    });
+});
+
+router.post('/servers/:server/software', requireServerAccess('startup.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const software = String(req.body?.software || 'paper').toLowerCase() as SupportedSoftware;
+    const mcVersion = String(req.body?.mcVersion || 'latest').trim();
+    const jarFile = String(req.body?.jarFile || 'server.jar').trim();
+    const wipeOldJar = req.body?.wipeOldJar !== false;
+
+    const targetEgg =
+        (await db.queryOne<any>('SELECT * FROM eggs WHERE LOWER(software_type) = ?', [software])) ||
+        (await db.queryOne<any>('SELECT * FROM eggs WHERE id = ?', [server.egg_id]));
+
+    const node = await getNodeForServer(server.node_id);
+
+    try {
+        if (targetEgg && Number(targetEgg.id) !== Number(server.egg_id)) {
+            await db.execute('UPDATE servers SET egg_id = ?, startup = ?, image = ? WHERE id = ?', [
+                targetEgg.id,
+                targetEgg.startup,
+                'java:auto',
+                server.id,
+            ]);
+        }
+
+        const effectiveEggId = targetEgg ? targetEgg.id : server.egg_id;
+        const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [effectiveEggId]);
+        for (const ev of eggVars) {
+            let val = ev.default_value;
+            if (ev.env_variable === 'MINECRAFT_VERSION') val = mcVersion;
+            if (ev.env_variable === 'SERVER_JARFILE') val = jarFile;
+            const existingSv = await db.queryOne<any>(
+                'SELECT id FROM server_variables WHERE server_id = ? AND variable_id = ?',
+                [server.id, ev.id]
+            );
+            if (existingSv) {
+                await db.execute('UPDATE server_variables SET variable_value = ? WHERE id = ?', [val, existingSv.id]);
+            } else {
+                await db.execute('INSERT INTO server_variables (server_id, variable_id, variable_value) VALUES (?, ?, ?)', [
+                    server.id,
+                    ev.id,
+                    val,
+                ]);
+            }
+        }
+
+        const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+        const serverPort = alloc?.port || 25565;
+
+        if (isRemoteNode(node)) {
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/software`, {
+                software,
+                mcVersion,
+                jarFile,
+                port: serverPort,
+                name: server.name,
+            });
+            res.json({ ok: true, software, installedMcVersion: out.installedMcVersion });
+            return;
+        }
+
+        const state = processManager.getState(server.uuid);
+        if (state !== 'offline') {
+            await processManager.stopServer(server.id, false);
+            await new Promise((r) => setTimeout(r, 2500));
+        }
+
+        const serverDir = processManager.getServerDir(server.uuid);
+        if (wipeOldJar) {
+            const oldJar = `${serverDir}/${jarFile}`;
+            if (fs.existsSync(oldJar)) {
+                fs.rmSync(oldJar, { force: true });
+            }
+        }
+
+        const result = await installMinecraftServer({
+            serverDir,
+            software,
+            mcVersion,
+            jarFile,
+            serverPort,
+            serverName: server.name,
+            acceptEula: true,
+        });
+        processManager.invalidateDiskCache(server.uuid);
+
+        await logActivity({
+            event: 'server:software.change',
+            ip: req.ip,
+            actorId: req.user!.id,
+            subjectType: 'server',
+            subjectId: server.id,
+            properties: { software, mcVersion: result.installedMcVersion },
+        });
+
+        res.json({ ok: true, software, installedMcVersion: result.installedMcVersion });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'SoftwareInstallException', (err as Error).message));
+    }
+});
+
+router.get('/servers/:server/minekube', requireServerAccess(), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
+    const sw = egg?.software_type || 'paper';
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            const status = await callRemoteNode(node!, 'GET', `/agent/servers/${server.uuid}/minekube?software=${encodeURIComponent(sw)}`);
+            res.json(status);
+            return;
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'DaemonConnectionException', (err as Error).message));
+            return;
+        }
+    }
+    const serverDir = processManager.getServerDir(server.uuid);
+    res.json(getMinekubeStatus(server.uuid, serverDir, sw, server.minekub_endpoint, server.minekub_enabled));
+});
+
+router.post('/servers/:server/minekube', requireServerAccess('file.create'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
+    const sw = egg?.software_type || 'paper';
+    const customEndpoint = String(req.body?.customEndpoint || '').trim();
+    const node = await getNodeForServer(server.node_id);
+
+    try {
+        if (isRemoteNode(node)) {
+            const out = await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/minekube`, {
+                software: sw,
+                customEndpoint,
+            });
+            res.json({ ok: true, ...out });
+            return;
+        }
+        const serverDir = processManager.getServerDir(server.uuid);
+        const out = await installMinekubeConnect(server.uuid, serverDir, sw, customEndpoint);
+        processManager.invalidateDiskCache(server.uuid);
+        res.json({ ok: true, ...out });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'MinekubeInstallException', (err as Error).message));
+    }
+});
+
+router.delete('/servers/:server/minekube', requireServerAccess('file.delete'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube`);
+        res.status(204).end();
+        return;
+    }
+    const serverDir = processManager.getServerDir(server.uuid);
+    await removeMinekubeConnect(server.uuid, serverDir);
+    res.status(204).end();
+});
+
+router.get('/servers/:server/plugins/search', requireServerAccess(), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
+    const q = String(req.query.q || '');
+    const sw = egg?.software_type || 'paper';
+    try {
+        const hits = await searchModrinthProjects(q, sw);
+        res.json({ hits, software: sw });
+    } catch (err) {
+        res.status(502).json(formatApiError(502, 'ModrinthException', (err as Error).message));
+    }
+});
+
+router.post('/servers/:server/plugins/install', requireServerAccess('file.create'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const projectId = String(req.body?.projectId || '').trim();
+    if (!projectId) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'projectId is required.'));
+        return;
+    }
+    const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
+    const sw = egg?.software_type || 'paper';
+    const mcVar = await db.queryOne<any>(
+        `SELECT COALESCE(sv.variable_value, ev.default_value) AS val
+         FROM egg_variables ev
+         LEFT JOIN server_variables sv ON sv.variable_id = ev.id AND sv.server_id = ?
+         WHERE ev.egg_id = ? AND ev.env_variable = 'MINECRAFT_VERSION'`,
+        [server.id, server.egg_id]
+    );
+    const node = await getNodeForServer(server.node_id);
+
+    try {
+        if (isRemoteNode(node)) {
+            const out = await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/plugins/install`, {
+                projectId,
+                software: sw,
+                mcVersion: mcVar?.val,
+            });
+            res.json({ ok: true, ...out });
+            return;
+        }
+        const serverDir = processManager.getServerDir(server.uuid);
+        const out = await installModrinthProject(projectId, serverDir, sw, mcVar?.val);
+        processManager.invalidateDiskCache(server.uuid);
+        res.json({ ok: true, ...out });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'PluginInstallException', (err as Error).message));
+    }
 });
 
 export default router;

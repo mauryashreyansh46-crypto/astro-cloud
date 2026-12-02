@@ -2,9 +2,8 @@
 set -euo pipefail
 
 # ==============================================================================
-# ptero-js — Pterodactyl Panel v1.15.2 (Node.js + Java Edition)
-# Made by Jishnu (JTG STUDIO 2026)
-# GitHub: https://github.com/JishnuTheGamer/ptero-js
+# Astro Cloud — Multi-Node Game Hosting Panel (Node.js + Java Edition)
+# Built on ptero-js architecture | Zero Docker / Zero systemd required
 # ==============================================================================
 
 GITHUB_REPO_URL="https://github.com/JishnuTheGamer/ptero-js"
@@ -44,7 +43,7 @@ else
     C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_BLUE="" C_GREEN="" C_YELLOW="" C_RED="" C_WHITE=""
 fi
 
-log()  { printf "%s[ptero-js]%s %s\n" "${C_CYAN}" "${C_RESET}" "$*"; }
+log()  { printf "%s[astro-cloud]%s %s\n" "${C_CYAN}" "${C_RESET}" "$*"; }
 ok()   { printf "%s[  OK  ]%s %s\n" "${C_GREEN}" "${C_RESET}" "$*"; }
 warn() { printf "%s[ WARN ]%s %s\n" "${C_YELLOW}" "${C_RESET}" "$*" >&2; }
 err()  { printf "%s[ERROR ]%s %s\n" "${C_RED}" "${C_RESET}" "$*" >&2; }
@@ -1227,8 +1226,8 @@ render_main_menu() {
     fi
 
     printf "%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_CYAN}" "${C_RESET}"
-    print_ansi_box_line "    ${C_WHITE}PTERO-JS${C_RESET}  ${C_DIM}•  Pterodactyl v${PANEL_VERSION} (Node.js + Java)${C_RESET}"
-    print_ansi_box_line "    ${C_DIM}Made by Jishnu (JTG STUDIO 2026) • Docker/Lightweight VPS${C_RESET}"
+    print_ansi_box_line "    ${C_WHITE}ASTRO CLOUD${C_RESET}  ${C_DIM}•  Multi-Node Panel v2.0.0-astro${C_RESET}"
+    print_ansi_box_line "    ${C_DIM}Zero Docker / Zero systemd • Any Free or Paid VPS${C_RESET}"
     printf "%s╠══════════════════════════════════════════════════════════════╣%s\n" "${C_CYAN}" "${C_RESET}"
     print_ansi_box_line "  ${C_BOLD}Panel :${C_RESET} ${panel_badge}"
     print_ansi_box_line "  ${C_BOLD}Node  :${C_RESET} ${node_badge}  ${C_BOLD}Java:${C_RESET} ${java_badge}  ${C_BOLD}PM2:${C_RESET} ${pm2_badge}"
@@ -1248,29 +1247,80 @@ render_main_menu() {
     print_ansi_box_line "        ${C_DIM}Stop PM2 and completely remove ptero-js from VPS${C_RESET}"
     print_ansi_box_line ""
     print_ansi_box_line "   ${C_CYAN}[5]${C_RESET}  ${C_WHITE}Cloudflare PM2${C_RESET}"
-    print_ansi_box_line "        ${C_DIM}Setup cloudflared tunnel under PM2 (Quick or Token)${C_RESET}"
+    print_ansi_box_line "        ${C_DIM}Setup cloudflared tunnel (Quick / Token / Domain)${C_RESET}"
+    print_ansi_box_line ""
+    print_ansi_box_line "   ${C_GREEN}[6]${C_RESET}  ${C_WHITE}Node Connect (Extra VPS Agent)${C_RESET}"
+    print_ansi_box_line "        ${C_DIM}Install & start astro-node + generate/bind Node Token${C_RESET}"
     print_ansi_box_line ""
     print_ansi_box_line "   ${C_DIM}[0]${C_RESET}  Exit"
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n\n" "${C_CYAN}" "${C_RESET}"
+}
+
+action_node_connect() {
+    print_section_header "6) ASTRO-NODE CONNECT (EXTRA VPS AGENT)"
+    ensure_base_tools || return 1
+    ensure_node_22 || return 1
+    ensure_java_25 || return 1
+    ensure_pm2 || return 1
+
+    cd "${APP_DIR}"
+    if [[ ! -d "${APP_DIR}/node_modules" ]]; then
+        step "Installing Node.js dependencies..."
+        npm install --no-audit --no-fund
+    fi
+
+    local node_port panel_url token_id token_secret pub_ip
+    read -r -p "${C_YELLOW}Astro-Node Agent Port [default: 8080]: ${C_RESET}" node_port
+    node_port="${node_port:-8080}"
+    read -r -p "${C_YELLOW}Panel URL for heartbeat (optional, e.g. https://panel.example.com): ${C_RESET}" panel_url
+    read -r -p "${C_YELLOW}Existing Token ID (leave blank to auto-generate): ${C_RESET}" token_id
+    if [[ -z "$token_id" ]]; then
+        token_id="$(openssl rand -hex 8 2>/dev/null || node -e "console.log(require('crypto').randomBytes(8).toString('hex'))")"
+        token_secret="$(openssl rand -hex 32 2>/dev/null || node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+    else
+        read -r -p "${C_YELLOW}Existing Token Secret: ${C_RESET}" token_secret
+    fi
+
+    local tsx_bin pm2_bin
+    tsx_bin="$(find_tsx_bin)"
+    pm2_bin="$(find_pm2_bin)"
+
+    "$pm2_bin" delete "astro-node" >/dev/null 2>&1 || true
+    PANEL_URL="$panel_url" NODE_PORT="$node_port" NODE_TOKEN_ID="$token_id" NODE_TOKEN="$token_secret" \
+        "$pm2_bin" start "$tsx_bin" --name "astro-node" --cwd "${APP_DIR}" -- "${APP_DIR}/astro-node.ts"
+    "$pm2_bin" save >/dev/null 2>&1 || true
+
+    pub_ip="$(curl -fsSL https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo 'YOUR_VPS_IP')"
+
+    echo ""
+    ok "Astro-Node Agent is ONLINE under PM2 (astro-node)!"
+    printf "%s--------------------------------------------------------------%s\n" "${C_CYAN}" "${C_RESET}"
+    printf "  Node IP / FQDN : %s%s%s\n" "${C_GREEN}" "${pub_ip}" "${C_RESET}"
+    printf "  Agent Port     : %s%s%s\n" "${C_GREEN}" "${node_port}" "${C_RESET}"
+    printf "  Token ID       : %s%s%s\n" "${C_YELLOW}" "${token_id}" "${C_RESET}"
+    printf "  Token Secret   : %s%s%s\n" "${C_YELLOW}" "${token_secret}" "${C_RESET}"
+    printf "%s--------------------------------------------------------------%s\n" "${C_CYAN}" "${C_RESET}"
+    echo "Paste these into Astro Cloud -> Admin -> Multi-Node!"
 }
 
 main_menu_loop() {
     local choice=""
     while true; do
         render_main_menu
-        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-5]: ${C_RESET}" choice
+        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-6]: ${C_RESET}" choice
         case "$choice" in
             1) action_install || true; pause_prompt ;;
             2) action_update || true; pause_prompt ;;
             3) action_create_admin || true; pause_prompt ;;
             4) action_uninstall "false" || true; pause_prompt ;;
             5) action_cloudflare_pm2 || true; pause_prompt ;;
+            6) action_node_connect || true; pause_prompt ;;
             0|q|Q|exit)
                 printf "%sGoodbye!%s\n" "${C_CYAN}" "${C_RESET}"
                 exit 0
                 ;;
             *)
-                err "Invalid choice '${choice}'. Enter 1, 2, 3, 4, 5, or 0."
+                err "Invalid choice '${choice}'. Enter 1-6, or 0."
                 sleep 1
                 ;;
         esac

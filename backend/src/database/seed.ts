@@ -554,7 +554,7 @@ export async function runSeeders(): Promise<void> {
         'settings:pterodactyl:auth:2fa_required': '0',
         'settings:pterodactyl:mail:mailers:smtp:host': '',
         'settings:pterodactyl:mail:mailers:smtp:port': '587',
-        'settings:pterodactyl:mail:from:address': 'no-reply@pterodactyl.local',
+        'settings:pterodactyl:mail:from:address': 'no-reply@astrocloud.local',
         'settings:pterodactyl:mail:from:name': config.appName,
         'settings:java:default_path': config.defaultJavaPath || '',
     };

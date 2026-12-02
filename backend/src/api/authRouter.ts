@@ -57,6 +57,92 @@ router.get('/sanctum/csrf-cookie', (req: Request, res: Response) => {
     res.status(204).end();
 });
 
+router.get('/auth/status', async (_req: Request, res: Response) => {
+    const siteSetting = await db.queryOne<{ value: string }>(
+        "SELECT value FROM settings WHERE `key` = 'settings:app:name'"
+    );
+    const totalUsers = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
+    res.json({
+        siteName: siteSetting?.value || config.appName,
+        appVersion: config.appVersion,
+        registrationEnabled: true,
+        approvalRequired: true,
+        hasUsers: Number(totalUsers?.cnt || 0) > 0,
+    });
+});
+
+router.post('/auth/register', authLimiter, async (req: Request, res: Response) => {
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const firstName = String(req.body?.first_name || req.body?.name_first || '').trim();
+    const lastName = String(req.body?.last_name || req.body?.name_last || '').trim();
+    const password = String(req.body?.password || '');
+    const passwordConfirmation = String(req.body?.password_confirmation ?? password);
+    const themePreference = String(req.body?.theme_preference || 'cosmic-nebula').trim();
+
+    if (!username || !/^[a-z0-9][a-z0-9_-]{2,31}$/.test(username)) {
+        res.status(422).json(
+            formatApiError(422, 'ValidationException', 'Username must be 3-32 characters (letters, numbers, - or _).')
+        );
+        return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Please provide a valid email address.'));
+        return;
+    }
+    if (!firstName || !lastName) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'First name and last name are required.'));
+        return;
+    }
+    if (password.length < 8) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Password must be at least 8 characters long.'));
+        return;
+    }
+    if (password !== passwordConfirmation) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Password confirmation does not match.'));
+        return;
+    }
+
+    const existing = await db.queryOne<{ id: number }>(
+        'SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?',
+        [username, email]
+    );
+    if (existing) {
+        res.status(409).json(
+            formatApiError(409, 'ConflictHttpException', 'An account with that username or email already exists.')
+        );
+        return;
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+    const result = await db.execute(
+        `INSERT INTO users (
+            uuid, username, email, name_first, name_last, password, language,
+            root_admin, gravatar, account_status, theme_preference, sfx_enabled, sfx_volume
+        ) VALUES (?, ?, ?, ?, ?, ?, 'en', 0, 1, 'pending', ?, 1, 0.65)`,
+        [crypto.randomUUID(), username, email, firstName, lastName, hash, themePreference]
+    );
+
+    await logActivity({
+        event: 'auth:register',
+        ip: req.ip,
+        actorId: result.insertId,
+        subjectType: 'user',
+        subjectId: result.insertId,
+        properties: { username, email, account_status: 'pending' },
+    });
+
+    res.status(201).json({
+        data: {
+            complete: false,
+            pending_approval: true,
+            username,
+            email,
+            message: 'Account registered! Waiting for Admin approval before you can sign in.',
+        },
+    });
+});
+
 router.post('/auth/login', authLimiter, async (req: Request, res: Response) => {
     const identifier = String(req.body?.user || req.body?.username || req.body?.email || '').trim();
     const password = String(req.body?.password || '');
@@ -79,6 +165,28 @@ router.post('/auth/login', authLimiter, async (req: Request, res: Response) => {
         });
         res.status(400).json(
             formatApiError(400, 'InvalidCredentialsException', 'These credentials do not match our records.')
+        );
+        return;
+    }
+
+    if (!user.root_admin && user.account_status === 'pending') {
+        res.status(403).json(
+            formatApiError(
+                403,
+                'AccountPendingApproval',
+                'Your Astro Cloud account is pending Admin approval. Please wait for the host administrator to approve your access.'
+            )
+        );
+        return;
+    }
+
+    if (!user.root_admin && user.account_status === 'rejected') {
+        res.status(403).json(
+            formatApiError(
+                403,
+                'AccountRejected',
+                'Your account registration was declined by an administrator.'
+            )
         );
         return;
     }

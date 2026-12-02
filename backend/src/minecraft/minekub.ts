@@ -1,0 +1,160 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { db } from '../database/connection';
+
+const USER_AGENT = 'AstroCloud/2.0 (https://astrocloud.local)';
+const MINEKUBE_MODRINTH_PROJECT = 'minekube-connect';
+
+export interface MinekubeStatus {
+    installed: boolean;
+    enabled: boolean;
+    jarFile: string | null;
+    endpoint: string | null;
+    customName: string | null;
+    configExists: boolean;
+    platform: string;
+}
+
+const detectedEndpoints = new Map<string, string>();
+
+export function ingestMinekubeLogLine(serverUuid: string, rawLine: string): string | null {
+    const line = rawLine.replace(/\u001b\[[0-9;]*m/g, '').trim();
+    if (!line) return null;
+
+    // Minekube Connect logs endpoints like: "Connected to Minekube! Your address: my-server.play.minekube.net"
+    // or "endpoint: foo.play.minekube.net"
+    const match = line.match(/([a-z0-9][a-z0-9-]*\.play\.minekube\.net)/i);
+    if (match) {
+        const endpoint = match[1].toLowerCase();
+        if (detectedEndpoints.get(serverUuid) !== endpoint) {
+            detectedEndpoints.set(serverUuid, endpoint);
+            void db
+                .execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
+                    endpoint,
+                    serverUuid,
+                ])
+                .catch(() => {});
+        }
+        return endpoint;
+    }
+    return null;
+}
+
+function findMinekubeJar(serverDir: string): string | null {
+    const pluginsDir = path.join(serverDir, 'plugins');
+    if (!fs.existsSync(pluginsDir)) return null;
+    const files = fs.readdirSync(pluginsDir);
+    const match = files.find((f) => /connect.*\.jar$/i.test(f) || /minekube.*\.jar$/i.test(f));
+    return match || null;
+}
+
+function readCustomEndpointName(serverDir: string): string | null {
+    const cfgPath = path.join(serverDir, 'plugins', 'connect', 'config.yml');
+    if (!fs.existsSync(cfgPath)) return null;
+    try {
+        const raw = fs.readFileSync(cfgPath, 'utf8');
+        const m = raw.match(/^\s*endpoint:\s*["']?([a-zA-Z0-9_-]+)["']?/m);
+        return m ? m[1] : null;
+    } catch {
+        return null;
+    }
+}
+
+export function getMinekubeStatus(serverUuid: string, serverDir: string, softwareType = 'paper', dbEndpoint?: string | null, dbEnabled?: number): MinekubeStatus {
+    const jarFile = findMinekubeJar(serverDir);
+    const customName = readCustomEndpointName(serverDir);
+    const configExists = fs.existsSync(path.join(serverDir, 'plugins', 'connect', 'config.yml'));
+    const liveEndpoint = detectedEndpoints.get(serverUuid) || dbEndpoint || (customName ? `${customName}.play.minekube.net` : null);
+    return {
+        installed: Boolean(jarFile),
+        enabled: Boolean(jarFile) || Boolean(dbEnabled),
+        jarFile,
+        endpoint: liveEndpoint,
+        customName,
+        configExists,
+        platform: softwareType,
+    };
+}
+
+export async function installMinekubeConnect(
+    serverUuid: string,
+    serverDir: string,
+    softwareType = 'paper',
+    customEndpoint?: string
+): Promise<{ jarFile: string; endpointHint: string | null }> {
+    const pluginsDir = path.join(serverDir, 'plugins');
+    fs.mkdirSync(pluginsDir, { recursive: true });
+
+    const res = await fetch(`https://api.modrinth.com/v2/project/${MINEKUBE_MODRINTH_PROJECT}/version`, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    });
+    if (!res.ok) {
+        throw new Error(`Modrinth API returned HTTP ${res.status} while fetching Minekube Connect`);
+    }
+    const versions = (await res.json()) as Array<{
+        loaders?: string[];
+        files?: Array<{ url: string; filename: string; primary?: boolean }>;
+    }>;
+
+    const sw = softwareType.toLowerCase();
+    const targetLoader = sw === 'velocity' ? 'velocity' : sw === 'bungeecord' ? 'bungeecord' : 'paper';
+
+    const matchedVer =
+        versions.find((v) => v.loaders?.some((l) => l.toLowerCase() === targetLoader)) ||
+        versions.find((v) => v.loaders?.some((l) => ['paper', 'spigot', 'purpur', 'folia', 'bukkit'].includes(l.toLowerCase()))) ||
+        versions[0];
+
+    const fileObj = matchedVer?.files?.find((f) => f.primary) || matchedVer?.files?.[0];
+    if (!fileObj?.url) {
+        throw new Error('Could not find a downloadable Minekube Connect jar from Modrinth.');
+    }
+
+    const dlRes = await fetch(fileObj.url, { headers: { 'User-Agent': USER_AGENT }, redirect: 'follow' });
+    if (!dlRes.ok) {
+        throw new Error(`Failed to download ${fileObj.filename}: HTTP ${dlRes.status}`);
+    }
+    const buf = Buffer.from(await dlRes.arrayBuffer());
+    const destName = fileObj.filename || 'minekube-connect.jar';
+    fs.writeFileSync(path.join(pluginsDir, destName), buf);
+
+    let endpointHint: string | null = null;
+    const cleanName = String(customEndpoint || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '')
+        .slice(0, 32);
+
+    if (cleanName) {
+        const cfgDir = path.join(pluginsDir, 'connect');
+        fs.mkdirSync(cfgDir, { recursive: true });
+        const cfgPath = path.join(cfgDir, 'config.yml');
+        if (fs.existsSync(cfgPath)) {
+            let raw = fs.readFileSync(cfgPath, 'utf8');
+            if (/^\s*endpoint:/m.test(raw)) {
+                raw = raw.replace(/^\s*endpoint:.*$/m, `endpoint: ${cleanName}`);
+            } else {
+                raw += `\nendpoint: ${cleanName}\n`;
+            }
+            fs.writeFileSync(cfgPath, raw);
+        } else {
+            fs.writeFileSync(cfgPath, `# Generated by Astro Cloud\nendpoint: ${cleanName}\n`);
+        }
+        endpointHint = `${cleanName}.play.minekube.net`;
+        detectedEndpoints.set(serverUuid, endpointHint);
+    }
+
+    await db.execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = COALESCE(?, minekub_endpoint) WHERE uuid = ?', [
+        endpointHint,
+        serverUuid,
+    ]);
+
+    return { jarFile: destName, endpointHint };
+}
+
+export async function removeMinekubeConnect(serverUuid: string, serverDir: string): Promise<void> {
+    const jar = findMinekubeJar(serverDir);
+    if (jar) {
+        fs.rmSync(path.join(serverDir, 'plugins', jar), { force: true });
+    }
+    detectedEndpoints.delete(serverUuid);
+    await db.execute('UPDATE servers SET minekub_enabled = 0, minekub_endpoint = NULL WHERE uuid = ?', [serverUuid]);
+}

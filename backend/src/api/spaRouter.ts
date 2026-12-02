@@ -141,13 +141,14 @@ async function renderSpa(req: Request, res: Response) {
         siteConfiguration,
         isAuthRoute,
         bodyClass: isAuthRoute ? 'bg-neutral-900' : 'bg-neutral-800',
-        mainBundleSrc: versionedMainBundle,
+        mainBundleSrc: '/astro/astro-cloud.js',
     });
 }
 
 router.get('/auth*', renderSpa);
 router.get('/account*', renderSpa);
 router.get('/server*', renderSpa);
+router.get('/admin*', renderSpa);
 router.get('/', renderSpa);
 
 export default router;

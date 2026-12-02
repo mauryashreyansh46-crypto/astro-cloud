@@ -4,6 +4,7 @@ import express from 'express';
 import helmet from 'helmet';
 import adminRouter from './backend/src/api/adminRouter';
 import applicationRouter from './backend/src/api/applicationRouter';
+import astroAdminRouter, { nodeAgentRouter } from './backend/src/api/astroAdminRouter';
 import authRouter from './backend/src/api/authRouter';
 import clientRouter from './backend/src/api/clientRouter';
 import daemonRouter from './backend/src/api/daemonRouter';
@@ -69,11 +70,13 @@ async function bootstrap() {
     app.use(attachSessionUser);
     app.use(csrfProtection);
 
+    app.use('/api/node-agent', nodeAgentRouter);
     app.use(authRouter);
     app.use('/api/client', clientRouter);
+    app.use('/api/admin', astroAdminRouter);
     app.use(applicationRouter);
     app.use(daemonRouter);
-    app.use('/admin', adminRouter);
+    app.use('/admin-legacy', adminRouter);
     app.use(spaRouter);
 
     const httpServer = http.createServer(app);
@@ -85,7 +88,7 @@ async function bootstrap() {
     startScheduler();
 
     httpServer.listen(config.port, '0.0.0.0', () => {
-        logger.info(`Pterodactyl Node.js Panel listening on http://0.0.0.0:${config.port}`, {
+        logger.info(`Astro Cloud Panel listening on http://0.0.0.0:${config.port}`, {
             db: db.getDriver(),
             singleNodeMode: config.singleNodeMode,
         });

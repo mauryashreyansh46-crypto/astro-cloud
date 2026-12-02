@@ -4,6 +4,8 @@ import path from 'node:path';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { ensureJavaRuntime } from '../minecraft/java';
+import { ingestMinekubeLogLine } from '../minecraft/minekub';
+import { playerManager } from '../minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
 import { logger } from '../utils/logger';
 import { buildSafeServerJavaArgs } from '../utils/startup';
@@ -542,6 +544,8 @@ class ServerProcessManager {
 
         const processLine = (line: string) => {
             if (!line) return;
+            playerManager.ingestLogLine(server.uuid, line);
+            ingestMinekubeLogLine(server.uuid, line);
             this.appendLog(server.uuid, managed, line, 'console output');
             if (managed.state === 'starting' && line.includes(doneToken)) {
                 this.markServerRunning(server.uuid, managed);
@@ -594,6 +598,7 @@ class ServerProcessManager {
                 managed.stopTimer = null;
             }
             const wasStopRequested = managed.stopRequested;
+            playerManager.clearOnline(server.uuid);
             managed.process = null;
             managed.state = 'offline';
             managed.startedAt = null;

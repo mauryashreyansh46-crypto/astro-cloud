@@ -59,16 +59,16 @@ const secrets = loadOrGenerateSecrets();
 
 export const config = {
     rootDir: ROOT_DIR,
-    appName: process.env.APP_NAME || 'Pterodactyl',
-    appVersion: process.env.APP_VERSION || '1.15.2-node',
+    appName: process.env.APP_NAME || 'Astro Cloud',
+    appVersion: process.env.APP_VERSION || '2.0.0-astro',
     appUrl: (process.env.APP_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, ''),
     port: Number(process.env.PORT || 3000),
     nodeEnv: process.env.NODE_ENV || 'development',
     appKey: secrets.appKey,
     jwtSecret: secrets.jwtSecret,
-    sessionCookieName: process.env.SESSION_COOKIE_NAME || 'pterodactyl_session',
+    sessionCookieName: process.env.SESSION_COOKIE_NAME || 'astro_cloud_session',
     sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 72)),
-    singleNodeMode: true as const,
+    singleNodeMode: false as const,
 
     db: {
         connection: (process.env.DB_CONNECTION || 'mysql').toLowerCase() as 'mysql' | 'sqlite',

@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { WebSocket, WebSocketServer } from 'ws';
 import { config } from '../config/index';
 import { db } from '../database/connection';
+import { buildNodeWsUrl, callRemoteNode, getNodeForServer, isRemoteNode } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { logger } from '../utils/logger';
 
@@ -41,8 +42,9 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
 
     wss.on('connection', (ws: WebSocket, _req: unknown, serverUuid: string) => {
         let claims: WsJwtClaims | null = null;
-        let cachedServer: { id: number; memory: number; refreshedAt: number } | null = null;
+        let cachedServer: { id: number; memory: number; node_id: number; refreshedAt: number } | null = null;
         let unsubscribe: (() => void) | null = null;
+        let remoteSocket: WebSocket | null = null;
         let expiryTimer: NodeJS.Timeout | null = null;
         const pingTimer = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -56,26 +58,34 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                 unsubscribe();
                 unsubscribe = null;
             }
+            if (remoteSocket) {
+                try {
+                    remoteSocket.close();
+                } catch {
+                    // ignore
+                }
+                remoteSocket = null;
+            }
             if (expiryTimer) {
                 clearTimeout(expiryTimer);
                 expiryTimer = null;
             }
         };
 
-        const getCachedServer = async (forceRefresh = false): Promise<{ id: number; memory: number } | null> => {
+        const getCachedServer = async (forceRefresh = false): Promise<{ id: number; memory: number; node_id: number } | null> => {
             const now = Date.now();
             if (!forceRefresh && cachedServer && now - cachedServer.refreshedAt < 30_000) {
                 return cachedServer;
             }
-            const row = await db.queryOne<{ id: number; memory: number }>(
-                'SELECT id, memory FROM servers WHERE uuid = ?',
+            const row = await db.queryOne<{ id: number; memory: number; node_id: number }>(
+                'SELECT id, memory, node_id FROM servers WHERE uuid = ?',
                 [serverUuid]
             );
             if (!row) {
                 cachedServer = null;
                 return null;
             }
-            cachedServer = { id: row.id, memory: row.memory, refreshedAt: now };
+            cachedServer = { id: row.id, memory: row.memory, node_id: row.node_id, refreshedAt: now };
             return cachedServer;
         };
 
@@ -100,8 +110,8 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                         sendWs(ws, 'jwt error', ['jwt: server mismatch']);
                         return;
                     }
-                    const server = await db.queryOne<{ id: number; status: string | null; memory: number }>(
-                        'SELECT id, status, memory FROM servers WHERE uuid = ?',
+                    const server = await db.queryOne<{ id: number; status: string | null; memory: number; node_id: number }>(
+                        'SELECT id, status, memory, node_id FROM servers WHERE uuid = ?',
                         [serverUuid]
                     );
                     if (!server) {
@@ -115,17 +125,33 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                     }
 
                     claims = decoded;
-                    cachedServer = { id: server.id, memory: server.memory, refreshedAt: Date.now() };
+                    cachedServer = { id: server.id, memory: server.memory, node_id: server.node_id, refreshedAt: Date.now() };
                     sendWs(ws, 'auth success');
 
-                    // Subscribe to live server events
-                    if (unsubscribe) unsubscribe();
-                    unsubscribe = processManager.subscribe(serverUuid, (ev, data) => {
-                        sendWs(ws, ev, data ? [data] : []);
-                    });
+                    const node = await getNodeForServer(server.node_id);
+                    if (isRemoteNode(node)) {
+                        const agentWsUrl = `${buildNodeWsUrl(node!, serverUuid)}?token=${encodeURIComponent(
+                            `${node!.daemon_token_id}.${node!.daemon_token}`
+                        )}`;
+                        remoteSocket = new WebSocket(agentWsUrl);
+                        remoteSocket.on('message', (data) => {
+                            if (ws.readyState === WebSocket.OPEN) {
+                                ws.send(data.toString());
+                            }
+                        });
+                        remoteSocket.on('error', (err) => {
+                            sendWs(ws, 'daemon error', [`Remote node stream error: ${err.message}`]);
+                        });
+                    } else {
+                        // Subscribe to live local server events
+                        if (unsubscribe) unsubscribe();
+                        unsubscribe = processManager.subscribe(serverUuid, (ev, data) => {
+                            sendWs(ws, ev, data ? [data] : []);
+                        });
 
-                    // Send current power state immediately
-                    sendWs(ws, 'status', [processManager.getState(serverUuid)]);
+                        // Send current power state immediately
+                        sendWs(ws, 'status', [processManager.getState(serverUuid)]);
+                    }
 
                     // Schedule token expiring / expired alerts
                     if (expiryTimer) clearTimeout(expiryTimer);
@@ -148,6 +174,7 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                 claims!.permissions.includes('*') || claims!.permissions.includes(perm);
 
             if (event === 'send logs') {
+                if (remoteSocket) return;
                 const logs = processManager.getLogs(serverUuid);
                 for (const line of logs) {
                     sendWs(ws, 'console output', [line]);
@@ -158,6 +185,16 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
             if (event === 'send stats') {
                 const server = await getCachedServer(false);
                 if (!server) return;
+                const node = await getNodeForServer(server.node_id);
+                if (isRemoteNode(node)) {
+                    try {
+                        const stats = await callRemoteNode(node!, 'GET', `/agent/servers/${serverUuid}/resources`);
+                        sendWs(ws, 'stats', [JSON.stringify(stats)]);
+                    } catch {
+                        // ignore transient remote stats fetch failure
+                    }
+                    return;
+                }
                 const stats = await processManager.getStats(server.id, serverUuid, server.memory);
                 sendWs(ws, 'stats', [JSON.stringify(stats)]);
                 return;
@@ -179,7 +216,31 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                 const server = await getCachedServer(true);
                 if (!server) return;
                 try {
-                    await processManager.handlePowerAction(server.id, signal);
+                    const node = await getNodeForServer(server.node_id);
+                    if (isRemoteNode(node)) {
+                        const fullServer = await db.queryOne<any>(
+                            `SELECT s.*, e.software_type, a.port AS primary_port
+                             FROM servers s
+                             JOIN eggs e ON e.id = s.egg_id
+                             LEFT JOIN allocations a ON a.id = s.allocation_id
+                             WHERE s.id = ?`,
+                            [server.id]
+                        );
+                        await callRemoteNode(node!, 'POST', `/agent/servers/${serverUuid}/power`, {
+                            action: signal,
+                            serverMeta: {
+                                software: fullServer?.software_type || 'paper',
+                                mcVersion: 'latest',
+                                jarFile: 'server.jar',
+                                port: fullServer?.primary_port || 25565,
+                                name: fullServer?.name || 'Astro Cloud Server',
+                                memory: fullServer?.memory || 0,
+                                startup: fullServer?.startup,
+                            },
+                        });
+                    } else {
+                        await processManager.handlePowerAction(server.id, signal);
+                    }
                 } catch (err) {
                     sendWs(ws, 'daemon error', [(err as Error).message]);
                 }
@@ -189,6 +250,10 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
             if (event === 'send command') {
                 if (!hasPerm('control.console')) {
                     sendWs(ws, 'daemon error', ['You do not have permission to send console commands.']);
+                    return;
+                }
+                if (remoteSocket && remoteSocket.readyState === WebSocket.OPEN) {
+                    remoteSocket.send(JSON.stringify({ event: 'send command', args: [arg0] }));
                     return;
                 }
                 try {

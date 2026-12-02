@@ -1,0 +1,543 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import bcrypt from 'bcryptjs';
+import { Request, Response, Router } from 'express';
+import { config } from '../config/index';
+import { db } from '../database/connection';
+import { discoverJavaRuntimes } from '../minecraft/java';
+import { formatApiError, getRequestHost, isHttpsRequest, requireAdmin } from '../middleware/auth';
+import { buildNodeBaseUrl, callRemoteNode, isRemoteNode } from '../nodes/nodeBridge';
+import { processManager } from '../processes/ServerProcessManager';
+import { logActivity } from '../services/activityService';
+
+export const nodeAgentRouter = Router();
+
+nodeAgentRouter.post('/heartbeat', async (req: Request, res: Response) => {
+    const auth = req.headers.authorization || '';
+    if (!auth.startsWith('Bearer ')) {
+        res.status(401).json(formatApiError(401, 'Unauthorized', 'Missing agent bearer token.'));
+        return;
+    }
+    const raw = auth.slice(7).trim();
+    const dotIdx = raw.indexOf('.');
+    if (dotIdx <= 0) {
+        res.status(401).json(formatApiError(401, 'Unauthorized', 'Malformed agent token.'));
+        return;
+    }
+    const tokenId = raw.slice(0, dotIdx);
+    const tokenSecret = raw.slice(dotIdx + 1);
+    const node = await db.queryOne<any>('SELECT * FROM nodes WHERE daemon_token_id = ?', [tokenId]);
+    if (!node || node.daemon_token !== tokenSecret) {
+        res.status(401).json(formatApiError(401, 'Unauthorized', 'Invalid node credentials.'));
+        return;
+    }
+
+    const version = String(req.body?.version || '2.0.0-astro-node').slice(0, 64);
+    const systemInfo = req.body?.systemInfo ? JSON.stringify(req.body.systemInfo) : null;
+    await db.execute(
+        'UPDATE nodes SET last_heartbeat_at = CURRENT_TIMESTAMP, agent_version = ?, system_info = ? WHERE id = ?',
+        [version, systemInfo, node.id]
+    );
+    res.json({ ok: true, nodeId: node.id, name: node.name });
+});
+
+const router = Router();
+router.use(requireAdmin);
+
+function buildPanelOrigin(req: Request): string {
+    const proto = isHttpsRequest(req) ? 'https' : 'http';
+    return `${proto}://${getRequestHost(req)}`;
+}
+
+function buildJoinCommand(panelUrl: string, node: any): string {
+    return `PANEL_URL="${panelUrl}" NODE_TOKEN_ID="${node.daemon_token_id}" NODE_TOKEN="${node.daemon_token}" NODE_PORT="${node.daemonListen}" npx tsx astro-node.ts`;
+}
+
+router.get('/overview', async (_req: Request, res: Response) => {
+    const [serversCnt, usersCnt, pendingCnt, nodesCnt, allocCnt, javaRuntimes] = await Promise.all([
+        db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM servers'),
+        db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users'),
+        db.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM users WHERE account_status = 'pending'"),
+        db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM nodes'),
+        db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM allocations'),
+        discoverJavaRuntimes(),
+    ]);
+
+    res.json({
+        appName: config.appName,
+        appVersion: config.appVersion,
+        nodeVersion: process.version,
+        dbDriver: db.getDriver(),
+        stats: {
+            servers: Number(serversCnt?.cnt || 0),
+            users: Number(usersCnt?.cnt || 0),
+            pendingUsers: Number(pendingCnt?.cnt || 0),
+            nodes: Number(nodesCnt?.cnt || 0),
+            allocations: Number(allocCnt?.cnt || 0),
+        },
+        javaRuntimes,
+    });
+});
+
+// =========================================================================
+// Users & Registration Approval
+// =========================================================================
+
+router.get('/users', async (_req: Request, res: Response) => {
+    const users = await db.query<any>(
+        `SELECT u.id, u.uuid, u.username, u.email, u.name_first, u.name_last, u.root_admin,
+                u.account_status, u.approved_at, u.theme_preference, u.created_at,
+                (SELECT COUNT(*) FROM servers s WHERE s.owner_id = u.id) AS servers_count
+         FROM users u
+         ORDER BY CASE WHEN u.account_status = 'pending' THEN 0 ELSE 1 END, u.id DESC`
+    );
+    res.json({ users });
+});
+
+router.post('/users/:id/approve', async (req: Request, res: Response) => {
+    await db.execute(
+        "UPDATE users SET account_status = 'approved', approved_at = CURRENT_TIMESTAMP, approved_by = ? WHERE id = ?",
+        [req.user!.id, req.params.id]
+    );
+    await logActivity({
+        event: 'admin:user.approve',
+        ip: req.ip,
+        actorId: req.user!.id,
+        subjectType: 'user',
+        subjectId: Number(req.params.id),
+    });
+    res.json({ ok: true });
+});
+
+router.post('/users/:id/reject', async (req: Request, res: Response) => {
+    if (Number(req.params.id) === req.user!.id) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot reject your own admin account.'));
+        return;
+    }
+    await db.execute("UPDATE users SET account_status = 'rejected' WHERE id = ?", [req.params.id]);
+    await db.execute('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
+    await logActivity({
+        event: 'admin:user.reject',
+        ip: req.ip,
+        actorId: req.user!.id,
+        subjectType: 'user',
+        subjectId: Number(req.params.id),
+    });
+    res.json({ ok: true });
+});
+
+router.post('/users/:id/toggle-admin', async (req: Request, res: Response) => {
+    if (Number(req.params.id) === req.user!.id) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot change your own admin role.'));
+        return;
+    }
+    const u = await db.queryOne<{ root_admin: number }>('SELECT root_admin FROM users WHERE id = ?', [req.params.id]);
+    if (!u) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'User not found.'));
+        return;
+    }
+    const nextAdmin = u.root_admin ? 0 : 1;
+    await db.execute('UPDATE users SET root_admin = ? WHERE id = ?', [nextAdmin, req.params.id]);
+    res.json({ ok: true, root_admin: Boolean(nextAdmin) });
+});
+
+router.post('/users', async (req: Request, res: Response) => {
+    const { username, email, name_first, name_last, password, root_admin } = req.body || {};
+    if (!username || !email || !name_first || !name_last || !password || String(password).length < 8) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'All fields and min 8 char password required.'));
+        return;
+    }
+    const existing = await db.queryOne('SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?', [
+        String(username).trim().toLowerCase(),
+        String(email).trim().toLowerCase(),
+    ]);
+    if (existing) {
+        res.status(409).json(formatApiError(409, 'ConflictHttpException', 'Username or email already exists.'));
+        return;
+    }
+    const hash = await bcrypt.hash(String(password), 10);
+    const ins = await db.execute(
+        `INSERT INTO users (uuid, username, email, name_first, name_last, password, language, root_admin, gravatar, account_status, approved_at, approved_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'en', ?, 1, 'approved', CURRENT_TIMESTAMP, ?)`,
+        [
+            crypto.randomUUID(),
+            String(username).trim().toLowerCase(),
+            String(email).trim().toLowerCase(),
+            String(name_first).trim(),
+            String(name_last).trim(),
+            hash,
+            root_admin ? 1 : 0,
+            req.user!.id,
+        ]
+    );
+    res.status(201).json({ ok: true, id: ins.insertId });
+});
+
+router.delete('/users/:id', async (req: Request, res: Response) => {
+    if (Number(req.params.id) === req.user!.id) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot delete your own account.'));
+        return;
+    }
+    const owned = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM servers WHERE owner_id = ?', [req.params.id]);
+    if (Number(owned?.cnt || 0) > 0) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Delete or reassign user servers first.'));
+        return;
+    }
+    await db.execute('DELETE FROM users WHERE id = ?', [req.params.id]);
+    res.json({ ok: true });
+});
+
+// =========================================================================
+// Multi-Node Management & Allocations
+// =========================================================================
+
+router.get('/nodes', async (req: Request, res: Response) => {
+    const panelOrigin = buildPanelOrigin(req);
+    const nodes = await db.query<any>(
+        `SELECT n.*, l.short AS location_short,
+                (SELECT COUNT(*) FROM servers s WHERE s.node_id = n.id) AS servers_count,
+                (SELECT COUNT(*) FROM allocations a WHERE a.node_id = n.id) AS allocations_count
+         FROM nodes n
+         LEFT JOIN locations l ON l.id = n.location_id
+         ORDER BY n.id ASC`
+    );
+    const enriched = nodes.map((n) => {
+        let sysInfo: any = null;
+        try {
+            sysInfo = n.system_info ? JSON.parse(n.system_info) : null;
+        } catch {
+            sysInfo = null;
+        }
+        const hbMs = n.last_heartbeat_at ? new Date(n.last_heartbeat_at.includes('T') ? n.last_heartbeat_at : n.last_heartbeat_at.replace(' ', 'T') + 'Z').getTime() : 0;
+        const online = n.id === 1 || (hbMs > 0 && Date.now() - hbMs < 45_000);
+        return {
+            ...n,
+            online,
+            system_info: sysInfo,
+            joinCommand: n.id === 1 ? null : buildJoinCommand(panelOrigin, n),
+        };
+    });
+    const locations = await db.query<any>('SELECT * FROM locations ORDER BY id ASC');
+    res.json({ nodes: enriched, locations });
+});
+
+router.post('/nodes', async (req: Request, res: Response) => {
+    const { name, description, fqdn, scheme, daemonListen, memory, disk, location_id, ports_range, alloc_ip, daemon_token_id, daemon_token } = req.body || {};
+    if (!name || !fqdn) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Node name and FQDN/IP are required.'));
+        return;
+    }
+
+    const tokenId = String(daemon_token_id || '').trim() || crypto.randomBytes(8).toString('hex');
+    const tokenSecret = String(daemon_token || '').trim() || crypto.randomBytes(32).toString('hex');
+    const nodeUuid = crypto.randomUUID();
+    const locId = Number(location_id || 1);
+
+    const ins = await db.execute(
+        `INSERT INTO nodes (
+            uuid, public, name, description, location_id, fqdn, scheme, behind_proxy,
+            maintenance_mode, memory, memory_overallocate, disk, disk_overallocate,
+            upload_size, daemon_token_id, daemon_token, daemonListen, daemonSFTP, daemonBase, node_type
+        ) VALUES (?, 1, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, 0, 100, ?, ?, ?, 2022, './storage/node-servers', 'remote')`,
+        [
+            nodeUuid,
+            String(name).trim(),
+            String(description || 'Remote Astro-Node VPS').trim(),
+            locId,
+            String(fqdn).trim(),
+            scheme === 'https' ? 'https' : 'http',
+            Math.max(512, Number(memory || 8192)),
+            Math.max(1024, Number(disk || 51200)),
+            tokenId,
+            tokenSecret,
+            Number(daemonListen || 8080),
+        ]
+    );
+
+    const nodeId = ins.insertId;
+    const ip = String(alloc_ip || '0.0.0.0').trim();
+    const rangeStr = String(ports_range || '25565-25575').trim();
+    const ports: number[] = [];
+    for (const part of rangeStr.split(',')) {
+        const t = part.trim();
+        if (t.includes('-')) {
+            const [s, e] = t.split('-').map(Number);
+            if (Number.isInteger(s) && Number.isInteger(e) && e >= s && e - s <= 100) {
+                for (let p = s; p <= e; p++) ports.push(p);
+            }
+        } else {
+            const p = Number(t);
+            if (Number.isInteger(p) && p >= 1024 && p <= 65535) ports.push(p);
+        }
+    }
+    for (const port of ports) {
+        await db.execute('INSERT INTO allocations (node_id, ip, port, notes) VALUES (?, ?, ?, ?)', [
+            nodeId,
+            ip,
+            port,
+            port === 25565 ? 'Primary Node Port' : null,
+        ]);
+    }
+
+    const created = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [nodeId]);
+    res.status(201).json({
+        ok: true,
+        node: created,
+        joinCommand: buildJoinCommand(buildPanelOrigin(req), created),
+    });
+});
+
+router.delete('/nodes/:id', async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (id === 1) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot delete the built-in Local Node.'));
+        return;
+    }
+    const cnt = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM servers WHERE node_id = ?', [id]);
+    if (Number(cnt?.cnt || 0) > 0) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Move or delete servers on this node first.'));
+        return;
+    }
+    await db.execute('DELETE FROM nodes WHERE id = ?', [id]);
+    res.json({ ok: true });
+});
+
+router.get('/nodes/:id/allocations', async (req: Request, res: Response) => {
+    const allocations = await db.query<any>(
+        `SELECT a.*, s.name AS server_name
+         FROM allocations a
+         LEFT JOIN servers s ON s.id = a.server_id
+         WHERE a.node_id = ?
+         ORDER BY a.port ASC`,
+        [req.params.id]
+    );
+    res.json({ allocations });
+});
+
+router.post('/nodes/:id/allocations', async (req: Request, res: Response) => {
+    const nodeId = Number(req.params.id);
+    const ip = String(req.body?.ip || '0.0.0.0').trim();
+    const ipAlias = req.body?.ip_alias ? String(req.body.ip_alias).trim() : null;
+    const portsRaw = String(req.body?.ports || '').trim();
+    const ports: number[] = [];
+    for (const part of portsRaw.split(',')) {
+        const t = part.trim();
+        if (t.includes('-')) {
+            const [s, e] = t.split('-').map(Number);
+            if (Number.isInteger(s) && Number.isInteger(e) && e >= s && e - s <= 100) {
+                for (let p = s; p <= e; p++) ports.push(p);
+            }
+        } else {
+            const p = Number(t);
+            if (Number.isInteger(p) && p >= 1024 && p <= 65535) ports.push(p);
+        }
+    }
+    let added = 0;
+    for (const port of ports) {
+        const exists = await db.queryOne('SELECT id FROM allocations WHERE node_id = ? AND ip = ? AND port = ?', [
+            nodeId,
+            ip,
+            port,
+        ]);
+        if (!exists) {
+            await db.execute('INSERT INTO allocations (node_id, ip, ip_alias, port) VALUES (?, ?, ?, ?)', [
+                nodeId,
+                ip,
+                ipAlias,
+                port,
+            ]);
+            added++;
+        }
+    }
+    res.json({ ok: true, added });
+});
+
+// =========================================================================
+// Multi-Node Server Management
+// =========================================================================
+
+router.get('/servers', async (_req: Request, res: Response) => {
+    const [servers, nodes, eggs, users, freeAllocations] = await Promise.all([
+        db.query<any>(
+            `SELECT s.*, u.username AS owner_username, e.name AS egg_name, e.software_type, n.name AS node_name, a.ip, a.port
+             FROM servers s
+             JOIN users u ON u.id = s.owner_id
+             JOIN eggs e ON e.id = s.egg_id
+             JOIN nodes n ON n.id = s.node_id
+             LEFT JOIN allocations a ON a.id = s.allocation_id
+             ORDER BY s.id DESC`
+        ),
+        db.query<any>('SELECT id, name, fqdn, node_type FROM nodes ORDER BY id ASC'),
+        db.query<any>('SELECT id, name, software_type, nest_id FROM eggs ORDER BY id ASC'),
+        db.query<any>("SELECT id, username, email, account_status FROM users WHERE account_status = 'approved' OR root_admin = 1 ORDER BY id ASC"),
+        db.query<any>('SELECT * FROM allocations WHERE server_id IS NULL ORDER BY node_id ASC, port ASC'),
+    ]);
+    res.json({ servers, nodes, eggs, users, freeAllocations });
+});
+
+router.post('/servers', async (req: Request, res: Response) => {
+    const {
+        name,
+        owner_id,
+        node_id,
+        allocation_id,
+        egg_id,
+        memory,
+        disk,
+        cpu,
+        minecraft_version,
+        description,
+    } = req.body || {};
+
+    if (!name || !owner_id || !egg_id) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Server name, owner, and software egg are required.'));
+        return;
+    }
+
+    const targetNodeId = Number(node_id || 1);
+    let alloc: any = null;
+    if (allocation_id) {
+        alloc = await db.queryOne<any>('SELECT * FROM allocations WHERE id = ? AND server_id IS NULL', [
+            Number(allocation_id),
+        ]);
+    } else {
+        alloc = await db.queryOne<any>(
+            'SELECT * FROM allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1',
+            [targetNodeId]
+        );
+    }
+
+    if (!alloc) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'No free allocation available on selected node.'));
+        return;
+    }
+
+    const egg = await db.queryOne<any>('SELECT * FROM eggs WHERE id = ?', [Number(egg_id)]);
+    if (!egg) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Software egg not found.'));
+        return;
+    }
+
+    const uuid = crypto.randomUUID();
+    const uuidShort = uuid.split('-')[0];
+    const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [alloc.node_id]);
+
+    const resIns = await db.execute(
+        `INSERT INTO servers (
+            uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id,
+            memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id,
+            startup, image, allocation_limit, database_limit, backup_limit, installed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 500, ?, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP)`,
+        [
+            uuid,
+            uuidShort,
+            alloc.node_id,
+            String(name).trim(),
+            String(description || '').trim(),
+            isRemoteNode(node) ? null : 'installing',
+            Number(owner_id),
+            Math.max(0, Number(memory ?? 2048)),
+            Math.max(0, Number(disk ?? 10240)),
+            Math.max(0, Number(cpu ?? 0)),
+            alloc.id,
+            egg.nest_id,
+            egg.id,
+            egg.startup,
+        ]
+    );
+    const serverId = resIns.insertId;
+    await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [serverId, alloc.id]);
+
+    const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);
+    for (const ev of eggVars) {
+        let val = ev.default_value;
+        if (ev.env_variable === 'MINECRAFT_VERSION' && minecraft_version) {
+            val = String(minecraft_version).trim();
+        }
+        await db.execute('INSERT INTO server_variables (server_id, variable_id, variable_value) VALUES (?, ?, ?)', [
+            serverId,
+            ev.id,
+            val,
+        ]);
+    }
+
+    if (isRemoteNode(node)) {
+        try {
+            await callRemoteNode(node, 'POST', `/agent/servers/${uuid}/software`, {
+                software: egg.software_type || 'paper',
+                mcVersion: minecraft_version || 'latest',
+                jarFile: 'server.jar',
+                port: alloc.port,
+                name: String(name).trim(),
+            });
+        } catch {
+            // Remote node will install on first start if currently unreachable
+        }
+    } else {
+        fs.mkdirSync(path.join(config.paths.serversDir, uuid), { recursive: true });
+        processManager.installServer(serverId).catch(() => {});
+    }
+
+    res.status(201).json({ ok: true, id: serverId, uuid });
+});
+
+router.post('/servers/:id/suspend', async (req: Request, res: Response) => {
+    const server = await db.queryOne<any>('SELECT * FROM servers WHERE id = ?', [req.params.id]);
+    if (!server) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Server not found.'));
+        return;
+    }
+    if (server.status === 'suspended') {
+        await db.execute('UPDATE servers SET status = NULL WHERE id = ?', [server.id]);
+        res.json({ ok: true, suspended: false });
+    } else {
+        const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [server.node_id]);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node, 'POST', `/agent/servers/${server.uuid}/power`, { action: 'kill' }).catch(() => {});
+        } else {
+            await processManager.stopServer(server.id, true);
+        }
+        await db.execute("UPDATE servers SET status = 'suspended' WHERE id = ?", [server.id]);
+        res.json({ ok: true, suspended: true });
+    }
+});
+
+router.delete('/servers/:id', async (req: Request, res: Response) => {
+    const server = await db.queryOne<any>('SELECT * FROM servers WHERE id = ?', [req.params.id]);
+    if (!server) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Server not found.'));
+        return;
+    }
+    const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [server.node_id]);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node, 'POST', `/agent/servers/${server.uuid}/power`, { action: 'kill' }).catch(() => {});
+    } else {
+        await processManager.stopServer(server.id, true);
+    }
+    await db.execute('UPDATE allocations SET server_id = NULL WHERE server_id = ?', [server.id]);
+    await db.execute('DELETE FROM servers WHERE id = ?', [server.id]);
+    fs.rmSync(path.join(config.paths.serversDir, server.uuid), { recursive: true, force: true });
+    fs.rmSync(path.join(config.paths.backupsDir, server.uuid), { recursive: true, force: true });
+    res.json({ ok: true });
+});
+
+router.get('/settings', async (_req: Request, res: Response) => {
+    const rows = await db.query<{ key: string; value: string }>('SELECT `key`, value FROM settings');
+    const settings: Record<string, string> = {};
+    for (const r of rows) settings[r.key] = r.value;
+    res.json({ settings });
+});
+
+router.put('/settings', async (req: Request, res: Response) => {
+    const appName = String(req.body?.appName || config.appName).trim();
+    const exists = await db.queryOne('SELECT id FROM settings WHERE `key` = ?', ['settings:app:name']);
+    if (exists) {
+        await db.execute('UPDATE settings SET value = ? WHERE `key` = ?', [appName, 'settings:app:name']);
+    } else {
+        await db.execute('INSERT INTO settings (`key`, value) VALUES (?, ?)', ['settings:app:name', appName]);
+    }
+    res.json({ ok: true });
+});
+
+export default router;

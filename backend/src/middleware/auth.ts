@@ -15,6 +15,10 @@ export interface AuthUser {
     root_admin: number;
     use_totp: number;
     totp_secret: string | null;
+    account_status?: string;
+    theme_preference?: string;
+    sfx_enabled?: number;
+    sfx_volume?: number;
     created_at: string;
     updated_at: string;
 }
@@ -153,7 +157,7 @@ export async function attachSessionUser(req: Request, _res: Response, next: Next
                 : '';
             if (session && new Date(expStr).getTime() > Date.now()) {
                 const user = await db.queryOne<AuthUser>('SELECT * FROM users WHERE id = ?', [session.user_id]);
-                if (user) {
+                if (user && (user.root_admin || !user.account_status || user.account_status === 'approved')) {
                     req.user = user;
                     req.sessionId = sid;
                     if (shouldRecordActivityWrite(`sess:${sid}`)) {
@@ -182,8 +186,8 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
         next();
         return;
     }
-    // Signed daemon upload endpoints are authenticated via JWT query token
-    if (req.path.startsWith('/api/daemon/')) {
+    // Signed daemon upload endpoints and remote astro-node heartbeats use token auth
+    if (req.path.startsWith('/api/daemon/') || req.path.startsWith('/api/node-agent/')) {
         next();
         return;
     }
