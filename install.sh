@@ -501,7 +501,17 @@ install_npm_deps() {
     export_runtime_path
     cd "$APP_DIR"
     log "Installing Node.js dependencies..."
-    npm install --omit=dev
+    export UV_THREADPOOL_SIZE=1
+    export NODE_OPTIONS="--max-old-space-size=512"
+    if ! npm install --omit=dev --no-audit --no-fund --maxsockets=3; then
+        warn "npm install hit an error; retrying with single-socket mode..."
+        npm cache clean --force >/dev/null 2>&1 || true
+        npm install --omit=dev --no-audit --no-fund --maxsockets=1
+    fi
+    if [[ ! -x "${APP_DIR}/node_modules/.bin/tsx" ]]; then
+        err "tsx binary missing after npm install. Check available RAM/disk."
+        return 1
+    fi
     ok "Node.js dependencies installed."
 }
 
@@ -662,9 +672,13 @@ action_install() {
 
     step "[6/7] Configuring SQLite, Installing Dependencies & Creating Admin"
     configure_sqlite_env "$panel_port"
-    install_npm_deps
+    install_npm_deps || return 1
     local tsx_bin
-    tsx_bin="$(find_tsx_bin)"
+    tsx_bin="$(find_tsx_bin 2>/dev/null || true)"
+    if [[ -z "$tsx_bin" ]]; then
+        err "tsx binary not found. Cannot seed database."
+        return 1
+    fi
     cd "$APP_DIR"
     "$tsx_bin" scripts/cli.ts seed
     "$tsx_bin" scripts/cli.ts create-admin "$INPUT_ADMIN_EMAIL" "$INPUT_ADMIN_USERNAME" "$INPUT_ADMIN_PASSWORD"
