@@ -220,6 +220,8 @@ class DiscordBotManager {
         }
     }
 
+    private createDrafts = new Map<string, { targetId: string; software: string; nodeId: number }>();
+
     private async handleInteraction(botRow: any, interaction: any): Promise<void> {
         if (interaction.type === 2) {
             const prefix = String(botRow.prefix || '!');
@@ -240,7 +242,79 @@ class DiscordBotManager {
             await this.handleCommand(botRow, syntheticMsg);
             return;
         }
+        if (interaction.type === 5) {
+            const customId = String(interaction.data?.custom_id || '');
+            if (customId.startsWith('ac:wiz:submit:')) {
+                const [, , , authorId, targetId] = customId.split(':');
+                const draft = this.createDrafts.get(`${authorId}:${targetId}`) || { targetId, software: 'paper', nodeId: 0 };
+                const vals: Record<string, string> = {};
+                for (const rowComp of interaction.data?.components || []) {
+                    for (const c of rowComp.components || []) vals[c.custom_id] = String(c.value || '').trim();
+                }
+                const prefix = String(botRow.prefix || '!');
+                const cmds = this.parseCmds(botRow.custom_commands);
+                const sName = (vals.name || 'mc-server').replace(/\s+/g, '-');
+                const sVer = vals.version || 'latest';
+                const sRam = vals.ram_mb || '2048';
+                const sDisk = vals.disk_mb || '5000';
+                const sDays = vals.days || '30';
+                await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ type: 4, data: { content: `Deploying **${sName}** (${draft.software} ${sVer})...`, flags: 64 } }),
+                }).catch(() => {});
+                await this.handleCommand(botRow, {
+                    content: `${prefix}${cmds.create} ${sName} <@${targetId}> ${draft.software} ${sVer} ${sRam} ${sDisk} ${sDays} true`,
+                    author: interaction.member?.user || interaction.user,
+                    channel_id: interaction.channel_id,
+                    guild_id: interaction.guild_id,
+                });
+                return;
+            }
+        }
         const customId = String(interaction.data?.custom_id || '');
+        if (customId.startsWith('ac:wiz:')) {
+            const [, action, authorId, targetId] = customId.split(':');
+            const key = `${authorId}:${targetId}`;
+            const draft = this.createDrafts.get(key) || { targetId, software: 'paper', nodeId: 0 };
+            if (action === 'sw') {
+                draft.software = String(interaction.data?.values?.[0] || 'paper');
+                this.createDrafts.set(key, draft);
+                await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 6 }),
+                }).catch(() => {});
+                return;
+            }
+            if (action === 'node') {
+                draft.nodeId = Number(interaction.data?.values?.[0] || 0);
+                this.createDrafts.set(key, draft);
+                await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 6 }),
+                }).catch(() => {});
+                return;
+            }
+            if (action === 'modal') {
+                await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        type: 9,
+                        data: {
+                            custom_id: `ac:wiz:submit:${authorId}:${targetId}`,
+                            title: 'Deploy Minecraft Server',
+                            components: [
+                                { type: 1, components: [{ type: 4, custom_id: 'name', label: 'Server Name', style: 1, placeholder: 'pinehut', required: true }] },
+                                { type: 1, components: [{ type: 4, custom_id: 'version', label: 'Minecraft Version', style: 1, value: 'latest', required: true }] },
+                                { type: 1, components: [{ type: 4, custom_id: 'ram_mb', label: 'RAM (MiB)', style: 1, value: '3000', required: true }] },
+                                { type: 1, components: [{ type: 4, custom_id: 'disk_mb', label: 'Disk (MiB)', style: 1, value: '5000', required: true }] },
+                                { type: 1, components: [{ type: 4, custom_id: 'days', label: 'Duration Days (0 = Lifetime)', style: 1, value: '30', required: true }] },
+                            ],
+                        },
+                    }),
+                }).catch(() => {});
+                return;
+            }
+        }
         if (!customId.startsWith('ac:')) return;
         const parts = customId.split(':');
         const kind = parts[1];
@@ -424,8 +498,54 @@ class DiscordBotManager {
             const autoStart = args[7] === 'true';
 
             if (!name || !targetArg) {
+                const rawTarget = (name && name.startsWith('<@') ? name : targetArg) || `<@${authorId}>`;
+                const targetId = rawTarget.replace(/[<@!>]/g, '') || authorId;
+                this.createDrafts.set(`${authorId}:${targetId}`, { targetId, software: 'paper', nodeId: 0 });
+                const nodes = await db.query<any>('SELECT id, name, fqdn FROM nodes ORDER BY id ASC LIMIT 25');
+                const nodeOptions = nodes.length
+                    ? nodes.map((n: any) => ({ label: n.name, value: String(n.id), description: n.fqdn || 'Node' }))
+                    : [{ label: 'Local Node', value: '0', description: 'Default local node' }];
                 await this.sendChannel(token, channelId, {
-                    content: `Usage: \`${prefix}${cmds.create} <name> <@user|username> [paper] [latest] [ram_mb] [disk_mb] [days] [autostart:true|false]\``,
+                    embeds: [{
+                        title: 'Minecraft Server Creation',
+                        color: 0x3b82f6,
+                        description: `Creating server for <@${targetId}>.\n1. Choose **Software** & **Node** below.\n2. Click **Enter Specs & Deploy** to fill Name, Version, RAM, Disk & Days.`,
+                    }],
+                    components: [
+                        {
+                            type: 1,
+                            components: [{
+                                type: 3,
+                                custom_id: `ac:wiz:sw:${authorId}:${targetId}`,
+                                placeholder: 'Select Server Software (default: Paper)',
+                                options: [
+                                    { label: 'Paper', value: 'paper', description: 'High performance Bukkit/Spigot fork' },
+                                    { label: 'Purpur', value: 'purpur', description: 'Optimized Paper fork' },
+                                    { label: 'Vanilla', value: 'vanilla', description: 'Official Mojang server' },
+                                    { label: 'Fabric', value: 'fabric', description: 'Lightweight modding' },
+                                    { label: 'Forge', value: 'forge', description: 'Classic modding' },
+                                ],
+                            }],
+                        },
+                        {
+                            type: 1,
+                            components: [{
+                                type: 3,
+                                custom_id: `ac:wiz:node:${authorId}:${targetId}`,
+                                placeholder: 'Select a Node for the Server',
+                                options: nodeOptions,
+                            }],
+                        },
+                        {
+                            type: 1,
+                            components: [{
+                                type: 2,
+                                style: 1,
+                                label: 'Enter Specs & Deploy',
+                                custom_id: `ac:wiz:modal:${authorId}:${targetId}`,
+                            }],
+                        },
+                    ],
                 });
                 return;
             }
@@ -518,6 +638,29 @@ class DiscordBotManager {
                 await db.execute('UPDATE servers SET status = NULL, expires_at = ?, expiry_warned_at = NULL WHERE id = ?', [nextExp, srv.id]);
                 await this.sendChannel(token, channelId, { content: `Unsuspended **${srv.name}** for ${extraDays} days!` });
             }
+            return;
+        }
+
+        if (cmd === 'dm-everyone' || cmd === 'dmeveryone') {
+            if (!isAdmin) return;
+            const text = args.join(' ').trim();
+            if (!text || !msg.guild_id) {
+                await this.sendChannel(token, channelId, { content: `Usage (in server): \`${prefix}dm-everyone <message>\`` });
+                return;
+            }
+            const mRes = await fetch(`https://discord.com/api/v10/guilds/${msg.guild_id}/members?limit=1000`, {
+                headers: { Authorization: `Bot ${token}` },
+            });
+            const members: any[] = mRes.ok ? ((await mRes.json()) as any[]) : [];
+            let sent = 0;
+            for (const m of members) {
+                if (m.user?.bot || !m.user?.id) continue;
+                await this.sendDM(token, String(m.user.id), {
+                    embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
+                });
+                sent += 1;
+            }
+            await this.sendChannel(token, channelId, { content: `Sent DM to **${sent}** server members.` });
             return;
         }
 
