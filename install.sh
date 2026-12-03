@@ -1153,10 +1153,11 @@ action_cloudflare_pm2() {
     printf "   %s[2]%s Start Named Tunnel (Cloudflare Zero Trust Token)\n" "${C_CYAN}" "${C_RESET}"
     printf "   %s[3]%s Tunnel Status & Recent Logs\n" "${C_BLUE}" "${C_RESET}"
     printf "   %s[4]%s Stop & Remove Cloudflare PM2 Process\n" "${C_RED}" "${C_RESET}"
+    printf "   %s[5]%s Connect Custom Domain (No ZeroTrust — Caddy Auto-SSL)\n" "${C_YELLOW}" "${C_RESET}"
     printf "   %s[0]%s Back to Main Menu\n\n" "${C_DIM}" "${C_RESET}"
 
     local cf_choice=""
-    read -r -p "${C_BOLD}${C_YELLOW}Choose Cloudflare action [0-4]: ${C_RESET}" cf_choice
+    read -r -p "${C_BOLD}${C_YELLOW}Choose Cloudflare action [0-5]: ${C_RESET}" cf_choice
     case "$cf_choice" in
         1) start_cloudflare_pm2_quick "$panel_port" ;;
         2) start_cloudflare_pm2_token "$panel_port" ;;
@@ -1172,6 +1173,30 @@ action_cloudflare_pm2() {
             "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
             "$pm2_bin" save >/dev/null 2>&1 || true
             ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}'."
+            ;;
+        5)
+            local custom_dom caddy_bin pub_ip
+            read -r -p "${C_YELLOW}Enter your Custom Domain (e.g. panel.yourdomain.com): ${C_RESET}" custom_dom
+            if [[ -z "$custom_dom" ]]; then
+                err "Domain is required."
+                return 1
+            fi
+            mkdir -p "${APP_DIR}/runtime/bin"
+            caddy_bin="${APP_DIR}/runtime/bin/caddy"
+            if [[ ! -x "$caddy_bin" ]]; then
+                detect_os
+                log "Downloading Caddy reverse proxy (${NODE_ARCH})..."
+                curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=${NODE_ARCH}" -o "$caddy_bin"
+                chmod +x "$caddy_bin"
+            fi
+            printf "%s {\n    reverse_proxy 127.0.0.1:%s\n}\n" "$custom_dom" "$panel_port" > "${APP_DIR}/runtime/Caddyfile"
+            "$pm2_bin" delete "astro-caddy" >/dev/null 2>&1 || true
+            "$pm2_bin" start "$caddy_bin" --interpreter none --name "astro-caddy" -- run --config "${APP_DIR}/runtime/Caddyfile"
+            "$pm2_bin" save >/dev/null 2>&1 || true
+            pub_ip="$(curl -fsSL https://api.ipify.org 2>/dev/null || echo 'YOUR_VPS_IP')"
+            ok "Caddy Reverse Proxy started for https://${custom_dom} -> 127.0.0.1:${panel_port}"
+            echo "In Cloudflare DNS (NO ZeroTrust needed), add an A record:"
+            echo "  Type: A | Name: ${custom_dom} | Content: ${pub_ip} | Proxy: Proxied (Orange Cloud)"
             ;;
         0|q|Q|"")
             return 0
