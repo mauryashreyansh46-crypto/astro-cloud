@@ -1903,14 +1903,19 @@ router.post('/servers/:server/online-mode', requireServerAccess('file.update'), 
         raw = setProp(raw, 'enforce-secure-profile', onlineMode ? 'true' : 'false');
         fs.writeFileSync(propsPath, raw);
 
-        // Also update Minekube / Gate plugin configs if present
-        for (const rel of ['plugins/MinekubeConnect/config.yml', 'plugins/minekube-connect/config.yml', 'plugins/Gate/config.yml']) {
+        // Also update Minekube / Connect / Gate plugin configs if present
+        for (const rel of ['plugins/connect/config.yml', 'plugins/MinekubeConnect/config.yml', 'plugins/minekube-connect/config.yml', 'plugins/Gate/config.yml']) {
             const p = path.join(serverDir, rel);
             if (!fs.existsSync(p)) continue;
             let cfg = fs.readFileSync(p, 'utf8');
+            if (/allowOfflineModePlayers\s*:/i.test(cfg)) {
+                cfg = cfg.replace(/allowOfflineModePlayers\s*:\s*(true|false)/gi, `allowOfflineModePlayers: ${!onlineMode}`);
+            } else if (rel.includes('plugins/connect/')) {
+                cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+            }
             if (/offlineMode\s*:/i.test(cfg)) {
                 cfg = cfg.replace(/offlineMode\s*:\s*(true|false)/gi, `offlineMode: ${!onlineMode}`);
-            } else {
+            } else if (!rel.includes('plugins/connect/')) {
                 cfg += `\nofflineMode: ${!onlineMode}\n`;
             }
             if (/onlineMode\s*:/i.test(cfg)) {
