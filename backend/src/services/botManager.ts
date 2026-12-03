@@ -274,7 +274,7 @@ class DiscordBotManager {
         }
         const customId = String(interaction.data?.custom_id || '');
         if (customId.startsWith('ac:wiz:')) {
-            const [, action, authorId, targetId] = customId.split(':');
+            const [, , action, authorId, targetId] = customId.split(':');
             const key = `${authorId}:${targetId}`;
             const draft = this.createDrafts.get(key) || { targetId, software: 'paper', nodeId: 0 };
             if (action === 'sw') {
