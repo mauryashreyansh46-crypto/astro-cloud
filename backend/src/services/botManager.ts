@@ -181,6 +181,14 @@ class DiscordBotManager {
         }).catch(() => {});
     }
 
+    private async getPublicAppUrl(): Promise<string> {
+        try {
+            const row = await db.queryOne<{ value: string }>("SELECT value FROM settings WHERE `key` = 'settings:app:url' LIMIT 1");
+            if (row?.value && row.value.trim()) return row.value.trim().replace(/\/+$/, '');
+        } catch {}
+        return config.appUrl.replace(/\/+$/, '');
+    }
+
     private async handleCommand(botRow: any, msg: any): Promise<void> {
         if (msg.author?.bot) return;
         const prefix = String(botRow.prefix || '!');
@@ -192,7 +200,11 @@ class DiscordBotManager {
         try { perms = JSON.parse(botRow.permissions || '[]'); } catch { perms = []; }
         const cmds = this.parseCmds(botRow.custom_commands);
         const args = raw.slice(prefix.length).trim().split(/\s+/);
-        const cmd = (args.shift() || '').toLowerCase();
+        let cmd = (args.shift() || '').toLowerCase();
+        // Friendly command aliases so common variations always work
+        if (['list', 'list-server', 'list_server', 'list-servers', 'list_servers'].includes(cmd)) cmd = cmds.servers;
+        if (['create-mc', 'create-server', 'create'].includes(cmd)) cmd = cmds.create;
+        if (['add-admin', 'add_admin', 'admin'].includes(cmd)) cmd = cmds.admin_add;
         const channelId = msg.channel_id;
         const token = botRow.token;
         const authorId = String(msg.author?.id || '');
@@ -216,9 +228,12 @@ class DiscordBotManager {
         }
 
         if (cmd === cmds.admin_add) {
-            if (!isAdmin) {
+            if (!isAdmin && botRow.primary_admin_id) {
                 await this.sendChannel(token, channelId, { content: 'Only the Primary Bot Admin can add admins.' });
                 return;
+            }
+            if (!botRow.primary_admin_id && authorId) {
+                await db.execute('UPDATE discord_bots SET primary_admin_id = ? WHERE id = ?', [authorId, botRow.id]);
             }
             const mention = (args[0] || '').replace(/[<@!>]/g, '');
             if (!mention) {
@@ -374,12 +389,13 @@ class DiscordBotManager {
             });
 
             if (discordMentionId) {
+                const publicUrl = await this.getPublicAppUrl();
                 await this.sendDM(token, discordMentionId, {
                     embeds: [
                         {
                             title: 'Your Astro Cloud Server is Ready!',
                             color: 0x3b82f6,
-                            description: `Server **${name}** has been deployed for you!\nRegister/Login at: ${config.appUrl}/auth/register\nUse \`${prefix}${cmds.manage} ${name}\` to control it.`,
+                            description: `Server **${name}** has been deployed for you!\nRegister/Login at: ${publicUrl}/auth/register\nUse \`${prefix}${cmds.manage} ${name}\` to control it.`,
                         },
                     ],
                 });
@@ -471,7 +487,7 @@ class DiscordBotManager {
                             op: 2,
                             d: {
                                 token: row.token,
-                                intents: 33281,
+                                intents: 37377, // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
                                 properties: { os: 'linux', browser: 'astro-cloud', device: 'astro-cloud' },
                             },
                         })
