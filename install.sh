@@ -1312,7 +1312,6 @@ render_main_menu() {
 
 action_node_connect() {
     print_section_header "6) ASTRO-NODE CONNECT (EXTRA VPS AGENT)"
-    ensure_base_tools || return 1
     ensure_node_runtime || return 1
     ensure_java_runtime || return 1
     ensure_pm2 || return 1
