@@ -1875,6 +1875,15 @@ router.post('/servers/:server/plugins/install', requireServerAccess('file.create
 });
 
 router.get('/servers/:server/online-mode', requireServerAccess(), async (req: Request, res: Response) => {
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'GET', `/agent/servers/${req.server!.uuid}/online-mode`));
+        } catch {
+            res.json({ onlineMode: true });
+        }
+        return;
+    }
     const serverDir = processManager.getServerDir(req.server!.uuid);
     const propsPath = path.join(serverDir, 'server.properties');
     let onlineMode = true;
@@ -1890,6 +1899,15 @@ router.get('/servers/:server/online-mode', requireServerAccess(), async (req: Re
 
 router.post('/servers/:server/online-mode', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     const onlineMode = Boolean(req.body?.onlineMode);
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/online-mode`, { onlineMode }));
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
+        }
+        return;
+    }
     const serverDir = processManager.getServerDir(req.server!.uuid);
     const propsPath = path.join(serverDir, 'server.properties');
     const setProp = (raw: string, key: string, val: string) =>
@@ -1931,6 +1949,15 @@ router.post('/servers/:server/online-mode', requireServerAccess('file.update'), 
 
 router.post('/servers/:server/motd', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     const motd = String(req.body?.motd || '').trim();
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/motd`, { motd }));
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
+        }
+        return;
+    }
     const serverDir = processManager.getServerDir(req.server!.uuid);
     const propsPath = path.join(serverDir, 'server.properties');
     try {
@@ -1948,6 +1975,15 @@ router.post('/servers/:server/icon', requireServerAccess('file.update'), async (
     const iconBase64 = String(req.body?.iconBase64 || '').trim();
     if (!iconUrl && !iconBase64) {
         res.status(400).json(formatApiError(400, 'ValidationException', 'iconUrl or iconBase64 is required'));
+        return;
+    }
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/icon`, { iconUrl, iconBase64 }));
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
+        }
         return;
     }
     const serverDir = processManager.getServerDir(req.server!.uuid);

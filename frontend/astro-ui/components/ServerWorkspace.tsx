@@ -42,7 +42,7 @@ interface Props {
     onBack: () => void;
 }
 
-type ServerTab = 'console' | 'software' | 'minekube' | 'plugins' | 'files' | 'backups' | 'settings';
+type ServerTab = 'console' | 'motd' | 'software' | 'minekube' | 'plugins' | 'files' | 'backups' | 'settings';
 
 function formatBytes(bytes: number): string {
     if (!bytes) return '0 B';
@@ -156,6 +156,20 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
         void loadServer();
         void loadPlayers();
         void loadMinekube();
+        void apiRequest<any>(`/api/client/servers/${identifier}/resources`)
+            .then((r) => {
+                const a = r?.attributes;
+                if (a?.current_state) setPowerState(a.current_state);
+                if (a?.resources) {
+                    setStats({
+                        memory_bytes: a.resources.memory_bytes || 0,
+                        cpu_absolute: a.resources.cpu_absolute || 0,
+                        disk_bytes: a.resources.disk_bytes || 0,
+                        uptime: a.resources.uptime || 0,
+                    });
+                }
+            })
+            .catch(() => {});
 
         const pTimer = setInterval(() => void loadPlayers(), 5000);
         return () => clearInterval(pTimer);
@@ -228,7 +242,12 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
     }, [identifier]);
 
     useEffect(() => {
-        consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+        const box = consoleEndRef.current?.parentElement;
+        if (!box) return;
+        const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+        if (nearBottom) {
+            box.scrollTop = box.scrollHeight;
+        }
     }, [logs]);
 
     const sendPower = async (signal: 'start' | 'restart' | 'stop' | 'kill') => {
@@ -522,6 +541,7 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 {[
                     { id: 'console', label: 'Console & Players', icon: Terminal },
+                    { id: 'motd', label: 'MOTD & Icon', icon: Sparkles },
                     { id: 'software', label: 'Software & Versions', icon: Layers },
                     { id: 'minekube', label: 'Minekube IP', icon: Globe },
                     { id: 'plugins', label: 'Plugins / Mods', icon: Package },
@@ -610,137 +630,6 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                             </form>
                         </div>
                         <ConsoleMusicPlayer />
-                        <div className="ac-card" style={{ padding: 14, display: 'grid', gap: 10 }}>
-                            <div style={{ fontSize: 13, fontWeight: 600 }}>MOTD Maker &amp; Server Icon (64x64 PNG)</div>
-                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                                {[
-                                    ['\u00A7a', 'Green', '#4ade80'],
-                                    ['\u00A7b', 'Aqua', '#22d3ee'],
-                                    ['\u00A7c', 'Red', '#f87171'],
-                                    ['\u00A7e', 'Yellow', '#facc15'],
-                                    ['\u00A76', 'Gold', '#fb923c'],
-                                    ['\u00A7d', 'Pink', '#f472b6'],
-                                    ['\u00A7l', 'Bold', '#e2e8f0'],
-                                    ['\u00A7r', 'Reset', '#94a3b8'],
-                                ].map(([code, label, col]) => (
-                                    <button
-                                        key={code}
-                                        type="button"
-                                        className="ac-btn"
-                                        style={{ padding: '2px 7px', fontSize: 11, color: col }}
-                                        onClick={() => setMotdInput((prev) => prev + code)}
-                                    >
-                                        {label}
-                                    </button>
-                                ))}
-                            </div>
-                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                                <input
-                                    className="ac-input"
-                                    style={{ flex: 1, minWidth: 200 }}
-                                    placeholder="MOTD (e.g. \u00A7bAstro Cloud \u00A77| \u00A7aCracked & Premium)"
-                                    value={motdInput}
-                                    onChange={(e) => setMotdInput(e.target.value)}
-                                />
-                                <button
-                                    type="button"
-                                    className="ac-btn ac-btn-primary"
-                                    onClick={async () => {
-                                        try {
-                                            await apiRequest(`/api/client/servers/${identifier}/motd`, {
-                                                method: 'POST',
-                                                body: JSON.stringify({ motd: motdInput }),
-                                            });
-                                            notify('ok', 'MOTD saved to server.properties! Restart server to apply.');
-                                        } catch (err: any) {
-                                            notify('err', err.message);
-                                        }
-                                    }}
-                                >
-                                    Save MOTD
-                                </button>
-                            </div>
-                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                                <input
-                                    className="ac-input"
-                                    style={{ flex: 1, minWidth: 200 }}
-                                    placeholder="Server Icon PNG URL (https://.../icon.png)"
-                                    value={iconUrlInput}
-                                    onChange={(e) => setIconUrlInput(e.target.value)}
-                                />
-                                <button
-                                    type="button"
-                                    className="ac-btn ac-btn-primary"
-                                    onClick={async () => {
-                                        try {
-                                            await apiRequest(`/api/client/servers/${identifier}/icon`, {
-                                                method: 'POST',
-                                                body: JSON.stringify({ iconUrl: iconUrlInput }),
-                                            });
-                                            notify('ok', 'server-icon.png saved! Restart server to apply.');
-                                        } catch (err: any) {
-                                            notify('err', err.message);
-                                        }
-                                    }}
-                                >
-                                    Set Icon URL
-                                </button>
-                            </div>
-                            <label
-                                onDragOver={(e) => e.preventDefault()}
-                                onDrop={(e) => {
-                                    e.preventDefault();
-                                    const file = e.dataTransfer.files?.[0];
-                                    if (!file) return;
-                                    const reader = new FileReader();
-                                    reader.onload = async () => {
-                                        try {
-                                            await apiRequest(`/api/client/servers/${identifier}/icon`, {
-                                                method: 'POST',
-                                                body: JSON.stringify({ iconBase64: String(reader.result || '') }),
-                                            });
-                                            notify('ok', 'Dragged server-icon.png uploaded! Restart server to apply.');
-                                        } catch (err: any) {
-                                            notify('err', err.message);
-                                        }
-                                    };
-                                    reader.readAsDataURL(file);
-                                }}
-                                style={{
-                                    border: '1px dashed rgba(148,163,184,0.35)',
-                                    borderRadius: 8,
-                                    padding: '10px 12px',
-                                    textAlign: 'center',
-                                    fontSize: 12,
-                                    color: 'var(--ac-muted)',
-                                    cursor: 'pointer',
-                                }}
-                            >
-                                Drag &amp; Drop PNG Icon here (or click to choose file)
-                                <input
-                                    type="file"
-                                    accept="image/png,image/*"
-                                    style={{ display: 'none' }}
-                                    onChange={(e) => {
-                                        const file = e.target.files?.[0];
-                                        if (!file) return;
-                                        const reader = new FileReader();
-                                        reader.onload = async () => {
-                                            try {
-                                                await apiRequest(`/api/client/servers/${identifier}/icon`, {
-                                                    method: 'POST',
-                                                    body: JSON.stringify({ iconBase64: String(reader.result || '') }),
-                                                });
-                                                notify('ok', 'server-icon.png uploaded! Restart server to apply.');
-                                            } catch (err: any) {
-                                                notify('err', err.message);
-                                            }
-                                        };
-                                        reader.readAsDataURL(file);
-                                    }}
-                                />
-                            </label>
-                        </div>
                     </div>
 
                     {/* Right: Integrated Player Management */}
@@ -993,6 +882,203 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 </button>
                             </div>
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {/* DEDICATED TAB: MOTD MAKER & SERVER ICON */}
+            {tab === 'motd' && (
+                <div className="ac-card" style={{ padding: 24, display: 'grid', gap: 18 }}>
+                    <div>
+                        <h3 className="ac-display" style={{ margin: '0 0 4px', fontSize: 18 }}>
+                            MOTD Maker &amp; Server Icon Studio
+                        </h3>
+                        <p style={{ margin: 0, fontSize: 13, color: 'var(--ac-muted)' }}>
+                            Design a custom colored Minecraft MOTD and set your 64x64 server-icon.png via URL or Drag &amp; Drop.
+                        </p>
+                    </div>
+
+                    {/* Live Minecraft Server List Preview */}
+                    <div
+                        style={{
+                            background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(2, 6, 23, 0.96))',
+                            border: '1px solid var(--ac-border)',
+                            borderRadius: 12,
+                            padding: 14,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 14,
+                        }}
+                    >
+                        <div
+                            style={{
+                                width: 64,
+                                height: 64,
+                                borderRadius: 10,
+                                background: 'rgba(255,255,255,0.06)',
+                                border: '1px solid var(--ac-border)',
+                                display: 'grid',
+                                placeItems: 'center',
+                                fontSize: 22,
+                                fontWeight: 800,
+                                color: 'var(--ac-accent-2)',
+                                flexShrink: 0,
+                                overflow: 'hidden',
+                            }}
+                        >
+                            {iconUrlInput ? <img src={iconUrlInput} alt="icon" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : 'MC'}
+                        </div>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ fontWeight: 700, fontSize: 14 }}>{server?.name || 'Minecraft Server'}</span>
+                                <span className="ac-mono" style={{ fontSize: 12, color: '#4ade80' }}>
+                                    {players.online?.length || 0}/{players.maxPlayers || 20}
+                                </span>
+                            </div>
+                            <div className="ac-mono" style={{ fontSize: 13, color: '#cbd5e1', marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                                {(motdInput || 'A Minecraft Server hosted on Astro Cloud').replace(/\u00A7[0-9a-fk-or]/gi, '')}
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* MOTD Color Palette & Editor */}
+                    <div style={{ display: 'grid', gap: 10 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>Color &amp; Formatting Codes</div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {[
+                                ['\u00A7a', 'Green', '#4ade80'],
+                                ['\u00A7b', 'Aqua', '#22d3ee'],
+                                ['\u00A7c', 'Red', '#f87171'],
+                                ['\u00A7e', 'Yellow', '#facc15'],
+                                ['\u00A76', 'Gold', '#fb923c'],
+                                ['\u00A7d', 'Pink', '#f472b6'],
+                                ['\u00A75', 'Purple', '#c084fc'],
+                                ['\u00A7f', 'White', '#ffffff'],
+                                ['\u00A7l', 'Bold', '#e2e8f0'],
+                                ['\u00A7r', 'Reset', '#94a3b8'],
+                            ].map(([code, label, col]) => (
+                                <button
+                                    key={code}
+                                    type="button"
+                                    className="ac-btn"
+                                    style={{ padding: '4px 10px', fontSize: 11.5, color: col }}
+                                    onClick={() => setMotdInput((prev) => prev + code)}
+                                >
+                                    {label}
+                                </button>
+                            ))}
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <input
+                                className="ac-input ac-mono"
+                                style={{ flex: 1, minWidth: 240 }}
+                                placeholder="Type custom MOTD here..."
+                                value={motdInput}
+                                onChange={(e) => setMotdInput(e.target.value)}
+                            />
+                            <button
+                                type="button"
+                                className="ac-btn ac-btn-primary"
+                                onClick={async () => {
+                                    try {
+                                        await apiRequest(`/api/client/servers/${identifier}/motd`, {
+                                            method: 'POST',
+                                            body: JSON.stringify({ motd: motdInput }),
+                                        });
+                                        notify('ok', 'MOTD saved to server.properties! Restart server to apply.');
+                                    } catch (err: any) {
+                                        notify('err', err.message);
+                                    }
+                                }}
+                            >
+                                Save MOTD
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Server Icon Changer (URL + Drag & Drop) */}
+                    <div style={{ display: 'grid', gap: 10 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>Server Icon Changer (server-icon.png)</div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <input
+                                className="ac-input"
+                                style={{ flex: 1, minWidth: 240 }}
+                                placeholder="Paste PNG Image URL (https://.../icon.png)"
+                                value={iconUrlInput}
+                                onChange={(e) => setIconUrlInput(e.target.value)}
+                            />
+                            <button
+                                type="button"
+                                className="ac-btn ac-btn-primary"
+                                onClick={async () => {
+                                    try {
+                                        await apiRequest(`/api/client/servers/${identifier}/icon`, {
+                                            method: 'POST',
+                                            body: JSON.stringify({ iconUrl: iconUrlInput }),
+                                        });
+                                        notify('ok', 'server-icon.png saved! Restart server to apply.');
+                                    } catch (err: any) {
+                                        notify('err', err.message);
+                                    }
+                                }}
+                            >
+                                Set Icon from URL
+                            </button>
+                        </div>
+                        <label
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={(e) => {
+                                e.preventDefault();
+                                const file = e.dataTransfer.files?.[0];
+                                if (!file) return;
+                                const reader = new FileReader();
+                                reader.onload = async () => {
+                                    try {
+                                        await apiRequest(`/api/client/servers/${identifier}/icon`, {
+                                            method: 'POST',
+                                            body: JSON.stringify({ iconBase64: String(reader.result || '') }),
+                                        });
+                                        notify('ok', 'Dragged server-icon.png uploaded! Restart server to apply.');
+                                    } catch (err: any) {
+                                        notify('err', err.message);
+                                    }
+                                };
+                                reader.readAsDataURL(file);
+                            }}
+                            style={{
+                                border: '1px dashed var(--ac-border)',
+                                borderRadius: 10,
+                                padding: '18px 14px',
+                                textAlign: 'center',
+                                fontSize: 13,
+                                color: 'var(--ac-muted)',
+                                cursor: 'pointer',
+                            }}
+                        >
+                            Drag &amp; Drop PNG Icon here (or click to browse file)
+                            <input
+                                type="file"
+                                accept="image/png,image/*"
+                                style={{ display: 'none' }}
+                                onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    if (!file) return;
+                                    const reader = new FileReader();
+                                    reader.onload = async () => {
+                                        try {
+                                            await apiRequest(`/api/client/servers/${identifier}/icon`, {
+                                                method: 'POST',
+                                                body: JSON.stringify({ iconBase64: String(reader.result || '') }),
+                                            });
+                                            notify('ok', 'server-icon.png uploaded! Restart server to apply.');
+                                        } catch (err: any) {
+                                            notify('err', err.message);
+                                        }
+                                    };
+                                    reader.readAsDataURL(file);
+                                }}
+                            />
+                        </label>
                     </div>
                 </div>
             )}

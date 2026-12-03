@@ -307,13 +307,27 @@ class ServerProcessManager {
         } else if (Date.now() - managed.diskSizeUpdatedAt > DISK_CACHE_TTL_MS) {
             void this.refreshDiskSize(managed);
         }
+        const currentState = managed.state === 'offline' && this.isExternalServerRunning(uuid) ? 'running' : managed.state;
         managed.stats.uptime = managed.startedAt ? Date.now() - managed.startedAt : 0;
-        managed.stats.state = managed.state;
+        managed.stats.state = currentState;
         return { ...managed.stats };
     }
 
+    private isExternalServerRunning(uuid: string): boolean {
+        if (process.platform === 'win32') return false;
+        try {
+            const out = execSync(`readlink /proc/*/cwd 2>/dev/null | grep -F "${uuid}" || true`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+            return out.length > 0;
+        } catch {
+            return false;
+        }
+    }
+
     getState(uuid: string): ServerPowerState {
-        return this.servers.get(uuid)?.state || 'offline';
+        const st = this.servers.get(uuid)?.state;
+        if (st && st !== 'offline') return st;
+        if (this.isExternalServerRunning(uuid)) return 'running';
+        return 'offline';
     }
 
     private async loadServerContext(serverId: number) {

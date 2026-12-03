@@ -1343,17 +1343,21 @@ action_node_connect() {
         "$pm2_bin" start "$tsx_bin" --name "astro-node" --cwd "${APP_DIR}" -- "${APP_DIR}/astro-node.ts"
     "$pm2_bin" save >/dev/null 2>&1 || true
 
-    pub_ip="$(curl -fsSL https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo 'YOUR_VPS_IP')"
+    local priv_ip
+    priv_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
+    pub_ip="$(curl -fsSL https://api.ipify.org 2>/dev/null || echo "$priv_ip")"
 
     echo ""
     ok "Astro-Node Agent is ONLINE under PM2 (astro-node)!"
     printf "%s--------------------------------------------------------------%s\n" "${C_CYAN}" "${C_RESET}"
-    printf "  Node IP / FQDN : %s%s%s\n" "${C_GREEN}" "${pub_ip}" "${C_RESET}"
+    printf "  Private/LAN IP : %s%s%s\n" "${C_GREEN}" "${priv_ip}" "${C_RESET}"
+    printf "  Public IP      : %s%s%s\n" "${C_GREEN}" "${pub_ip}" "${C_RESET}"
     printf "  Agent Port     : %s%s%s\n" "${C_GREEN}" "${node_port}" "${C_RESET}"
     printf "  Token ID       : %s%s%s\n" "${C_YELLOW}" "${token_id}" "${C_RESET}"
     printf "  Token Secret   : %s%s%s\n" "${C_YELLOW}" "${token_secret}" "${C_RESET}"
     printf "%s--------------------------------------------------------------%s\n" "${C_CYAN}" "${C_RESET}"
-    echo "Paste these into Astro Cloud -> Admin -> Multi-Node!"
+    echo "Reverse WebSocket Tunnel (/ws/node-agent) auto-connects to your Panel URL even behind NAT!"
+    echo "Paste these into Astro Cloud -> Admin -> Nodes & Allocations!"
 }
 
 action_super_admin() {

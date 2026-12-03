@@ -358,6 +358,75 @@ app.post('/agent/servers/:uuid/plugins/install', async (req, res) => {
     res.json(out);
 });
 
+app.get('/agent/servers/:uuid/online-mode', (req, res) => {
+    const dir = getSafeServerDir(req.params.uuid);
+    const propsPath = path.join(dir, 'server.properties');
+    let onlineMode = true;
+    try {
+        if (fs.existsSync(propsPath)) {
+            const m = fs.readFileSync(propsPath, 'utf8').match(/^online-mode=(true|false)/m);
+            if (m) onlineMode = m[1] === 'true';
+        }
+    } catch {}
+    res.json({ onlineMode });
+});
+
+app.post('/agent/servers/:uuid/online-mode', (req, res) => {
+    const onlineMode = Boolean(req.body?.onlineMode);
+    const dir = getSafeServerDir(req.params.uuid);
+    const propsPath = path.join(dir, 'server.properties');
+    const setProp = (raw: string, key: string, val: string) =>
+        new RegExp(`^${key}=`, 'm').test(raw)
+            ? raw.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${val}`)
+            : `${raw.trimEnd()}\n${key}=${val}\n`;
+    let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
+    raw = setProp(raw, 'online-mode', onlineMode ? 'true' : 'false');
+    raw = setProp(raw, 'enforce-secure-profile', onlineMode ? 'true' : 'false');
+    fs.writeFileSync(propsPath, raw);
+    for (const rel of ['plugins/connect/config.yml', 'plugins/MinekubeConnect/config.yml', 'plugins/Gate/config.yml']) {
+        const p = path.join(dir, rel);
+        if (!fs.existsSync(p)) continue;
+        let cfg = fs.readFileSync(p, 'utf8');
+        if (/allowOfflineModePlayers\s*:/i.test(cfg)) {
+            cfg = cfg.replace(/allowOfflineModePlayers\s*:\s*(true|false)/gi, `allowOfflineModePlayers: ${!onlineMode}`);
+        } else if (rel.includes('plugins/connect/')) {
+            cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+        }
+        if (/onlineMode\s*:/i.test(cfg)) {
+            cfg = cfg.replace(/onlineMode\s*:\s*(true|false)/gi, `onlineMode: ${onlineMode}`);
+        }
+        fs.writeFileSync(p, cfg);
+    }
+    res.json({ ok: true, onlineMode });
+});
+
+app.post('/agent/servers/:uuid/motd', (req, res) => {
+    const motd = String(req.body?.motd || '').trim();
+    const dir = getSafeServerDir(req.params.uuid);
+    const propsPath = path.join(dir, 'server.properties');
+    let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
+    raw = /^motd=/m.test(raw) ? raw.replace(/^motd=.*$/m, `motd=${motd}`) : `${raw.trimEnd()}\nmotd=${motd}\n`;
+    fs.writeFileSync(propsPath, raw);
+    res.json({ ok: true, motd });
+});
+
+app.post('/agent/servers/:uuid/icon', async (req, res) => {
+    const iconUrl = String(req.body?.iconUrl || '').trim();
+    const iconBase64 = String(req.body?.iconBase64 || '').trim();
+    const dir = getSafeServerDir(req.params.uuid);
+    const iconPath = path.join(dir, 'server-icon.png');
+    let buf: Buffer;
+    if (iconBase64) {
+        buf = Buffer.from(iconBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+    } else {
+        const r = await fetch(iconUrl);
+        if (!r.ok) { res.status(400).json({ error: `HTTP ${r.status}` }); return; }
+        buf = Buffer.from(await r.arrayBuffer());
+    }
+    fs.writeFileSync(iconPath, buf);
+    res.json({ ok: true });
+});
+
 app.get('/agent/plugins/search', async (req, res) => {
     const hits = await searchModrinthProjects(String(req.query.q || ''), String(req.query.software || 'paper'));
     res.json({ hits });
