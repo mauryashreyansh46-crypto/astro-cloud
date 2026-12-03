@@ -204,6 +204,7 @@ class DiscordBotManager {
                 options: [{ name: 'message', description: 'Announcement text', type: 3, required: true }],
             },
             { name: sanitize(cmds.help, 'help'), description: 'Show Astro Cloud Bot commands' },
+            { name: 'panel', description: 'Get the Astro Cloud Panel link' },
         ];
         const headers = { Authorization: `Bot ${botRow.token}`, 'Content-Type': 'application/json' };
         try {
@@ -389,10 +390,24 @@ class DiscordBotManager {
                         color: 0x3b82f6,
                         description: `Prefix: \`${prefix}\` | Use \`${prefix}${cmds.manage}\` to control servers.`,
                         fields: [
-                            { name: 'User Commands', value: `\`${prefix}${cmds.servers}\` (or \`${prefix}list\`) • \`${prefix}${cmds.info} <name>\` • \`${prefix}${cmds.manage} <name>\``, inline: false },
+                            { name: 'User Commands', value: `\`${prefix}${cmds.servers}\` (or \`${prefix}list\`) • \`${prefix}${cmds.info} <name>\` • \`${prefix}${cmds.manage} <name>\` • \`${prefix}panel\``, inline: false },
                             { name: 'Admin Commands', value: `\`${prefix}${cmds.create} [@user]\` (Interactive Wizard)\n\`${prefix}${cmds.suspend} <name>\` • \`${prefix}${cmds.unsuspend} <name> [days]\`\n\`${prefix}${cmds.admin_add} @user\` • \`${prefix}${cmds.announce} <msg>\` • \`${prefix}dm-everyone <msg>\``, inline: false },
-                            { name: 'Slash Commands', value: `\`/${cmds.create}\` • \`/${cmds.manage}\` • \`/${cmds.servers}\` • \`/${cmds.help}\``, inline: false },
+                            { name: 'Slash Commands', value: `\`/${cmds.create}\` • \`/${cmds.manage}\` • \`/${cmds.servers}\` • \`/panel\` • \`/${cmds.help}\``, inline: false },
                         ],
+                    },
+                ],
+            });
+            return;
+        }
+
+        if (cmd === 'panel') {
+            const publicUrl = await this.getPublicAppUrl();
+            await this.sendChannel(token, channelId, {
+                embeds: [
+                    {
+                        title: 'Astro Cloud Panel',
+                        color: 0x06b6d4,
+                        description: `Open Panel: ${publicUrl}\nRegister: ${publicUrl}/auth/register`,
                     },
                 ],
             });
