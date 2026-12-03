@@ -1945,20 +1945,53 @@ router.post('/servers/:server/motd', requireServerAccess('file.update'), async (
 
 router.post('/servers/:server/icon', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     const iconUrl = String(req.body?.iconUrl || '').trim();
-    if (!iconUrl) {
-        res.status(400).json(formatApiError(400, 'ValidationException', 'iconUrl is required'));
+    const iconBase64 = String(req.body?.iconBase64 || '').trim();
+    if (!iconUrl && !iconBase64) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'iconUrl or iconBase64 is required'));
         return;
     }
     const serverDir = processManager.getServerDir(req.server!.uuid);
     const iconPath = path.join(serverDir, 'server-icon.png');
     try {
-        const r = await fetch(iconUrl);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const buf = Buffer.from(await r.arrayBuffer());
+        let buf: Buffer;
+        if (iconBase64) {
+            const clean = iconBase64.replace(/^data:image\/\w+;base64,/, '');
+            buf = Buffer.from(clean, 'base64');
+        } else {
+            const r = await fetch(iconUrl);
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            buf = Buffer.from(await r.arrayBuffer());
+        }
         fs.writeFileSync(iconPath, buf);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json(formatApiError(500, 'IconException', (err as Error).message));
+    }
+});
+
+router.get('/servers/:server/plugins/versions', requireServerAccess(), async (req: Request, res: Response) => {
+    const projectId = String(req.query.projectId || '').trim();
+    if (!projectId) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'projectId is required'));
+        return;
+    }
+    try {
+        const r = await fetch(`https://api.modrinth.com/v2/project/${encodeURIComponent(projectId)}/version`, {
+            headers: { 'User-Agent': 'AstroCloud/2.0' },
+        });
+        if (!r.ok) throw new Error(`Modrinth HTTP ${r.status}`);
+        const list = (await r.json()) as any[];
+        res.json({
+            versions: list.slice(0, 20).map((v) => ({
+                id: v.id,
+                name: v.name || v.version_number,
+                version_number: v.version_number,
+                game_versions: v.game_versions || [],
+                loaders: v.loaders || [],
+            })),
+        });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'PluginVersionsException', (err as Error).message));
     }
 });
 

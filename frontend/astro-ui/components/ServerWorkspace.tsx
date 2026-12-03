@@ -263,6 +263,10 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
 
     const [motdInput, setMotdInput] = useState('');
     const [iconUrlInput, setIconUrlInput] = useState('');
+    const [selectedPlugins, setSelectedPlugins] = useState<string[]>([]);
+    const [installProgress, setInstallProgress] = useState<{ active: boolean; current: number; total: number; label: string }>({ active: false, current: 0, total: 0, label: '' });
+    const [pluginVersions, setPluginVersions] = useState<Record<string, any[]>>({});
+    const [selectedVersionMap, setSelectedVersionMap] = useState<Record<string, string>>({});
     const [onlineMode, setOnlineMode] = useState<boolean>(true);
     useEffect(() => {
         apiRequest<{ onlineMode: boolean }>(`/api/client/servers/${identifier}/online-mode`)
@@ -579,11 +583,16 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 {logs.length === 0 ? (
                                     <div style={{ color: 'var(--ac-muted)' }}>Waiting for Astro Cloud console stream...</div>
                                 ) : (
-                                    logs.map((line, i) => (
-                                        <div key={i} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                                            {line}
-                                        </div>
-                                    ))
+                                    logs.map((line, i) => {
+                                        const isErr = /\b(ERROR|FATAL|Exception|Failed)\b|\[stderr\]/i.test(line);
+                                        const isWarn = !isErr && /\b(WARN|WARNING)\b/i.test(line);
+                                        const color = isErr ? '#f87171' : isWarn ? '#fbbf24' : undefined;
+                                        return (
+                                            <div key={i} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', color }}>
+                                                {line}
+                                            </div>
+                                        );
+                                    })
                                 )}
                                 <div ref={consoleEndRef} />
                             </div>
@@ -603,6 +612,28 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                         <ConsoleMusicPlayer />
                         <div className="ac-card" style={{ padding: 14, display: 'grid', gap: 10 }}>
                             <div style={{ fontSize: 13, fontWeight: 600 }}>MOTD Maker &amp; Server Icon (64x64 PNG)</div>
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                {[
+                                    ['\u00A7a', 'Green', '#4ade80'],
+                                    ['\u00A7b', 'Aqua', '#22d3ee'],
+                                    ['\u00A7c', 'Red', '#f87171'],
+                                    ['\u00A7e', 'Yellow', '#facc15'],
+                                    ['\u00A76', 'Gold', '#fb923c'],
+                                    ['\u00A7d', 'Pink', '#f472b6'],
+                                    ['\u00A7l', 'Bold', '#e2e8f0'],
+                                    ['\u00A7r', 'Reset', '#94a3b8'],
+                                ].map(([code, label, col]) => (
+                                    <button
+                                        key={code}
+                                        type="button"
+                                        className="ac-btn"
+                                        style={{ padding: '2px 7px', fontSize: 11, color: col }}
+                                        onClick={() => setMotdInput((prev) => prev + code)}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
                             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                                 <input
                                     className="ac-input"
@@ -652,9 +683,63 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                         }
                                     }}
                                 >
-                                    Set Icon
+                                    Set Icon URL
                                 </button>
                             </div>
+                            <label
+                                onDragOver={(e) => e.preventDefault()}
+                                onDrop={(e) => {
+                                    e.preventDefault();
+                                    const file = e.dataTransfer.files?.[0];
+                                    if (!file) return;
+                                    const reader = new FileReader();
+                                    reader.onload = async () => {
+                                        try {
+                                            await apiRequest(`/api/client/servers/${identifier}/icon`, {
+                                                method: 'POST',
+                                                body: JSON.stringify({ iconBase64: String(reader.result || '') }),
+                                            });
+                                            notify('ok', 'Dragged server-icon.png uploaded! Restart server to apply.');
+                                        } catch (err: any) {
+                                            notify('err', err.message);
+                                        }
+                                    };
+                                    reader.readAsDataURL(file);
+                                }}
+                                style={{
+                                    border: '1px dashed rgba(148,163,184,0.35)',
+                                    borderRadius: 8,
+                                    padding: '10px 12px',
+                                    textAlign: 'center',
+                                    fontSize: 12,
+                                    color: 'var(--ac-muted)',
+                                    cursor: 'pointer',
+                                }}
+                            >
+                                Drag &amp; Drop PNG Icon here (or click to choose file)
+                                <input
+                                    type="file"
+                                    accept="image/png,image/*"
+                                    style={{ display: 'none' }}
+                                    onChange={(e) => {
+                                        const file = e.target.files?.[0];
+                                        if (!file) return;
+                                        const reader = new FileReader();
+                                        reader.onload = async () => {
+                                            try {
+                                                await apiRequest(`/api/client/servers/${identifier}/icon`, {
+                                                    method: 'POST',
+                                                    body: JSON.stringify({ iconBase64: String(reader.result || '') }),
+                                                });
+                                                notify('ok', 'server-icon.png uploaded! Restart server to apply.');
+                                            } catch (err: any) {
+                                                notify('err', err.message);
+                                            }
+                                        };
+                                        reader.readAsDataURL(file);
+                                    }}
+                                />
+                            </label>
                         </div>
                     </div>
 
@@ -1215,23 +1300,73 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                     </div>
                                 </div>
                                 <div style={{ fontSize: 12, color: 'var(--ac-muted)', lineHeight: 1.4 }}>{p.description}</div>
-                                <button
-                                    type="button"
-                                    className="ac-btn ac-btn-primary"
-                                    onClick={async () => {
-                                        try {
-                                            const res = await apiRequest<any>(`/api/client/servers/${identifier}/plugins/install`, {
-                                                method: 'POST',
-                                                body: JSON.stringify({ projectId: p.project_id }),
-                                            });
-                                            notify('ok', `Installed ${res.filename} into /${res.folder}`);
-                                        } catch (err: any) {
-                                            notify('err', err.message);
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ac-muted)', cursor: 'pointer' }}>
+                                    <input
+                                        type="checkbox"
+                                        checked={selectedPlugins.includes(p.project_id)}
+                                        onChange={(e) =>
+                                            setSelectedPlugins((prev) =>
+                                                e.target.checked ? [...prev, p.project_id] : prev.filter((id) => id !== p.project_id)
+                                            )
                                         }
-                                    }}
-                                >
-                                    <Download size={13} /> 1-Click Install
-                                </button>
+                                    />
+                                    Select for Batch Install
+                                </label>
+                                {pluginVersions[p.project_id] && (
+                                    <select
+                                        className="ac-select"
+                                        value={selectedVersionMap[p.project_id] || ''}
+                                        onChange={(e) => setSelectedVersionMap((prev) => ({ ...prev, [p.project_id]: e.target.value }))}
+                                    >
+                                        <option value="">Auto (Best for MC Version)</option>
+                                        {pluginVersions[p.project_id].map((v: any) => (
+                                            <option key={v.id} value={v.id}>
+                                                {v.version_number} ({(v.game_versions || []).slice(0, 2).join(', ')})
+                                            </option>
+                                        ))}
+                                    </select>
+                                )}
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-primary"
+                                        style={{ flex: 1 }}
+                                        onClick={async () => {
+                                            setInstallProgress({ active: true, current: 0, total: 1, label: p.title });
+                                            try {
+                                                const res = await apiRequest<any>(`/api/client/servers/${identifier}/plugins/install`, {
+                                                    method: 'POST',
+                                                    body: JSON.stringify({
+                                                        projectId: p.project_id,
+                                                        versionId: selectedVersionMap[p.project_id] || undefined,
+                                                    }),
+                                                });
+                                                setInstallProgress({ active: true, current: 1, total: 1, label: p.title });
+                                                notify('ok', `Installed ${res.filename} into /${res.folder}`);
+                                            } catch (err: any) {
+                                                notify('err', err.message);
+                                            } finally {
+                                                setTimeout(() => setInstallProgress({ active: false, current: 0, total: 0, label: '' }), 1200);
+                                            }
+                                        }}
+                                    >
+                                        <Download size={13} /> {selectedVersionMap[p.project_id] ? 'Install Chosen' : 'Auto Install'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="ac-btn"
+                                        onClick={async () => {
+                                            try {
+                                                const d = await apiRequest<any>(`/api/client/servers/${identifier}/plugins/versions?projectId=${encodeURIComponent(p.project_id)}`);
+                                                setPluginVersions((prev) => ({ ...prev, [p.project_id]: d.versions || [] }));
+                                            } catch (err: any) {
+                                                notify('err', err.message);
+                                            }
+                                        }}
+                                    >
+                                        Choose Ver
+                                    </button>
+                                </div>
                             </div>
                         ))}
                     </div>
