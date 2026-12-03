@@ -101,6 +101,7 @@ export function writeServerProperties(serverDir: string, port: number, motd: str
         'enable-query': 'false',
         'max-players': '20',
         'online-mode': 'true',
+        'enforce-secure-profile': 'false',
         'view-distance': '8',
         'simulation-distance': '6',
         'sync-chunk-writes': 'false',
