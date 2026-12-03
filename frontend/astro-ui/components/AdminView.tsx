@@ -46,6 +46,9 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
     const [botGuild, setBotGuild] = useState('');
     const [botPrefix, setBotPrefix] = useState('!');
     const [botPrimaryAdmin, setBotPrimaryAdmin] = useState('');
+    const [editingBotId, setEditingBotId] = useState<number | null>(null);
+    const [editBotPrefix, setEditBotPrefix] = useState('!');
+    const [editBotCmds, setEditBotCmds] = useState<Record<string, string>>({});
     const [botCmds, setBotCmds] = useState<Record<string, string>>({
         help: 'help',
         servers: 'servers',
@@ -851,7 +854,25 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                         </div>
                                     )}
                                 </div>
-                                <div style={{ display: 'flex', gap: 6 }}>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    {Boolean(window.PterodactylUser?.super_admin) && (
+                                        <button
+                                            type="button"
+                                            className="ac-btn"
+                                            title="Edit Prefix & Commands"
+                                            onClick={() => {
+                                                if (editingBotId === b.id) {
+                                                    setEditingBotId(null);
+                                                } else {
+                                                    setEditingBotId(b.id);
+                                                    setEditBotPrefix(b.prefix || '!');
+                                                    setEditBotCmds(b.custom_commands || {});
+                                                }
+                                            }}
+                                        >
+                                            Edit Cmds
+                                        </button>
+                                    )}
                                     <button type="button" className="ac-btn ac-btn-success" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}/start`, { method: 'POST' }); sfx.playBotConnect(); void loadAll(); }}>
                                         <Play size={13} />
                                     </button>
@@ -864,6 +885,59 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                         </button>
                                     )}
                                 </div>
+                                {editingBotId === b.id && (
+                                    <div style={{ width: '100%', marginTop: 10, paddingTop: 10, borderTop: '1px solid rgba(148,163,184,0.2)', display: 'grid', gap: 8 }}>
+                                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                                            <span style={{ fontSize: 12, color: 'var(--ac-muted)' }}>Prefix:</span>
+                                            <input className="ac-input" style={{ width: 90 }} value={editBotPrefix} onChange={(e) => setEditBotPrefix(e.target.value)} />
+                                            <button
+                                                type="button"
+                                                className="ac-btn ac-btn-primary"
+                                                onClick={async () => {
+                                                    try {
+                                                        await apiRequest(`/api/admin/bots/${b.id}/config`, {
+                                                            method: 'PUT',
+                                                            body: JSON.stringify({ prefix: editBotPrefix || '!', custom_commands: editBotCmds }),
+                                                        });
+                                                        notify('ok', 'Bot commands & prefix updated!');
+                                                        setEditingBotId(null);
+                                                        void loadAll();
+                                                    } catch (err: any) {
+                                                        notify('err', err.message);
+                                                    }
+                                                }}
+                                            >
+                                                Save Commands
+                                            </button>
+                                        </div>
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
+                                            {(
+                                                [
+                                                    ['create', 'Create Server Cmd'],
+                                                    ['manage', 'Manage Server Cmd'],
+                                                    ['servers', 'List Servers Cmd'],
+                                                    ['info', 'Server Info Cmd'],
+                                                    ['power', 'Power Cmd'],
+                                                    ['delete', 'Delete Server Cmd'],
+                                                    ['suspend', 'Suspend Cmd'],
+                                                    ['unsuspend', 'Unsuspend Cmd'],
+                                                    ['admin_add', 'Add Admin Cmd'],
+                                                    ['announce', 'Announce Cmd'],
+                                                    ['help', 'Help Cmd'],
+                                                ] as const
+                                            ).map(([k, label]) => (
+                                                <input
+                                                    key={k}
+                                                    className="ac-input"
+                                                    placeholder={label}
+                                                    title={label}
+                                                    value={editBotCmds[k] ?? ''}
+                                                    onChange={(e) => setEditBotCmds((prev) => ({ ...prev, [k]: e.target.value }))}
+                                                />
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         ))}
                     </div>
