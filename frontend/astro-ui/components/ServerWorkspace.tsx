@@ -301,7 +301,12 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                 body: JSON.stringify({ onlineMode: next }),
             });
             setOnlineMode(next);
-            notify('ok', next ? 'Online Mode ON (Premium only). Restart server to apply.' : 'Offline / Cracked Mode ON (server.properties + Minekube). Restart server to apply.');
+            const label = next ? 'Online Mode ON (Premium only)' : 'Offline/Cracked Mode ON';
+            if (isRunning && window.confirm(`${label} saved! Restart server now to apply immediately?`)) {
+                await sendPower('restart');
+            } else {
+                notify('ok', `${label} saved to server.properties + Minekube. Restart server to apply.`);
+            }
         } catch (err: any) {
             notify('err', err.message);
         }
@@ -1192,6 +1197,11 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 <div className="ac-mono" style={{ fontSize: 16, fontWeight: 700, color: 'var(--ac-accent-2)' }}>
                                     {minekube.endpoint}
                                 </div>
+                                {!onlineMode && (
+                                    <div style={{ fontSize: 11.5, color: '#fbbf24', marginTop: 4 }}>
+                                        Cracked/Offline players: join <code>cracked.minekube.net</code> and run <code>/browser join {String(minekube.endpoint).replace('.play.minekube.net', '')}</code> (or use direct VPS IP:Port).
+                                    </div>
+                                )}
                             </div>
                             <button
                                 type="button"

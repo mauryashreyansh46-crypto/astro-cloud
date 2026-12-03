@@ -1929,7 +1929,11 @@ router.post('/servers/:server/online-mode', requireServerAccess('file.update'), 
             if (/allowOfflineModePlayers\s*:/i.test(cfg)) {
                 cfg = cfg.replace(/allowOfflineModePlayers\s*:\s*(true|false)/gi, `allowOfflineModePlayers: ${!onlineMode}`);
             } else if (rel.includes('plugins/connect/')) {
-                cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+                if (/^connect:\s*$/m.test(cfg)) {
+                    cfg = cfg.replace(/^connect:\s*$/m, `connect:\n  allowOfflineModePlayers: ${!onlineMode}`);
+                } else {
+                    cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+                }
             }
             if (/offlineMode\s*:/i.test(cfg)) {
                 cfg = cfg.replace(/offlineMode\s*:\s*(true|false)/gi, `offlineMode: ${!onlineMode}`);

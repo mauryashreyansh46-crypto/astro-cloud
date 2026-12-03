@@ -390,7 +390,11 @@ app.post('/agent/servers/:uuid/online-mode', (req, res) => {
         if (/allowOfflineModePlayers\s*:/i.test(cfg)) {
             cfg = cfg.replace(/allowOfflineModePlayers\s*:\s*(true|false)/gi, `allowOfflineModePlayers: ${!onlineMode}`);
         } else if (rel.includes('plugins/connect/')) {
-            cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+            if (/^connect:\s*$/m.test(cfg)) {
+                cfg = cfg.replace(/^connect:\s*$/m, `connect:\n  allowOfflineModePlayers: ${!onlineMode}`);
+            } else {
+                cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+            }
         }
         if (/onlineMode\s*:/i.test(cfg)) {
             cfg = cfg.replace(/onlineMode\s*:\s*(true|false)/gi, `onlineMode: ${onlineMode}`);
