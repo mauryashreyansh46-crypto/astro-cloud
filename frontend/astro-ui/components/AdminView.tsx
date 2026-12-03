@@ -45,6 +45,9 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
     const [botToken, setBotToken] = useState('');
     const [botGuild, setBotGuild] = useState('');
     const [botPrefix, setBotPrefix] = useState('!');
+    const [botPrimaryAdmin, setBotPrimaryAdmin] = useState('');
+    const [botCreateCmd, setBotCreateCmd] = useState('mc-create');
+    const [botManageCmd, setBotManageCmd] = useState('manage');
     const [botPerms, setBotPerms] = useState<string[]>(['list_servers', 'server_info', 'power_control', 'create_server']);
     const [appName, setAppName] = useState('Astro Cloud');
     const [appLogo, setAppLogo] = useState('');
@@ -724,6 +727,9 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                             <input className="ac-input" type="password" placeholder="Discord Bot Token" value={botToken} onChange={(e) => setBotToken(e.target.value)} />
                             <input className="ac-input" placeholder="Guild ID (optional)" value={botGuild} onChange={(e) => setBotGuild(e.target.value)} />
                             <input className="ac-input" placeholder="Prefix (!)" value={botPrefix} onChange={(e) => setBotPrefix(e.target.value)} />
+                            <input className="ac-input" placeholder="Primary Admin Discord ID (locks after set)" value={botPrimaryAdmin} onChange={(e) => setBotPrimaryAdmin(e.target.value)} />
+                            <input className="ac-input" placeholder="Create Cmd (mc-create)" value={botCreateCmd} onChange={(e) => setBotCreateCmd(e.target.value)} />
+                            <input className="ac-input" placeholder="Manage Cmd (manage)" value={botManageCmd} onChange={(e) => setBotManageCmd(e.target.value)} />
                         </div>
                         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12.5 }}>
                             {(['list_servers', 'server_info', 'power_control', 'create_server', 'delete_server'] as const).map((p) => (
@@ -752,6 +758,11 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                                 token: botToken,
                                                 guild_id: botGuild || undefined,
                                                 prefix: botPrefix || '!',
+                                                primary_admin_id: botPrimaryAdmin || undefined,
+                                                custom_commands: {
+                                                    create: botCreateCmd || 'mc-create',
+                                                    manage: botManageCmd || 'manage',
+                                                },
                                                 permissions: botPerms,
                                             }),
                                         });

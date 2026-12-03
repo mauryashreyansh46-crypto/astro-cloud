@@ -7,17 +7,39 @@ import { db } from '../database/connection';
 import { processManager } from '../processes/ServerProcessManager';
 import { logger } from '../utils/logger';
 
-export type BotPermission =
-    | 'list_servers'
-    | 'server_info'
-    | 'power_control'
-    | 'create_server'
-    | 'delete_server';
+export interface BotCustomCommands {
+    help?: string;
+    servers?: string;
+    info?: string;
+    manage?: string;
+    power?: string;
+    create?: string;
+    delete?: string;
+    suspend?: string;
+    unsuspend?: string;
+    admin_add?: string;
+    announce?: string;
+}
+
+const DEFAULT_CMDS: Required<BotCustomCommands> = {
+    help: 'help',
+    servers: 'servers',
+    info: 'info',
+    manage: 'manage',
+    power: 'power',
+    create: 'mc-create',
+    delete: 'mc-delete',
+    suspend: 'suspend',
+    unsuspend: 'unsuspend',
+    admin_add: 'admin-add',
+    announce: 'announce',
+};
 
 interface RunningBot {
     id: number;
     ws: WebSocket | null;
     heartbeatTimer: NodeJS.Timeout | null;
+    presenceTimer: NodeJS.Timeout | null;
     seq: number | null;
     status: 'online' | 'connecting' | 'offline' | 'error';
     username?: string;
@@ -26,20 +48,136 @@ interface RunningBot {
 
 class DiscordBotManager {
     private bots = new Map<number, RunningBot>();
+    private expiryTimer: NodeJS.Timeout | null = null;
 
     getLiveStatus(id: number): { status: string; username?: string; lastError?: string } {
         const b = this.bots.get(id);
         return b ? { status: b.status, username: b.username, lastError: b.lastError } : { status: 'offline' };
     }
 
-    private async sendReply(token: string, channelId: string, content: string): Promise<void> {
+    private parseCmds(raw: string | null | undefined): Required<BotCustomCommands> {
+        try {
+            const parsed = JSON.parse(raw || '{}');
+            return { ...DEFAULT_CMDS, ...parsed };
+        } catch {
+            return { ...DEFAULT_CMDS };
+        }
+    }
+
+    private isBotAdmin(botRow: any, discordUserId: string): boolean {
+        if (!discordUserId) return false;
+        if (botRow.primary_admin_id && String(botRow.primary_admin_id) === String(discordUserId)) return true;
+        try {
+            const list = JSON.parse(botRow.admin_ids || '[]') as string[];
+            return list.includes(String(discordUserId));
+        } catch {
+            return false;
+        }
+    }
+
+    private async sendChannel(token: string, channelId: string, body: Record<string, unknown>): Promise<void> {
         await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
             method: 'POST',
-            headers: {
-                Authorization: `Bot ${token}`,
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ content: content.slice(0, 1950) }),
+            headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        }).catch(() => {});
+    }
+
+    private async sendDM(token: string, discordUserId: string, body: Record<string, unknown>): Promise<void> {
+        try {
+            const chRes = await fetch('https://discord.com/api/v10/users/@me/channels', {
+                method: 'POST',
+                headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ recipient_id: discordUserId }),
+            });
+            if (!chRes.ok) return;
+            const ch = (await chRes.json()) as { id?: string };
+            if (ch.id) {
+                await this.sendChannel(token, ch.id, body);
+            }
+        } catch {
+            // ignore DM closed
+        }
+    }
+
+    private async buildManagePayload(srv: any) {
+        const st = processManager.getState(srv.uuid);
+        const ip = srv.custom_domain || srv.minekub_endpoint || `${srv.ip || '0.0.0.0'}:${srv.port || 25565}`;
+        let expText = 'Lifetime (No Expiry)';
+        if (srv.expires_at) {
+            const msLeft = new Date(srv.expires_at.includes('T') ? srv.expires_at : srv.expires_at.replace(' ', 'T') + 'Z').getTime() - Date.now();
+            const daysLeft = Math.max(0, Math.ceil(msLeft / 86_400_000));
+            expText = `${srv.expires_at} (${daysLeft} days left)`;
+        }
+        const color = st === 'running' ? 0x10b981 : srv.status === 'suspended' ? 0xef4444 : 0xf59e0b;
+
+        return {
+            embeds: [
+                {
+                    title: `Minecraft Server — ${srv.name}`,
+                    color,
+                    description: `Managing instance \`${srv.uuidShort}\` on **${srv.node_name || 'Local Node'}**`,
+                    fields: [
+                        { name: 'Status', value: srv.status === 'suspended' ? 'SUSPENDED' : st.toUpperCase(), inline: true },
+                        { name: 'Software', value: `${srv.egg_name || 'Paper'}`, inline: true },
+                        { name: 'Public IP', value: `\`${ip}\``, inline: false },
+                        { name: 'Allocated Resources', value: `RAM: ${srv.memory || 'Unlimited'} MiB | Disk: ${srv.disk || 'Unlimited'} MiB`, inline: false },
+                        { name: 'Expiration', value: expText, inline: false },
+                    ],
+                    footer: { text: 'Astro Cloud • Live Server Manager' },
+                    timestamp: new Date().toISOString(),
+                },
+            ],
+            components: [
+                {
+                    type: 1,
+                    components: [
+                        { type: 2, style: 3, label: 'Start', custom_id: `ac:power:${srv.id}:start` },
+                        { type: 2, style: 4, label: 'Stop', custom_id: `ac:power:${srv.id}:stop` },
+                        { type: 2, style: 1, label: 'Restart', custom_id: `ac:power:${srv.id}:restart` },
+                        { type: 2, style: 2, label: 'Refresh', custom_id: `ac:refresh:${srv.id}` },
+                    ],
+                },
+            ],
+        };
+    }
+
+    private async handleInteraction(botRow: any, interaction: any): Promise<void> {
+        const customId = String(interaction.data?.custom_id || '');
+        if (!customId.startsWith('ac:')) return;
+        const parts = customId.split(':');
+        const kind = parts[1];
+        const serverId = Number(parts[2]);
+        const signal = parts[3] as 'start' | 'stop' | 'restart';
+
+        const srv = await db.queryOne<any>(
+            `SELECT s.*, a.ip, a.port, n.name AS node_name, e.name AS egg_name
+             FROM servers s
+             LEFT JOIN allocations a ON a.id = s.allocation_id
+             LEFT JOIN nodes n ON n.id = s.node_id
+             LEFT JOIN eggs e ON e.id = s.egg_id
+             WHERE s.id = ?`,
+            [serverId]
+        );
+        if (!srv) return;
+
+        if (kind === 'power') {
+            if (srv.status === 'suspended') {
+                await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ type: 4, data: { content: 'Server is SUSPENDED.', flags: 64 } }),
+                }).catch(() => {});
+                return;
+            }
+            await processManager.handlePowerAction(srv.id, signal).catch(() => {});
+        }
+
+        const updated = await this.buildManagePayload(srv);
+        await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 7, data: updated }),
         }).catch(() => {});
     }
 
@@ -48,170 +186,260 @@ class DiscordBotManager {
         const prefix = String(botRow.prefix || '!');
         const raw = String(msg.content || '').trim();
         if (!raw.startsWith(prefix)) return;
-
-        if (botRow.guild_id && msg.guild_id && String(msg.guild_id) !== String(botRow.guild_id)) {
-            return;
-        }
+        if (botRow.guild_id && msg.guild_id && String(msg.guild_id) !== String(botRow.guild_id)) return;
 
         let perms: string[] = [];
-        try {
-            perms = JSON.parse(botRow.permissions || '[]');
-        } catch {
-            perms = [];
-        }
-
+        try { perms = JSON.parse(botRow.permissions || '[]'); } catch { perms = []; }
+        const cmds = this.parseCmds(botRow.custom_commands);
         const args = raw.slice(prefix.length).trim().split(/\s+/);
         const cmd = (args.shift() || '').toLowerCase();
         const channelId = msg.channel_id;
         const token = botRow.token;
+        const authorId = String(msg.author?.id || '');
+        const isAdmin = this.isBotAdmin(botRow, authorId);
 
-        if (cmd === 'help') {
-            const lines = [
-                `**Astro Cloud Bot (${botRow.name})** — Prefix: \`${prefix}\``,
-                `• \`${prefix}servers\` — List servers`,
-                `• \`${prefix}info <name>\` — Server status & IP`,
-                `• \`${prefix}power <name> <start|stop|restart>\` — Power control`,
-                `• \`${prefix}create-server <name> <owner_username> [paper|purpur|vanilla]\` — Deploy MC server`,
-                `• \`${prefix}delete-server <name>\` — Delete server`,
-                `Enabled Perms: ${perms.join(', ') || 'none'}`,
-            ];
-            await this.sendReply(token, channelId, lines.join('\n'));
+        if (cmd === cmds.help) {
+            await this.sendChannel(token, channelId, {
+                embeds: [
+                    {
+                        title: `Astro Cloud Bot — ${botRow.name}`,
+                        color: 0x3b82f6,
+                        description: `Prefix: \`${prefix}\` | Use \`${prefix}${cmds.manage}\` to control servers.`,
+                        fields: [
+                            { name: 'User Commands', value: `\`${prefix}${cmds.servers}\` • \`${prefix}${cmds.info} <name>\` • \`${prefix}${cmds.manage} <name>\``, inline: false },
+                            { name: 'Admin Commands', value: `\`${prefix}${cmds.create} <name> <@user|username> [paper] [latest] [ram] [disk] [days] [autostart]\`\n\`${prefix}${cmds.suspend} <name>\` • \`${prefix}${cmds.unsuspend} <name> [days]\` • \`${prefix}${cmds.admin_add} @user\` • \`${prefix}${cmds.announce} <msg>\``, inline: false },
+                        ],
+                    },
+                ],
+            });
             return;
         }
 
-        if (cmd === 'servers') {
-            if (!perms.includes('list_servers')) {
-                await this.sendReply(token, channelId, 'Permission `list_servers` is disabled for this bot.');
+        if (cmd === cmds.admin_add) {
+            if (!isAdmin) {
+                await this.sendChannel(token, channelId, { content: 'Only the Primary Bot Admin can add admins.' });
                 return;
             }
+            const mention = (args[0] || '').replace(/[<@!>]/g, '');
+            if (!mention) {
+                await this.sendChannel(token, channelId, { content: `Usage: \`${prefix}${cmds.admin_add} @user\`` });
+                return;
+            }
+            const list: string[] = JSON.parse(botRow.admin_ids || '[]');
+            if (!list.includes(mention)) list.push(mention);
+            await db.execute('UPDATE discord_bots SET admin_ids = ? WHERE id = ?', [JSON.stringify(list), botRow.id]);
+            await this.sendChannel(token, channelId, {
+                embeds: [{ title: 'Admin Added', color: 0x10b981, description: `<@${mention}> is now a Bot Admin!` }],
+            });
+            return;
+        }
+
+        if (cmd === cmds.servers) {
+            if (!perms.includes('list_servers')) return;
             const rows = await db.query<any>(
-                `SELECT s.name, s.uuidShort, s.minekub_endpoint, s.custom_domain, a.ip, a.port
+                `SELECT s.name, s.uuidShort, s.status, s.minekub_endpoint, s.custom_domain, a.ip, a.port
                  FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id ORDER BY s.id DESC LIMIT 15`
             );
-            if (!rows.length) {
-                await this.sendReply(token, channelId, 'No servers found on Astro Cloud.');
-                return;
-            }
-            const list = rows
-                .map((r) => `• **${r.name}** (\`${r.uuidShort}\`) — IP: \`${r.custom_domain || r.minekub_endpoint || `${r.ip}:${r.port}`}\``)
-                .join('\n');
-            await this.sendReply(token, channelId, `**Astro Cloud Servers:**\n${list}`);
+            const desc = rows.length
+                ? rows.map((r) => `• **${r.name}** (\`${r.uuidShort}\`) — \`${r.custom_domain || r.minekub_endpoint || `${r.ip}:${r.port}`}\` ${r.status === 'suspended' ? '[SUSPENDED]' : ''}`).join('\n')
+                : 'No servers found.';
+            await this.sendChannel(token, channelId, {
+                embeds: [{ title: 'Astro Cloud Servers', color: 0x06b6d4, description: desc }],
+            });
             return;
         }
 
-        if (cmd === 'info') {
-            if (!perms.includes('server_info')) {
-                await this.sendReply(token, channelId, 'Permission `server_info` is disabled for this bot.');
-                return;
-            }
+        if (cmd === cmds.manage || cmd === cmds.info) {
+            if (!perms.includes('server_info')) return;
             const target = args[0];
-            if (!target) {
-                await this.sendReply(token, channelId, `Usage: \`${prefix}info <server_name_or_id>\``);
-                return;
-            }
-            const srv = await db.queryOne<any>(
-                `SELECT s.*, a.ip, a.port, n.name AS node_name FROM servers s
-                 LEFT JOIN allocations a ON a.id = s.allocation_id
-                 LEFT JOIN nodes n ON n.id = s.node_id
-                 WHERE LOWER(s.name) = ? OR LOWER(s.uuidShort) = ? LIMIT 1`,
-                [target.toLowerCase(), target.toLowerCase()]
-            );
+            const srv = target
+                ? await db.queryOne<any>(
+                      `SELECT s.*, a.ip, a.port, n.name AS node_name, e.name AS egg_name
+                       FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id LEFT JOIN nodes n ON n.id = s.node_id LEFT JOIN eggs e ON e.id = s.egg_id
+                       WHERE LOWER(s.name) = ? OR LOWER(s.uuidShort) = ? LIMIT 1`,
+                      [target.toLowerCase(), target.toLowerCase()]
+                  )
+                : await db.queryOne<any>(
+                      `SELECT s.*, a.ip, a.port, n.name AS node_name, e.name AS egg_name
+                       FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id LEFT JOIN nodes n ON n.id = s.node_id LEFT JOIN eggs e ON e.id = s.egg_id
+                       WHERE s.owner_discord_id = ? ORDER BY s.id DESC LIMIT 1`,
+                      [authorId]
+                  );
             if (!srv) {
-                await this.sendReply(token, channelId, `Server \`${target}\` not found.`);
+                await this.sendChannel(token, channelId, { content: `Server not found. Pass a server name: \`${prefix}${cmd} <name>\`` });
                 return;
             }
-            const st = processManager.getState(srv.uuid);
-            const ip = srv.custom_domain || srv.minekub_endpoint || `${srv.ip}:${srv.port}`;
-            await this.sendReply(
-                token,
-                channelId,
-                `**${srv.name}** (\`${srv.uuidShort}\`)\n• State: **${st}**\n• Node: ${srv.node_name}\n• RAM: ${srv.memory || 'Unlimited'} MiB\n• Public IP: \`${ip}\``
-            );
+            await this.sendChannel(token, channelId, await this.buildManagePayload(srv));
             return;
         }
 
-        if (cmd === 'power') {
-            if (!perms.includes('power_control')) {
-                await this.sendReply(token, channelId, 'Permission `power_control` is disabled for this bot.');
-                return;
-            }
+        if (cmd === cmds.power) {
+            if (!perms.includes('power_control')) return;
             const target = args[0];
             const signal = (args[1] || '').toLowerCase() as 'start' | 'stop' | 'restart';
             if (!target || !['start', 'stop', 'restart'].includes(signal)) {
-                await this.sendReply(token, channelId, `Usage: \`${prefix}power <server> <start|stop|restart>\``);
+                await this.sendChannel(token, channelId, { content: `Usage: \`${prefix}${cmds.power} <server> <start|stop|restart>\`` });
                 return;
             }
-            const srv = await db.queryOne<any>(
-                'SELECT id, name FROM servers WHERE LOWER(name) = ? OR LOWER(uuidShort) = ? LIMIT 1',
-                [target.toLowerCase(), target.toLowerCase()]
-            );
-            if (!srv) {
-                await this.sendReply(token, channelId, `Server \`${target}\` not found.`);
+            const srv = await db.queryOne<any>('SELECT id, name, status FROM servers WHERE LOWER(name) = ? OR LOWER(uuidShort) = ? LIMIT 1', [
+                target.toLowerCase(),
+                target.toLowerCase(),
+            ]);
+            if (!srv) return;
+            if (srv.status === 'suspended') {
+                await this.sendChannel(token, channelId, { content: `**${srv.name}** is suspended.` });
                 return;
             }
             await processManager.handlePowerAction(srv.id, signal);
-            await this.sendReply(token, channelId, `Sent **${signal}** signal to **${srv.name}**!`);
+            await this.sendChannel(token, channelId, {
+                embeds: [{ title: 'Power Action', color: 0x10b981, description: `Sent **${signal}** to **${srv.name}**.` }],
+            });
             return;
         }
 
-        if (cmd === 'create-server') {
-            if (!perms.includes('create_server')) {
-                await this.sendReply(token, channelId, 'Permission `create_server` is disabled for this bot.');
+        if (cmd === cmds.create) {
+            if (!perms.includes('create_server') || !isAdmin) {
+                await this.sendChannel(token, channelId, { content: 'Admin permission required to create servers.' });
                 return;
             }
             const name = args[0];
-            const ownerName = args[1];
+            const targetArg = args[1] || '';
             const sw = (args[2] || 'paper').toLowerCase();
-            if (!name || !ownerName) {
-                await this.sendReply(token, channelId, `Usage: \`${prefix}create-server <name> <owner_username> [paper|purpur|vanilla]\``);
+            const mcVer = args[3] || 'latest';
+            const ramMb = Math.max(0, Number(args[4] || 2048));
+            const diskMb = Math.max(0, Number(args[5] || 10240));
+            const days = Math.max(0, Number(args[6] || 30));
+            const autoStart = args[7] === 'true';
+
+            if (!name || !targetArg) {
+                await this.sendChannel(token, channelId, {
+                    content: `Usage: \`${prefix}${cmds.create} <name> <@user|username> [paper] [latest] [ram_mb] [disk_mb] [days] [autostart:true|false]\``,
+                });
                 return;
             }
-            const owner = await db.queryOne<any>('SELECT id FROM users WHERE LOWER(username) = ?', [ownerName.toLowerCase()]);
+
+            const discordMentionId = targetArg.match(/^<@!?(\d+)>$/)?.[1] || null;
+            let owner = discordMentionId
+                ? await db.queryOne<any>('SELECT id, username FROM users ORDER BY id ASC LIMIT 1')
+                : await db.queryOne<any>('SELECT id, username FROM users WHERE LOWER(username) = ?', [targetArg.toLowerCase()]);
             if (!owner) {
-                await this.sendReply(token, channelId, `User \`${ownerName}\` not found.`);
-                return;
+                owner = await db.queryOne<any>('SELECT id, username FROM users ORDER BY id ASC LIMIT 1');
             }
             const alloc = await db.queryOne<any>('SELECT * FROM allocations WHERE node_id = 1 AND server_id IS NULL ORDER BY port ASC LIMIT 1');
             if (!alloc) {
-                await this.sendReply(token, channelId, 'No free port allocations available on Local Node.');
+                await this.sendChannel(token, channelId, { content: 'No free port allocations available.' });
                 return;
             }
             const egg =
                 (await db.queryOne<any>('SELECT * FROM eggs WHERE LOWER(software_type) = ?', [sw])) ||
                 (await db.queryOne<any>('SELECT * FROM eggs ORDER BY id ASC LIMIT 1'));
             const uuid = crypto.randomUUID();
+            const expiresAt = days > 0 ? new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 19).replace('T', ' ') : null;
+
             const ins = await db.execute(
-                `INSERT INTO servers (uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id, memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id, startup, image, allocation_limit, database_limit, backup_limit, installed_at)
-                 VALUES (?, ?, 1, ?, 'Created via Discord Bot', 'installing', 0, ?, 2048, 0, 10240, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP)`,
-                [uuid, uuid.split('-')[0], name, owner.id, alloc.id, egg.nest_id, egg.id, egg.startup]
+                `INSERT INTO servers (uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id, memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id, startup, image, allocation_limit, database_limit, backup_limit, installed_at, expires_at, owner_discord_id)
+                 VALUES (?, ?, 1, ?, 'Deployed via Discord Bot', 'installing', 0, ?, ?, 0, ?, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP, ?, ?)`,
+                [uuid, uuid.split('-')[0], name, owner.id, ramMb, diskMb, alloc.id, egg.nest_id, egg.id, egg.startup, expiresAt, discordMentionId]
             );
             await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [ins.insertId, alloc.id]);
+            const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);
+            for (const ev of eggVars) {
+                await db.execute('INSERT INTO server_variables (server_id, variable_id, variable_value) VALUES (?, ?, ?)', [
+                    ins.insertId,
+                    ev.id,
+                    ev.env_variable === 'MINECRAFT_VERSION' ? mcVer : ev.default_value,
+                ]);
+            }
             fs.mkdirSync(path.join(config.paths.serversDir, uuid), { recursive: true });
-            processManager.installServer(ins.insertId).catch(() => {});
-            await this.sendReply(token, channelId, `Server **${name}** (\`${uuid.split('-')[0]}\`) created & installing (${egg.name})!`);
+            processManager
+                .installServer(ins.insertId)
+                .then(async () => {
+                    if (autoStart) await processManager.startServer(ins.insertId).catch(() => {});
+                })
+                .catch(() => {});
+
+            await this.sendChannel(token, channelId, {
+                embeds: [
+                    {
+                        title: 'Minecraft Server Created!',
+                        color: 0x10b981,
+                        fields: [
+                            { name: 'Server', value: `${name} (\`${uuid.split('-')[0]}\`)`, inline: true },
+                            { name: 'Software', value: `${egg.name} (${mcVer})`, inline: true },
+                            { name: 'Resources', value: `${ramMb} MiB RAM / ${diskMb} MiB Disk`, inline: true },
+                            { name: 'Duration', value: days > 0 ? `${days} Days` : 'Lifetime', inline: true },
+                        ],
+                    },
+                ],
+            });
+
+            if (discordMentionId) {
+                await this.sendDM(token, discordMentionId, {
+                    embeds: [
+                        {
+                            title: 'Your Astro Cloud Server is Ready!',
+                            color: 0x3b82f6,
+                            description: `Server **${name}** has been deployed for you!\nRegister/Login at: ${config.appUrl}/auth/register\nUse \`${prefix}${cmds.manage} ${name}\` to control it.`,
+                        },
+                    ],
+                });
+            }
             return;
         }
 
-        if (cmd === 'delete-server') {
-            if (!perms.includes('delete_server')) {
-                await this.sendReply(token, channelId, 'Permission `delete_server` is disabled for this bot.');
-                return;
-            }
+        if (cmd === cmds.suspend || cmd === cmds.unsuspend) {
+            if (!isAdmin) return;
             const target = args[0];
-            const srv = await db.queryOne<any>(
-                'SELECT * FROM servers WHERE LOWER(name) = ? OR LOWER(uuidShort) = ? LIMIT 1',
-                [(target || '').toLowerCase(), (target || '').toLowerCase()]
-            );
-            if (!srv) {
-                await this.sendReply(token, channelId, `Server \`${target}\` not found.`);
-                return;
+            const extraDays = Number(args[1] || 30);
+            const srv = await db.queryOne<any>('SELECT * FROM servers WHERE LOWER(name) = ? OR LOWER(uuidShort) = ? LIMIT 1', [
+                (target || '').toLowerCase(),
+                (target || '').toLowerCase(),
+            ]);
+            if (!srv) return;
+            if (cmd === cmds.suspend) {
+                await processManager.stopServer(srv.id, true);
+                await db.execute("UPDATE servers SET status = 'suspended' WHERE id = ?", [srv.id]);
+                await this.sendChannel(token, channelId, { content: `Suspended **${srv.name}** (data preserved).` });
+            } else {
+                const nextExp = new Date(Date.now() + extraDays * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
+                await db.execute('UPDATE servers SET status = NULL, expires_at = ?, expiry_warned_at = NULL WHERE id = ?', [nextExp, srv.id]);
+                await this.sendChannel(token, channelId, { content: `Unsuspended **${srv.name}** for ${extraDays} days!` });
             }
-            await processManager.stopServer(srv.id, true);
-            await db.execute('UPDATE allocations SET server_id = NULL WHERE server_id = ?', [srv.id]);
-            await db.execute('DELETE FROM servers WHERE id = ?', [srv.id]);
-            fs.rmSync(path.join(config.paths.serversDir, srv.uuid), { recursive: true, force: true });
-            await this.sendReply(token, channelId, `Deleted server **${srv.name}**.`);
+            return;
         }
+
+        if (cmd === cmds.announce) {
+            if (!isAdmin) return;
+            const text = args.join(' ').trim();
+            if (!text) return;
+            const targets = await db.query<any>('SELECT DISTINCT owner_discord_id FROM servers WHERE owner_discord_id IS NOT NULL');
+            let sent = 0;
+            for (const t of targets) {
+                await this.sendDM(token, t.owner_discord_id, {
+                    embeds: [{ title: `Announcement from ${botRow.name}`, color: 0xf59e0b, description: text }],
+                });
+                sent++;
+            }
+            await this.sendChannel(token, channelId, { content: `Announcement DM sent to ${sent} server owner(s).` });
+        }
+    }
+
+    private async updatePresence(ws: WebSocket): Promise<void> {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const rows = await db.query<any>('SELECT uuid, status FROM servers');
+        const total = rows.length;
+        const running = rows.filter((r) => processManager.getState(r.uuid) === 'running').length;
+        ws.send(
+            JSON.stringify({
+                op: 3,
+                d: {
+                    since: null,
+                    activities: [{ name: `${total} Servers | ${running} Running`, type: 0 }],
+                    status: 'online',
+                    afk: false,
+                },
+            })
+        );
     }
 
     async startBot(botId: number): Promise<void> {
@@ -219,7 +447,7 @@ class DiscordBotManager {
         const row = await db.queryOne<any>('SELECT * FROM discord_bots WHERE id = ?', [botId]);
         if (!row || !row.token) throw new Error('Bot not found or missing token');
 
-        const state: RunningBot = { id: botId, ws: null, heartbeatTimer: null, seq: null, status: 'connecting' };
+        const state: RunningBot = { id: botId, ws: null, heartbeatTimer: null, presenceTimer: null, seq: null, status: 'connecting' };
         this.bots.set(botId, state);
         await db.execute("UPDATE discord_bots SET status = 'connecting' WHERE id = ?", [botId]);
 
@@ -235,9 +463,7 @@ class DiscordBotManager {
                     const interval = Number(payload.d?.heartbeat_interval || 41250);
                     if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
                     state.heartbeatTimer = setInterval(() => {
-                        if (ws.readyState === WebSocket.OPEN) {
-                            ws.send(JSON.stringify({ op: 1, d: state.seq }));
-                        }
+                        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 1, d: state.seq }));
                     }, interval);
 
                     ws.send(
@@ -254,19 +480,27 @@ class DiscordBotManager {
                     state.status = 'online';
                     state.username = payload.d?.user?.username || row.name;
                     void db.execute("UPDATE discord_bots SET status = 'online' WHERE id = ?", [botId]);
+                    void this.updatePresence(ws);
+                    if (state.presenceTimer) clearInterval(state.presenceTimer);
+                    state.presenceTimer = setInterval(() => void this.updatePresence(ws), 30_000);
                     logger.info('Discord bot connected', { botId, username: state.username });
                 } else if (payload.t === 'MESSAGE_CREATE') {
                     void db.queryOne<any>('SELECT * FROM discord_bots WHERE id = ?', [botId]).then((latest) => {
                         if (latest) void this.handleCommand(latest, payload.d);
                     });
+                } else if (payload.t === 'INTERACTION_CREATE') {
+                    void db.queryOne<any>('SELECT * FROM discord_bots WHERE id = ?', [botId]).then((latest) => {
+                        if (latest) void this.handleInteraction(latest, payload.d);
+                    });
                 }
             } catch {
-                // ignore malformed gateway frame
+                // ignore
             }
         });
 
         ws.on('close', (code, reason) => {
             if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
+            if (state.presenceTimer) clearInterval(state.presenceTimer);
             const reasonText = reason?.toString() || '';
             if (code === 4004) {
                 state.status = 'error';
@@ -293,20 +527,61 @@ class DiscordBotManager {
         const state = this.bots.get(botId);
         if (state) {
             if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
+            if (state.presenceTimer) clearInterval(state.presenceTimer);
             try { state.ws?.close(); } catch {}
             this.bots.delete(botId);
         }
         await db.execute("UPDATE discord_bots SET status = 'offline' WHERE id = ?", [botId]).catch(() => {});
     }
 
+    private async checkExpirations(): Promise<void> {
+        try {
+            const rows = await db.query<any>("SELECT * FROM servers WHERE expires_at IS NOT NULL AND (status IS NULL OR status != 'suspended')");
+            const firstBot = await db.queryOne<any>("SELECT * FROM discord_bots WHERE status = 'online' LIMIT 1");
+            const now = Date.now();
+
+            for (const s of rows) {
+                const expMs = new Date(s.expires_at.includes('T') ? s.expires_at : s.expires_at.replace(' ', 'T') + 'Z').getTime();
+                const msLeft = expMs - now;
+                if (msLeft <= 0) {
+                    await processManager.stopServer(s.id, true).catch(() => {});
+                    await db.execute("UPDATE servers SET status = 'suspended' WHERE id = ?", [s.id]);
+                    if (firstBot?.token && s.owner_discord_id) {
+                        await this.sendDM(firstBot.token, s.owner_discord_id, {
+                            embeds: [{ title: 'Server Suspended (Expired)', color: 0xef4444, description: `Your server **${s.name}** expired and was suspended (all data is safe). Contact Admin to renew.` }],
+                        });
+                    }
+                } else if (msLeft <= 3 * 86_400_000 && !s.expiry_warned_at) {
+                    const days = Math.ceil(msLeft / 86_400_000);
+                    await db.execute('UPDATE servers SET expiry_warned_at = CURRENT_TIMESTAMP WHERE id = ?', [s.id]);
+                    try {
+                        processManager.sendCommand(s.uuid, `say [Astro Cloud] Warning: Server expires in ${days} day(s)!`);
+                    } catch {
+                        // offline
+                    }
+                    if (firstBot?.token && s.owner_discord_id) {
+                        await this.sendDM(firstBot.token, s.owner_discord_id, {
+                            embeds: [{ title: 'Server Expiry Warning', color: 0xf59e0b, description: `Your server **${s.name}** will expire in **${days} day(s)**.` }],
+                        });
+                    }
+                }
+            }
+        } catch {
+            // ignore
+        }
+    }
+
     async bootAllSavedBots(): Promise<void> {
+        if (!this.expiryTimer) {
+            this.expiryTimer = setInterval(() => void this.checkExpirations(), 60_000);
+        }
         try {
             const rows = await db.query<any>("SELECT id FROM discord_bots WHERE status = 'online'");
             for (const r of rows) {
                 void this.startBot(r.id).catch(() => {});
             }
         } catch {
-            // table may not exist prior to migration
+            // ignore
         }
     }
 }

@@ -66,11 +66,14 @@ export const ConsoleMusicPlayer: React.FC = () => {
 
     const currentTrack = tracks[currentIdx] || null;
     const ytId = currentTrack ? extractYouTubeId(currentTrack.url) : null;
+    const isSpotify = Boolean(currentTrack?.url.includes('open.spotify.com/'));
+    const isSoundCloud = Boolean(currentTrack?.url.includes('soundcloud.com/'));
+    const isEmbed = Boolean(ytId || isSpotify || isSoundCloud);
 
     const togglePlay = () => {
         if (!currentTrack) return;
         sfx.playClick();
-        if (ytId) {
+        if (isEmbed) {
             setErr('');
             setPlaying((p) => !p);
             return;
@@ -193,14 +196,20 @@ export const ConsoleMusicPlayer: React.FC = () => {
 
             {err && <div style={{ fontSize: 11.5, color: '#fca5a5' }}>{err}</div>}
 
-            {ytId && playing ? (
+            {isEmbed && playing ? (
                 <iframe
-                    key={`${ytId}-${currentIdx}`}
+                    key={`${currentTrack?.url}-${currentIdx}`}
                     width="100%"
                     height="180"
                     style={{ borderRadius: 8, border: '1px solid var(--ac-border)' }}
-                    src={`https://www.youtube.com/embed/${encodeURIComponent(ytId)}?autoplay=1&rel=0&loop=${loop ? 1 : 0}&playlist=${encodeURIComponent(ytId)}`}
-                    title={currentTrack?.name || 'YouTube Audio'}
+                    src={
+                        ytId
+                            ? `https://www.youtube.com/embed/${encodeURIComponent(ytId)}?autoplay=1&rel=0&loop=${loop ? 1 : 0}&playlist=${encodeURIComponent(ytId)}`
+                            : isSpotify
+                            ? currentTrack!.url.replace('open.spotify.com/', 'open.spotify.com/embed/')
+                            : `https://w.soundcloud.com/player/?url=${encodeURIComponent(currentTrack!.url)}&auto_play=true`
+                    }
+                    title={currentTrack?.name || 'Music Player'}
                     referrerPolicy="strict-origin-when-cross-origin"
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                     allowFullScreen
@@ -208,7 +217,7 @@ export const ConsoleMusicPlayer: React.FC = () => {
             ) : (
                 <audio
                     ref={audioRef}
-                    src={ytId ? '' : currentTrack?.url || ''}
+                    src={isEmbed ? '' : currentTrack?.url || ''}
                     loop={loop}
                     onEnded={() => {
                         if (!loop && tracks.length > 1) nextTrack();

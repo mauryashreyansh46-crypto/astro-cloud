@@ -631,12 +631,26 @@ router.delete('/api-keys/:id', async (req: Request, res: Response) => {
 // =========================================================================
 
 router.get('/bots', async (_req: Request, res: Response) => {
-    const rows = await db.query<any>('SELECT id, name, guild_id, prefix, permissions, status, created_at FROM discord_bots ORDER BY id DESC');
+    const rows = await db.query<any>(
+        'SELECT id, name, guild_id, prefix, permissions, primary_admin_id, admin_ids, custom_commands, status, created_at FROM discord_bots ORDER BY id DESC'
+    );
     const bots = rows.map((r) => {
         let perms: string[] = [];
+        let admins: string[] = [];
+        let customCmds: Record<string, string> = {};
         try { perms = JSON.parse(r.permissions || '[]'); } catch {}
+        try { admins = JSON.parse(r.admin_ids || '[]'); } catch {}
+        try { customCmds = JSON.parse(r.custom_commands || '{}'); } catch {}
         const live = botManager.getLiveStatus(r.id);
-        return { ...r, permissions: perms, liveStatus: live.status, botUsername: live.username, lastError: live.lastError };
+        return {
+            ...r,
+            permissions: perms,
+            admin_ids: admins,
+            custom_commands: customCmds,
+            liveStatus: live.status,
+            botUsername: live.username,
+            lastError: live.lastError,
+        };
     });
     res.json({ bots, maxBots: 10 });
 });
@@ -647,18 +661,47 @@ router.post('/bots', async (req: Request, res: Response) => {
         res.status(400).json(formatApiError(400, 'LimitExceeded', 'Maximum 10 Discord bots allowed per panel.'));
         return;
     }
-    const { name, token, guild_id, prefix, permissions } = req.body || {};
+    const { name, token, guild_id, prefix, permissions, primary_admin_id, custom_commands } = req.body || {};
     if (!name || !token) {
         res.status(422).json(formatApiError(422, 'ValidationException', 'Bot name and Discord Bot Token are required.'));
         return;
     }
     const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : ['list_servers', 'server_info']);
+    const cmdsJson = JSON.stringify(custom_commands && typeof custom_commands === 'object' ? custom_commands : {});
     const ins = await db.execute(
-        'INSERT INTO discord_bots (name, token, guild_id, prefix, permissions, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [String(name).trim(), String(token).trim(), guild_id ? String(guild_id).trim() : null, String(prefix || '!').trim(), permsJson, 'offline', req.user!.id]
+        'INSERT INTO discord_bots (name, token, guild_id, prefix, permissions, primary_admin_id, admin_ids, custom_commands, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            String(name).trim(),
+            String(token).trim(),
+            guild_id ? String(guild_id).trim() : null,
+            String(prefix || '!').trim(),
+            permsJson,
+            primary_admin_id ? String(primary_admin_id).trim() : null,
+            '[]',
+            cmdsJson,
+            'offline',
+            req.user!.id,
+        ]
     );
     void botManager.startBot(ins.insertId).catch(() => {});
     res.status(201).json({ ok: true, id: ins.insertId });
+});
+
+router.put('/bots/:id/config', async (req: Request, res: Response) => {
+    const existing = await db.queryOne<any>('SELECT primary_admin_id FROM discord_bots WHERE id = ?', [req.params.id]);
+    if (!existing) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Bot not found.'));
+        return;
+    }
+    const prefix = req.body?.prefix ? String(req.body.prefix).trim() : undefined;
+    const cmds = req.body?.custom_commands ? JSON.stringify(req.body.custom_commands) : undefined;
+    // Primary admin is locked once set
+    const primaryAdmin = !existing.primary_admin_id && req.body?.primary_admin_id ? String(req.body.primary_admin_id).trim() : existing.primary_admin_id;
+    await db.execute(
+        'UPDATE discord_bots SET prefix = COALESCE(?, prefix), custom_commands = COALESCE(?, custom_commands), primary_admin_id = ? WHERE id = ?',
+        [prefix ?? null, cmds ?? null, primaryAdmin ?? null, req.params.id]
+    );
+    res.json({ ok: true });
 });
 
 router.put('/bots/:id/permissions', async (req: Request, res: Response) => {
