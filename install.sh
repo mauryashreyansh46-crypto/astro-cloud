@@ -1396,7 +1396,6 @@ action_super_admin() {
 
 action_backup_github() {
     print_section_header "8) BACKUP & RESTORE (GITHUB)"
-    ensure_base_tools || return 1
     ensure_node_runtime || return 1
     local node_bin
     node_bin="$(find_node_bin)"
