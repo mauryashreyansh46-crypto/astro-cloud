@@ -285,6 +285,7 @@ export const DashboardView: React.FC<Props> = ({ user, onOpenServer, onOpenAdmin
                                     <div>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                             <span
+                                                className={isRunning ? 'ac-beacon-online' : ''}
                                                 style={{
                                                     width: 10,
                                                     height: 10,
@@ -315,13 +316,12 @@ export const DashboardView: React.FC<Props> = ({ user, onOpenServer, onOpenAdmin
                                         </span>
                                         <span className="ac-mono">{st.cpu_absolute.toFixed(1)}%</span>
                                     </div>
-                                    <div style={{ height: 5, borderRadius: 99, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                                    <div className="ac-xp-bar">
                                         <div
+                                            className="ac-xp-fill"
                                             style={{
                                                 width: `${Math.min(100, st.cpu_absolute)}%`,
-                                                height: '100%',
                                                 background: 'linear-gradient(90deg, var(--ac-accent), var(--ac-accent-2))',
-                                                transition: 'width 0.4s ease',
                                             }}
                                         />
                                     </div>
@@ -334,13 +334,12 @@ export const DashboardView: React.FC<Props> = ({ user, onOpenServer, onOpenAdmin
                                             {formatBytes(st.memory_bytes)} / {a.limits?.memory ? `${a.limits.memory} MiB` : 'Unlimited'}
                                         </span>
                                     </div>
-                                    <div style={{ height: 5, borderRadius: 99, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                                    <div className="ac-xp-bar">
                                         <div
+                                            className="ac-xp-fill"
                                             style={{
                                                 width: `${isRunning ? memPct : 0}%`,
-                                                height: '100%',
                                                 background: 'linear-gradient(90deg, var(--ac-accent-2), #10b981)',
-                                                transition: 'width 0.4s ease',
                                             }}
                                         />
                                     </div>
