@@ -87,11 +87,11 @@ router.get('/overview', async (_req: Request, res: Response) => {
 
 router.get('/users', async (_req: Request, res: Response) => {
     const users = await db.query<any>(
-        `SELECT u.id, u.uuid, u.username, u.email, u.name_first, u.name_last, u.root_admin,
+        `SELECT u.id, u.uuid, u.username, u.email, u.name_first, u.name_last, u.root_admin, u.super_admin,
                 u.account_status, u.approved_at, u.theme_preference, u.created_at,
                 (SELECT COUNT(*) FROM servers s WHERE s.owner_id = u.id) AS servers_count
          FROM users u
-         ORDER BY CASE WHEN u.account_status = 'pending' THEN 0 ELSE 1 END, u.id DESC`
+         ORDER BY u.super_admin DESC, CASE WHEN u.account_status = 'pending' THEN 0 ELSE 1 END, u.id DESC`
     );
     res.json({ users });
 });
@@ -133,9 +133,13 @@ router.post('/users/:id/toggle-admin', async (req: Request, res: Response) => {
         res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot change your own admin role.'));
         return;
     }
-    const u = await db.queryOne<{ root_admin: number }>('SELECT root_admin FROM users WHERE id = ?', [req.params.id]);
+    const u = await db.queryOne<{ root_admin: number; super_admin: number }>('SELECT root_admin, super_admin FROM users WHERE id = ?', [req.params.id]);
     if (!u) {
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'User not found.'));
+        return;
+    }
+    if (u.super_admin) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Super Admin can only be removed via the VPS installer.'));
         return;
     }
     const nextAdmin = u.root_admin ? 0 : 1;
@@ -656,6 +660,10 @@ router.get('/bots', async (_req: Request, res: Response) => {
 });
 
 router.post('/bots', async (req: Request, res: Response) => {
+    if (!req.user?.super_admin) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only a Super Admin can create Discord bots.'));
+        return;
+    }
     const cnt = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM discord_bots');
     if (Number(cnt?.cnt || 0) >= 10) {
         res.status(400).json(formatApiError(400, 'LimitExceeded', 'Maximum 10 Discord bots allowed per panel.'));
@@ -688,6 +696,10 @@ router.post('/bots', async (req: Request, res: Response) => {
 });
 
 router.put('/bots/:id/config', async (req: Request, res: Response) => {
+    if (!req.user?.super_admin) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only a Super Admin can edit bot configuration.'));
+        return;
+    }
     const existing = await db.queryOne<any>('SELECT primary_admin_id FROM discord_bots WHERE id = ?', [req.params.id]);
     if (!existing) {
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Bot not found.'));
@@ -721,6 +733,10 @@ router.post('/bots/:id/stop', async (req: Request, res: Response) => {
 });
 
 router.delete('/bots/:id', async (req: Request, res: Response) => {
+    if (!req.user?.super_admin) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only a Super Admin can delete Discord bots.'));
+        return;
+    }
     await botManager.stopBot(Number(req.params.id));
     await db.execute('DELETE FROM discord_bots WHERE id = ?', [req.params.id]);
     res.json({ ok: true });

@@ -120,6 +120,7 @@ async function renderSpa(req: Request, res: Response) {
               name_last: req.user.name_last,
               language: req.user.language || 'en',
               root_admin: Boolean(req.user.root_admin),
+              super_admin: Boolean(req.user.super_admin),
               use_totp: Boolean(req.user.use_totp),
               created_at: toIso(req.user.created_at),
               updated_at: toIso(req.user.updated_at),

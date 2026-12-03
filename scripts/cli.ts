@@ -71,6 +71,48 @@ async function main() {
                 }
                 break;
             }
+            case 'create-superadmin': {
+                const email = args[0]?.trim();
+                const username = args[1]?.trim().toLowerCase();
+                const password = args[2];
+                if (!email || !username || !password) {
+                    throw new Error('Usage: cli.ts create-superadmin <email> <username> <password>');
+                }
+                await runMigrations();
+                const hash = await bcrypt.hash(password, 10);
+                const existing = await db.queryOne<{ id: number }>(
+                    'SELECT id FROM users WHERE email = ? OR username = ?',
+                    [email, username]
+                );
+                if (existing) {
+                    await db.execute(
+                        "UPDATE users SET password = ?, root_admin = 1, super_admin = 1, account_status = 'approved' WHERE id = ?",
+                        [hash, existing.id]
+                    );
+                    console.log(`Promoted ${username} (${email}) to SUPER ADMIN!`);
+                } else {
+                    await db.execute(
+                        `INSERT INTO users (uuid, username, email, name_first, name_last, password, language, root_admin, super_admin, account_status, gravatar)
+                         VALUES (?, ?, ?, 'Super', 'Admin', ?, 'en', 1, 1, 'approved', 1)`,
+                        [crypto.randomUUID(), username, email, hash]
+                    );
+                    console.log(`Created SUPER ADMIN ${username} (${email})!`);
+                }
+                break;
+            }
+            case 'remove-superadmin': {
+                const identifier = args[0]?.trim().toLowerCase();
+                if (!identifier) {
+                    throw new Error('Usage: cli.ts remove-superadmin <username_or_email>');
+                }
+                await runMigrations();
+                await db.execute('UPDATE users SET super_admin = 0 WHERE LOWER(username) = ? OR LOWER(email) = ?', [
+                    identifier,
+                    identifier,
+                ]);
+                console.log(`Removed SUPER ADMIN privilege from ${identifier}`);
+                break;
+            }
             default:
                 console.error(
                     'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin>'

@@ -1274,6 +1274,9 @@ render_main_menu() {
     print_ansi_box_line "   ${C_GREEN}[6]${C_RESET}  ${C_WHITE}Node Connect (Extra VPS Agent)${C_RESET}"
     print_ansi_box_line "        ${C_DIM}Install & start astro-node + generate/bind Node Token${C_RESET}"
     print_ansi_box_line ""
+    print_ansi_box_line "   ${C_YELLOW}[7]${C_RESET}  ${C_WHITE}Make / Remove Super Admin${C_RESET}"
+    print_ansi_box_line "        ${C_DIM}Create protected Super Admin (only removable via VPS)${C_RESET}"
+    print_ansi_box_line ""
     print_ansi_box_line "   ${C_DIM}[0]${C_RESET}  Exit"
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n\n" "${C_CYAN}" "${C_RESET}"
 }
@@ -1325,11 +1328,48 @@ action_node_connect() {
     echo "Paste these into Astro Cloud -> Admin -> Multi-Node!"
 }
 
+action_super_admin() {
+    print_section_header "7) MAKE / REMOVE SUPER ADMIN"
+    export_runtime_path
+    local tsx_bin
+    tsx_bin="$(find_tsx_bin 2>/dev/null || true)"
+    if [[ -z "$tsx_bin" ]]; then
+        err "tsx binary not found. Please run [1] Panel Install first."
+        return 1
+    fi
+    cd "${APP_DIR}"
+    echo "  [1] Create / Promote Super Admin"
+    echo "  [2] Remove Super Admin"
+    echo "  [0] Back"
+    local sa_choice=""
+    read -r -p "${C_YELLOW}Choose [0-2]: ${C_RESET}" sa_choice
+    case "$sa_choice" in
+        1)
+            local sa_email sa_user sa_pass
+            read -r -p "Super Admin Email: " sa_email
+            read -r -p "Super Admin Username: " sa_user
+            read -r -s -p "Super Admin Password (min 8 chars): " sa_pass
+            echo ""
+            "$tsx_bin" scripts/cli.ts create-superadmin "$sa_email" "$sa_user" "$sa_pass"
+            ok "Super Admin '${sa_user}' created! Protected from panel removal."
+            ;;
+        2)
+            local sa_target
+            read -r -p "Username or Email to remove Super Admin from: " sa_target
+            "$tsx_bin" scripts/cli.ts remove-superadmin "$sa_target"
+            ok "Super Admin removed from '${sa_target}'."
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
 main_menu_loop() {
     local choice=""
     while true; do
         render_main_menu
-        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-6]: ${C_RESET}" choice
+        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-7]: ${C_RESET}" choice
         case "$choice" in
             1) action_install || true; pause_prompt ;;
             2) action_update || true; pause_prompt ;;
@@ -1337,12 +1377,13 @@ main_menu_loop() {
             4) action_uninstall "false" || true; pause_prompt ;;
             5) action_cloudflare_pm2 || true; pause_prompt ;;
             6) action_node_connect || true; pause_prompt ;;
+            7) action_super_admin || true; pause_prompt ;;
             0|q|Q|exit)
                 printf "%sGoodbye!%s\n" "${C_CYAN}" "${C_RESET}"
                 exit 0
                 ;;
             *)
-                err "Invalid choice '${choice}'. Enter 1-6, or 0."
+                err "Invalid choice '${choice}'. Enter 1-7, or 0."
                 sleep 1
                 ;;
         esac

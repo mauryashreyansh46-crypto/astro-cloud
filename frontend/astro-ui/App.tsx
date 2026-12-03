@@ -263,6 +263,19 @@ export const App: React.FC = () => {
                                 onOpenPalette={() => setPaletteOpen(true)}
                             />
                             <span className="ac-badge">{user.username}</span>
+                            {Boolean(user.super_admin) && (
+                                <span
+                                    className="ac-badge"
+                                    style={{
+                                        background: 'linear-gradient(135deg, #f59e0b, #ef4444)',
+                                        color: '#fff',
+                                        borderColor: '#fde047',
+                                        boxShadow: '0 0 14px rgba(245, 158, 11, 0.5)',
+                                    }}
+                                >
+                                    SUPER ADMIN
+                                </span>
+                            )}
                             <button
                                 type="button"
                                 className="ac-btn ac-btn-danger"

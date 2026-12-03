@@ -623,7 +623,19 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                         <strong>{u.username}</strong>
                                         <span style={{ fontSize: 12, color: 'var(--ac-muted)' }}>({u.email})</span>
-                                        {Boolean(u.root_admin) && <span className="ac-badge" style={{ borderColor: '#a855f7' }}>ADMIN</span>}
+                                        {Boolean(u.super_admin) && (
+                                            <span
+                                                className="ac-badge"
+                                                style={{
+                                                    background: 'linear-gradient(135deg, #f59e0b, #ef4444)',
+                                                    color: '#fff',
+                                                    borderColor: '#fde047',
+                                                }}
+                                            >
+                                                SUPER ADMIN
+                                            </span>
+                                        )}
+                                        {Boolean(u.root_admin) && !u.super_admin && <span className="ac-badge" style={{ borderColor: '#a855f7' }}>ADMIN</span>}
                                         <span className="ac-badge" style={{ borderColor: u.account_status === 'approved' ? '#10b981' : '#f59e0b' }}>{u.account_status || 'approved'}</span>
                                     </div>
                                     <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>{u.name_first} {u.name_last} • Servers: {u.servers_count}</div>
@@ -639,9 +651,11 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                             <X size={14} /> Reject
                                         </button>
                                     )}
-                                    <button type="button" className="ac-btn" onClick={async () => { await apiRequest(`/api/admin/users/${u.id}/toggle-admin`, { method: 'POST' }); void loadAll(); }}>
-                                        {u.root_admin ? 'Demote' : 'Make Admin'}
-                                    </button>
+                                    {!u.super_admin && (
+                                        <button type="button" className="ac-btn" onClick={async () => { await apiRequest(`/api/admin/users/${u.id}/toggle-admin`, { method: 'POST' }); void loadAll(); }}>
+                                            {u.root_admin ? 'Demote' : 'Make Admin'}
+                                        </button>
+                                    )}
                                 </div>
                             </div>
                         ))}
@@ -714,6 +728,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
             {/* BOT CONNECT (UP TO 10 DISCORD BOTS) */}
             {tab === 'bots' && (
                 <div style={{ display: 'grid', gap: 16 }}>
+                    {Boolean(window.PterodactylUser?.super_admin) ? (
                     <div className="ac-card" style={{ padding: 20, display: 'grid', gap: 12 }}>
                         <h3 className="ac-display" style={{ margin: 0, fontSize: 17 }}>
                             Bot Connect — Host Discord Deployer Bots ({bots.length}/10)
@@ -780,6 +795,11 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                             </button>
                         </div>
                     </div>
+                    ) : (
+                        <div className="ac-card" style={{ padding: 14, borderColor: '#f59e0b', color: '#fde68a', fontSize: 13 }}>
+                            View &amp; Start/Stop Only — Only a <strong>SUPER ADMIN</strong> (created via VPS installer) can create, delete, or edit Discord bot commands.
+                        </div>
+                    )}
 
                     <div className="ac-card" style={{ padding: 20, display: 'grid', gap: 10 }}>
                         <h3 className="ac-display" style={{ margin: 0, fontSize: 16 }}>Hosted Discord Bots</h3>
@@ -806,9 +826,11 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                     <button type="button" className="ac-btn" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}/stop`, { method: 'POST' }); void loadAll(); }}>
                                         <Pause size={13} />
                                     </button>
-                                    <button type="button" className="ac-btn ac-btn-danger" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}`, { method: 'DELETE' }); void loadAll(); }}>
-                                        <Trash2 size={13} />
-                                    </button>
+                                    {Boolean(window.PterodactylUser?.super_admin) && (
+                                        <button type="button" className="ac-btn ac-btn-danger" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}`, { method: 'DELETE' }); void loadAll(); }}>
+                                            <Trash2 size={13} />
+                                        </button>
+                                    )}
                                 </div>
                             </div>
                         ))}

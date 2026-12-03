@@ -13,6 +13,7 @@ export interface AuthUser {
     name_last: string;
     language: string;
     root_admin: number;
+    super_admin?: number;
     use_totp: number;
     totp_secret: string | null;
     account_status?: string;
