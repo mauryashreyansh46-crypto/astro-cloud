@@ -5,15 +5,16 @@
  *   PANEL_URL=https://your-panel-url NODE_TOKEN_ID=... NODE_TOKEN=... NODE_PORT=8080 npx tsx astro-node.ts
  */
 import 'dotenv/config';
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { ensureJavaRuntime } from './backend/src/minecraft/java';
-import { ingestMinekubeLogLine, getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect } from './backend/src/minecraft/minekub';
+import { ensureMinekubeAutoInstalled, ingestMinekubeLogLine, getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect } from './backend/src/minecraft/minekub';
 import { installModrinthProject, searchModrinthProjects } from './backend/src/minecraft/modrinth';
 import { playerManager } from './backend/src/minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from './backend/src/minecraft/software';
@@ -149,6 +150,25 @@ app.post('/agent/servers/:uuid/power', async (req, res) => {
                     }
                     writeServerProperties(serverDir, port, name);
                     writeEulaFile(serverDir, true);
+
+                    await ensureMinekubeAutoInstalled(uuid, serverDir, software, (line) => emitProc(p, 'daemon message', line));
+
+                    const portInUse = await new Promise<boolean>((resolve) => {
+                        const probe = net.createServer();
+                        probe.once('error', () => resolve(true));
+                        probe.once('listening', () => {
+                            probe.close(() => resolve(false));
+                        });
+                        probe.listen(port, '0.0.0.0');
+                    });
+                    if (portInUse && process.platform !== 'win32') {
+                        try {
+                            execSync(`fuser -k ${port}/tcp 2>/dev/null || lsof -ti :${port} | xargs -r kill -9 2>/dev/null || true`, { stdio: 'ignore' });
+                            await new Promise((r) => setTimeout(r, 400));
+                        } catch {
+                            // ignore
+                        }
+                    }
 
                     const javaCheck = await ensureJavaRuntime({ mcVersion }, (line) => emitProc(p, 'console output', line));
                     if (!javaCheck.runtime || !javaCheck.compatible) {

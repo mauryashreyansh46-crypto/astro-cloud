@@ -212,28 +212,24 @@ body::before {
 
 .ac-broll-aurora {
   position: fixed;
-  inset: -20%;
+  inset: -10%;
   pointer-events: none;
   z-index: 0;
   background:
     radial-gradient(ellipse 55% 40% at 20% 25%, var(--ac-glow), transparent 70%),
     radial-gradient(ellipse 45% 40% at 80% 75%, color-mix(in srgb, var(--ac-accent-2) 35%, transparent), transparent 70%);
-  filter: blur(55px);
-  opacity: 0.55;
-  animation: acFloat 12s ease-in-out infinite;
+  opacity: 0.35;
 }
 
 .ac-glass {
-  background: var(--ac-surface);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  background: color-mix(in srgb, var(--ac-bg) 88%, var(--ac-surface));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--ac-border);
 }
 
 .ac-card {
-  background: linear-gradient(165deg, color-mix(in srgb, var(--ac-surface-2) 86%, transparent), var(--ac-surface));
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  background: linear-gradient(165deg, color-mix(in srgb, var(--ac-surface-2) 94%, transparent), color-mix(in srgb, var(--ac-surface) 96%, transparent));
   border: 1px solid var(--ac-border);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.09),

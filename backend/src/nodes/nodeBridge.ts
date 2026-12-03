@@ -51,7 +51,7 @@ export async function callRemoteNode<T = any>(
         Authorization: `Bearer ${node.daemon_token_id}.${node.daemon_token}`,
         Accept: 'application/json',
     };
-    const init: RequestInit = { method, headers };
+    const init: RequestInit = { method, headers, signal: AbortSignal.timeout(5000) };
     if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
         if (typeof body === 'string') {
             headers['Content-Type'] = 'text/plain; charset=utf-8';
