@@ -534,6 +534,29 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                         <span className="ac-badge" style={{ borderColor: n.online ? '#10b981' : '#f59e0b' }}>{n.online ? 'ONLINE' : 'AWAITING'}</span>
                                         <button type="button" className="ac-btn" style={{ padding: '4px 9px', fontSize: 11.5 }} onClick={() => void loadNodeAllocs(n.id)}>Manage Ports</button>
                                         {n.id !== 1 && (
+                                            <button
+                                                type="button"
+                                                className="ac-btn"
+                                                style={{ padding: '4px 9px', fontSize: 11.5 }}
+                                                onClick={async () => {
+                                                    const nextIp = window.prompt('Enter new Node IP or FQDN:', n.fqdn || '');
+                                                    if (!nextIp) return;
+                                                    try {
+                                                        await apiRequest(`/api/admin/nodes/${n.id}/fqdn`, {
+                                                            method: 'PUT',
+                                                            body: JSON.stringify({ fqdn: nextIp.trim(), scheme: n.scheme || 'http', daemonListen: n.daemonListen || 8080 }),
+                                                        });
+                                                        notify('ok', `Updated ${n.name} IP to ${nextIp.trim()}`);
+                                                        void loadAll();
+                                                    } catch (err: any) {
+                                                        notify('err', err.message);
+                                                    }
+                                                }}
+                                            >
+                                                Edit IP
+                                            </button>
+                                        )}
+                                        {n.id !== 1 && (
                                             <button type="button" className="ac-btn ac-btn-danger" style={{ padding: '4px 8px' }} onClick={async () => { await apiRequest(`/api/admin/nodes/${n.id}`, { method: 'DELETE' }); void loadAll(); }}>
                                                 <Trash2 size={13} />
                                             </button>

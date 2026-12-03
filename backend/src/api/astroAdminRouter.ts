@@ -293,6 +293,19 @@ router.post('/nodes', async (req: Request, res: Response) => {
     });
 });
 
+router.put('/nodes/:id/fqdn', async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const fqdn = String(req.body?.fqdn || '').trim();
+    const scheme = req.body?.scheme === 'https' ? 'https' : 'http';
+    const daemonListen = Number(req.body?.daemonListen || 8080);
+    if (!fqdn) {
+        res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'fqdn is required.'));
+        return;
+    }
+    await db.execute('UPDATE nodes SET fqdn = ?, scheme = ?, daemonListen = ? WHERE id = ?', [fqdn, scheme, daemonListen, id]);
+    res.json({ ok: true });
+});
+
 router.delete('/nodes/:id', async (req: Request, res: Response) => {
     const id = Number(req.params.id);
     if (id === 1) {
