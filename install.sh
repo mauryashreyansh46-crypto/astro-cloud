@@ -1303,6 +1303,9 @@ render_main_menu() {
     print_ansi_box_line "   ${C_YELLOW}[7]${C_RESET}  ${C_WHITE}Make / Remove Super Admin${C_RESET}"
     print_ansi_box_line "        ${C_DIM}Create protected Super Admin (only removable via VPS)${C_RESET}"
     print_ansi_box_line ""
+    print_ansi_box_line "   ${C_CYAN}[8]${C_RESET}  ${C_WHITE}Backup & Restore (GitHub)${C_RESET}"
+    print_ansi_box_line "        ${C_DIM}Create, Delete & Load full panel + MC servers on GitHub${C_RESET}"
+    print_ansi_box_line ""
     print_ansi_box_line "   ${C_DIM}[0]${C_RESET}  Exit"
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n\n" "${C_CYAN}" "${C_RESET}"
 }
@@ -1391,11 +1394,158 @@ action_super_admin() {
     esac
 }
 
+action_backup_github() {
+    print_section_header "8) BACKUP & RESTORE (GITHUB)"
+    ensure_base_tools || return 1
+    ensure_node_runtime || return 1
+    local node_bin
+    node_bin="$(find_node_bin)"
+
+    local cfg_file="${APP_DIR}/.astro-backup.env"
+    local gh_repo="" gh_token=""
+    if [[ -f "$cfg_file" ]]; then
+        # shellcheck disable=SC1090
+        source "$cfg_file" || true
+        gh_repo="${GH_BACKUP_REPO:-}"
+        gh_token="${GH_BACKUP_TOKEN:-}"
+    fi
+
+    if [[ -z "$gh_repo" || -z "$gh_token" ]]; then
+        read -r -p "${C_YELLOW}GitHub Repo (owner/repo, e.g. user/astro-backups): ${C_RESET}" gh_repo
+        read -r -s -p "${C_YELLOW}GitHub Personal Access Token (repo scope): ${C_RESET}" gh_token
+        echo ""
+        if [[ -z "$gh_repo" || -z "$gh_token" ]]; then
+            err "GitHub Repo and Token are required."
+            return 1
+        fi
+        printf "GH_BACKUP_REPO='%s'\nGH_BACKUP_TOKEN='%s'\n" "$gh_repo" "$gh_token" > "$cfg_file"
+        chmod 600 "$cfg_file"
+        ok "Saved GitHub backup config to ${cfg_file}"
+    else
+        info "Using GitHub Repo: ${gh_repo} (edit ${cfg_file} to change)"
+    fi
+
+    printf "\n   %s[1]%s Create Backup & Upload to GitHub\n" "${C_GREEN}" "${C_RESET}"
+    printf "   %s[2]%s Delete Backup from GitHub\n" "${C_RED}" "${C_RESET}"
+    printf "   %s[3]%s Load / Restore Backup from GitHub (New/Current VPS)\n" "${C_CYAN}" "${C_RESET}"
+    printf "   %s[0]%s Back to Main Menu\n\n" "${C_DIM}" "${C_RESET}"
+
+    local bchoice=""
+    read -r -p "${C_YELLOW}Choose Backup action [0-3]: ${C_RESET}" bchoice
+
+    if [[ "$bchoice" == "1" ]]; then
+        local bname=""
+        read -r -p "${C_YELLOW}Enter Backup Name (e.g. my-panel-v1): ${C_RESET}" bname
+        bname="${bname:-backup-$(date +%Y%m%d-%H%M%S)}"
+        local safe_tag
+        safe_tag="backup-$(echo "$bname" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9_-')-$(date +%s)"
+        local tmp_tar="/tmp/${safe_tag}.tar.gz"
+
+        step "Packaging Panel data (storage/, volumes/, .env without domain)..."
+        cd "${APP_DIR}" || return 1
+        local env_backup="/tmp/${safe_tag}.env"
+        if [[ -f "${APP_DIR}/.env" ]]; then
+            grep -vE '^(APP_URL|CF_DOMAIN)=' "${APP_DIR}/.env" > "$env_backup" || true
+        fi
+        tar -czf "$tmp_tar" \
+            $( [[ -d storage ]] && echo "storage" ) \
+            $( [[ -d volumes ]] && echo "volumes" ) \
+            -C /tmp "$(basename "$env_backup")" 2>/dev/null || tar -czf "$tmp_tar" storage volumes 2>/dev/null || true
+        rm -f "$env_backup"
+
+        step "Creating GitHub Release '${bname}' (${safe_tag})..."
+        local rel_json upload_url
+        rel_json="$(curl -fsSL -X POST \
+            -H "Authorization: Bearer ${gh_token}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${gh_repo}/releases" \
+            -d "{\"tag_name\":\"${safe_tag}\",\"name\":\"${bname}\",\"body\":\"Astro Cloud Full Backup: ${bname}\"}")" || {
+            rm -f "$tmp_tar"
+            err "Failed to create GitHub Release. Check repo & token."
+            return 1
+        }
+        upload_url="$("$node_bin" -e "const d=JSON.parse(process.argv[1]); console.log((d.upload_url||'').split('{')[0]);" "$rel_json")"
+        step "Uploading $(du -h "$tmp_tar" | awk '{print $1}') archive to GitHub..."
+        curl -fsSL -X POST \
+            -H "Authorization: Bearer ${gh_token}" \
+            -H "Content-Type: application/gzip" \
+            --data-binary "@${tmp_tar}" \
+            "${upload_url}?name=${safe_tag}.tar.gz" >/dev/null || {
+            rm -f "$tmp_tar"
+            err "Failed to upload backup asset to GitHub."
+            return 1
+        }
+        rm -f "$tmp_tar"
+        ok "Backup '${bname}' uploaded to GitHub (${gh_repo})!"
+
+    elif [[ "$bchoice" == "2" || "$bchoice" == "3" ]]; then
+        step "Fetching backups from GitHub (${gh_repo})..."
+        local rels_json
+        rels_json="$(curl -fsSL -H "Authorization: Bearer ${gh_token}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${gh_repo}/releases?per_page=30")" || {
+            err "Failed to fetch releases from GitHub."
+            return 1
+        }
+        "$node_bin" -e "
+            const list = JSON.parse(process.argv[1]);
+            if (!Array.isArray(list) || !list.length) { console.log('NO_BACKUPS'); process.exit(0); }
+            list.forEach((r, i) => console.log(\`  [\${i+1}] \${r.name || r.tag_name} (\${r.tag_name}) — \${(r.created_at||'').slice(0,10)}\`));
+        " "$rels_json"
+        local idx=""
+        read -r -p "${C_YELLOW}Enter backup number: ${C_RESET}" idx
+        if [[ -z "$idx" || ! "$idx" =~ ^[0-9]+$ ]]; then
+            err "Invalid selection."
+            return 1
+        fi
+        local info_line
+        info_line="$("$node_bin" -e "
+            const list = JSON.parse(process.argv[1]);
+            const r = list[Number(process.argv[2]) - 1];
+            if (!r) process.exit(1);
+            const asset = (r.assets || [])[0];
+            console.log([r.id, r.tag_name, r.name || r.tag_name, asset ? asset.id : '', asset ? asset.name : ''].join('|'));
+        " "$rels_json" "$idx")" || { err "Backup #${idx} not found."; return 1; }
+
+        IFS='|' read -r rel_id rel_tag rel_name asset_id asset_name <<< "$info_line"
+
+        if [[ "$bchoice" == "2" ]]; then
+            curl -fsSL -X DELETE -H "Authorization: Bearer ${gh_token}" "https://api.github.com/repos/${gh_repo}/releases/${rel_id}" >/dev/null || true
+            curl -fsSL -X DELETE -H "Authorization: Bearer ${gh_token}" "https://api.github.com/repos/${gh_repo}/git/refs/tags/${rel_tag}" >/dev/null || true
+            ok "Deleted backup '${rel_name}' from GitHub!"
+        else
+            if [[ -z "$asset_id" ]]; then
+                err "No archive asset found in backup '${rel_name}'."
+                return 1
+            fi
+            local dl_tar="/tmp/astro-restore-${rel_id}.tar.gz"
+            step "Downloading '${rel_name}' (${asset_name})..."
+            curl -fsSL -L -H "Authorization: Bearer ${gh_token}" -H "Accept: application/octet-stream" \
+                "https://api.github.com/repos/${gh_repo}/releases/assets/${asset_id}" -o "$dl_tar" || {
+                err "Download failed."
+                return 1
+            }
+            step "Restoring Panel & Minecraft servers (keeping current VPS domain/APP_URL)..."
+            local cur_app_url=""
+            [[ -f "${APP_DIR}/.env" ]] && cur_app_url="$(grep '^APP_URL=' "${APP_DIR}/.env" | head -n1 || true)"
+            tar -xzf "$dl_tar" -C "${APP_DIR}"
+            if [[ -n "$cur_app_url" && -f "${APP_DIR}/.env" ]]; then
+                grep -v '^APP_URL=' "${APP_DIR}/.env" > "${APP_DIR}/.env.tmp" || true
+                echo "$cur_app_url" >> "${APP_DIR}/.env.tmp"
+                mv "${APP_DIR}/.env.tmp" "${APP_DIR}/.env"
+            fi
+            rm -f "$dl_tar"
+            export_runtime_path
+            "$(find_pm2_bin)" restart "$PM2_APP_NAME" >/dev/null 2>&1 || start_panel_pm2 "$(get_env_port)"
+            ok "Backup '${rel_name}' restored & Panel restarted! Configure your domain in [5] Cloudflare PM2 if on a new VPS."
+        fi
+    fi
+}
+
 main_menu_loop() {
     local choice=""
     while true; do
         render_main_menu
-        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-7]: ${C_RESET}" choice
+        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-8]: ${C_RESET}" choice
         case "$choice" in
             1) action_install || true; pause_prompt ;;
             2) action_update || true; pause_prompt ;;
@@ -1404,6 +1554,7 @@ main_menu_loop() {
             5) action_cloudflare_pm2 || true; pause_prompt ;;
             6) action_node_connect || true; pause_prompt ;;
             7) action_super_admin || true; pause_prompt ;;
+            8) action_backup_github || true; pause_prompt ;;
             0|q|Q|exit)
                 printf "%sGoodbye!%s\n" "${C_CYAN}" "${C_RESET}"
                 exit 0
