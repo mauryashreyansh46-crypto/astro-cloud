@@ -389,8 +389,9 @@ class DiscordBotManager {
                         color: 0x3b82f6,
                         description: `Prefix: \`${prefix}\` | Use \`${prefix}${cmds.manage}\` to control servers.`,
                         fields: [
-                            { name: 'User Commands', value: `\`${prefix}${cmds.servers}\` • \`${prefix}${cmds.info} <name>\` • \`${prefix}${cmds.manage} <name>\``, inline: false },
-                            { name: 'Admin Commands', value: `\`${prefix}${cmds.create} <name> <@user|username> [paper] [latest] [ram] [disk] [days] [autostart]\`\n\`${prefix}${cmds.suspend} <name>\` • \`${prefix}${cmds.unsuspend} <name> [days]\` • \`${prefix}${cmds.admin_add} @user\` • \`${prefix}${cmds.announce} <msg>\``, inline: false },
+                            { name: 'User Commands', value: `\`${prefix}${cmds.servers}\` (or \`${prefix}list\`) • \`${prefix}${cmds.info} <name>\` • \`${prefix}${cmds.manage} <name>\``, inline: false },
+                            { name: 'Admin Commands', value: `\`${prefix}${cmds.create} [@user]\` (Interactive Wizard)\n\`${prefix}${cmds.suspend} <name>\` • \`${prefix}${cmds.unsuspend} <name> [days]\`\n\`${prefix}${cmds.admin_add} @user\` • \`${prefix}${cmds.announce} <msg>\` • \`${prefix}dm-everyone <msg>\``, inline: false },
+                            { name: 'Slash Commands', value: `\`/${cmds.create}\` • \`/${cmds.manage}\` • \`/${cmds.servers}\` • \`/${cmds.help}\``, inline: false },
                         ],
                     },
                 ],
@@ -746,9 +747,8 @@ class DiscordBotManager {
                         if (latest) void this.handleCommand(latest, payload.d);
                     });
                 } else if (payload.t === 'INTERACTION_CREATE') {
-                    void db.queryOne<any>('SELECT * FROM discord_bots WHERE id = ?', [botId]).then((latest) => {
-                        if (latest) void this.handleInteraction(latest, payload.d);
-                    });
+                    // Respond immediately using cached row so Discord's 3s interaction deadline never expires
+                    void this.handleInteraction(row, payload.d);
                 }
             } catch {
                 // ignore
