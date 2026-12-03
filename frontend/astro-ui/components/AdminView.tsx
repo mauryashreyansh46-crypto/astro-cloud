@@ -61,6 +61,9 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
         unsuspend: 'unsuspend',
         admin_add: 'admin-add',
         announce: 'announce',
+        panel: 'panel',
+        dm_everyone: 'dm-everyone',
+        edit_panel_link: 'editpanellink',
     });
     const [botPerms, setBotPerms] = useState<string[]>(['list_servers', 'server_info', 'power_control', 'create_server']);
     const [appName, setAppName] = useState('Astro Cloud');
@@ -770,6 +773,9 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                         ['unsuspend', 'Unsuspend Cmd'],
                                         ['admin_add', 'Add Admin Cmd'],
                                         ['announce', 'Announce Cmd'],
+                                        ['panel', 'Panel Link Cmd'],
+                                        ['dm_everyone', 'DM Everyone Cmd'],
+                                        ['edit_panel_link', 'Edit Panel Link Cmd'],
                                         ['help', 'Help Cmd'],
                                     ] as const
                                 ).map(([k, label]) => (
@@ -923,6 +929,9 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                                     ['unsuspend', 'Unsuspend Cmd'],
                                                     ['admin_add', 'Add Admin Cmd'],
                                                     ['announce', 'Announce Cmd'],
+                                                    ['panel', 'Panel Link Cmd'],
+                                                    ['dm_everyone', 'DM Everyone Cmd'],
+                                                    ['edit_panel_link', 'Edit Panel Link Cmd'],
                                                     ['help', 'Help Cmd'],
                                                 ] as const
                                             ).map(([k, label]) => (

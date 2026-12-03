@@ -19,6 +19,9 @@ export interface BotCustomCommands {
     unsuspend?: string;
     admin_add?: string;
     announce?: string;
+    panel?: string;
+    dm_everyone?: string;
+    edit_panel_link?: string;
 }
 
 const DEFAULT_CMDS: Required<BotCustomCommands> = {
@@ -33,6 +36,9 @@ const DEFAULT_CMDS: Required<BotCustomCommands> = {
     unsuspend: 'unsuspend',
     admin_add: 'admin-add',
     announce: 'announce',
+    panel: 'panel',
+    dm_everyone: 'dm-everyone',
+    edit_panel_link: 'editpanellink',
 };
 
 interface RunningBot {
@@ -400,16 +406,33 @@ class DiscordBotManager {
             return;
         }
 
-        if (cmd === 'panel') {
+        if (cmd === cmds.panel) {
+            const customRow = await db.queryOne<{ value: string }>("SELECT value FROM settings WHERE `key` = 'settings:bot:panel_message' LIMIT 1").catch(() => null);
             const publicUrl = await this.getPublicAppUrl();
+            const desc = customRow?.value?.trim()
+                ? customRow.value.trim()
+                : `Open Panel: ${publicUrl}\nRegister: ${publicUrl}/auth/register`;
             await this.sendChannel(token, channelId, {
-                embeds: [
-                    {
-                        title: 'Astro Cloud Panel',
-                        color: 0x06b6d4,
-                        description: `Open Panel: ${publicUrl}\nRegister: ${publicUrl}/auth/register`,
-                    },
-                ],
+                embeds: [{ title: 'Astro Cloud Panel', color: 0x06b6d4, description: desc }],
+            });
+            return;
+        }
+
+        if (cmd === cmds.edit_panel_link) {
+            if (!isAdmin) return;
+            const newMsg = args.join(' ').trim();
+            if (!newMsg) {
+                await this.sendChannel(token, channelId, { content: `Usage: \`${prefix}${cmds.edit_panel_link} <panel link or message>\`` });
+                return;
+            }
+            await db.execute(
+                "INSERT INTO settings (`key`, value) VALUES ('settings:bot:panel_message', ?) ON CONFLICT(`key`) DO UPDATE SET value = excluded.value",
+                [newMsg]
+            ).catch(async () => {
+                await db.execute("UPDATE settings SET value = ? WHERE `key` = 'settings:bot:panel_message'", [newMsg]);
+            });
+            await this.sendChannel(token, channelId, {
+                embeds: [{ title: 'Panel Link Updated', color: 0x10b981, description: `Updated \`${prefix}${cmds.panel}\` message to:\n${newMsg}` }],
             });
             return;
         }
@@ -657,7 +680,7 @@ class DiscordBotManager {
             return;
         }
 
-        if (cmd === 'dm-everyone' || cmd === 'dmeveryone') {
+        if (cmd === cmds.dm_everyone || cmd === 'dm-everyone' || cmd === 'dmeveryone') {
             if (!isAdmin) return;
             const text = args.join(' ').trim();
             if (!text || !msg.guild_id) {
