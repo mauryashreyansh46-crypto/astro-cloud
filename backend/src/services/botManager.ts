@@ -654,14 +654,27 @@ class DiscordBotManager {
             });
             const members: any[] = mRes.ok ? ((await mRes.json()) as any[]) : [];
             let sent = 0;
-            for (const m of members) {
-                if (m.user?.bot || !m.user?.id) continue;
-                await this.sendDM(token, String(m.user.id), {
-                    embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
+            if (members.length > 0) {
+                for (const m of members) {
+                    if (m.user?.bot || !m.user?.id) continue;
+                    await this.sendDM(token, String(m.user.id), {
+                        embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
+                    });
+                    sent += 1;
+                }
+                await this.sendChannel(token, channelId, { content: `Sent DM to **${sent}** server members.` });
+            } else {
+                const owners = await db.query<{ owner_discord_id: string }>('SELECT DISTINCT owner_discord_id FROM servers WHERE owner_discord_id IS NOT NULL');
+                for (const o of owners) {
+                    await this.sendDM(token, String(o.owner_discord_id), {
+                        embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
+                    });
+                    sent += 1;
+                }
+                await this.sendChannel(token, channelId, {
+                    content: `Sent DM to **${sent}** server owners. *(Tip: Enable **Server Members Intent** in Discord Developer Portal -> Bot to DM all guild members.)*`,
                 });
-                sent += 1;
             }
-            await this.sendChannel(token, channelId, { content: `Sent DM to **${sent}** server members.` });
             return;
         }
 
@@ -728,7 +741,7 @@ class DiscordBotManager {
                             op: 2,
                             d: {
                                 token: row.token,
-                                intents: 37377, // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
+                                intents: 37379, // GUILDS | GUILD_MEMBERS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
                                 properties: { os: 'linux', browser: 'astro-cloud', device: 'astro-cloud' },
                             },
                         })
