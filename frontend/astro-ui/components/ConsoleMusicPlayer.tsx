@@ -197,11 +197,13 @@ export const ConsoleMusicPlayer: React.FC = () => {
                 <iframe
                     key={`${ytId}-${currentIdx}`}
                     width="100%"
-                    height="80"
+                    height="180"
                     style={{ borderRadius: 8, border: '1px solid var(--ac-border)' }}
-                    src={`https://www.youtube.com/embed/${encodeURIComponent(ytId)}?autoplay=1&loop=${loop ? 1 : 0}&playlist=${encodeURIComponent(ytId)}`}
+                    src={`https://www.youtube.com/embed/${encodeURIComponent(ytId)}?autoplay=1&rel=0&loop=${loop ? 1 : 0}&playlist=${encodeURIComponent(ytId)}`}
                     title={currentTrack?.name || 'YouTube Audio'}
-                    allow="autoplay; encrypted-media"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
                 />
             ) : (
                 <audio
