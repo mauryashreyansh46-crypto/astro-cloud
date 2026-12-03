@@ -128,70 +128,81 @@ app.post('/agent/servers/:uuid/power', async (req, res) => {
             const name = String(serverMeta?.name || 'Astro Cloud Server');
             const memory = Number(serverMeta?.memory || 0);
 
-            if (!fs.existsSync(path.join(serverDir, jarFile))) {
-                emitProc(p, 'daemon message', `Installing ${software} (${mcVersion})...`);
-                await installMinecraftServer({
-                    serverDir,
-                    software,
-                    mcVersion,
-                    jarFile,
-                    serverPort: port,
-                    serverName: name,
-                    onLog: (line) => emitProc(p, 'console output', line),
-                });
-            }
-            writeServerProperties(serverDir, port, name);
-            writeEulaFile(serverDir, true);
-
-            const javaCheck = await ensureJavaRuntime({ mcVersion }, (line) => emitProc(p, 'console output', line));
-            if (!javaCheck.runtime || !javaCheck.compatible) {
-                throw new Error(javaCheck.reason || 'No compatible Java runtime');
-            }
-
-            const jvmArgs = buildSafeServerJavaArgs(
-                serverMeta?.startup || `java -Xms128M -jar ${jarFile} nogui`,
-                { SERVER_JARFILE: jarFile, SERVER_MEMORY: String(memory) },
-                memory
-            );
-
             p.state = 'starting';
             p.startedAt = Date.now();
             emitProc(p, 'status', 'starting');
+            res.json({ ok: true, state: 'starting' });
 
-            const child = spawn(javaCheck.runtime.path, jvmArgs, {
-                cwd: serverDir,
-                stdio: ['pipe', 'pipe', 'pipe'],
-            });
-            p.process = child;
-
-            const onText = (chunk: Buffer) => {
-                for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-                    if (!line.trim()) continue;
-                    playerManager.ingestLogLine(uuid, line);
-                    ingestMinekubeLogLine(uuid, line);
-                    emitProc(p, 'console output', line);
-                    if (p.state === 'starting' && line.includes(')! For help, type ')) {
-                        p.state = 'running';
-                        emitProc(p, 'status', 'running');
+            void (async () => {
+                try {
+                    if (!fs.existsSync(path.join(serverDir, jarFile))) {
+                        emitProc(p, 'daemon message', `Installing ${software} (${mcVersion})...`);
+                        await installMinecraftServer({
+                            serverDir,
+                            software,
+                            mcVersion,
+                            jarFile,
+                            serverPort: port,
+                            serverName: name,
+                            onLog: (line) => emitProc(p, 'console output', line),
+                        });
                     }
+                    writeServerProperties(serverDir, port, name);
+                    writeEulaFile(serverDir, true);
+
+                    const javaCheck = await ensureJavaRuntime({ mcVersion }, (line) => emitProc(p, 'console output', line));
+                    if (!javaCheck.runtime || !javaCheck.compatible) {
+                        throw new Error(javaCheck.reason || 'No compatible Java runtime');
+                    }
+
+                    const jvmArgs = buildSafeServerJavaArgs(
+                        serverMeta?.startup || `java -Xms128M -jar ${jarFile} nogui`,
+                        { SERVER_JARFILE: jarFile, SERVER_MEMORY: String(memory) },
+                        memory
+                    );
+
+                    const child = spawn(javaCheck.runtime.path, jvmArgs, {
+                        cwd: serverDir,
+                        stdio: ['pipe', 'pipe', 'pipe'],
+                    });
+                    p.process = child;
+
+                    const onText = (chunk: Buffer) => {
+                        for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+                            if (!line.trim()) continue;
+                            playerManager.ingestLogLine(uuid, line);
+                            ingestMinekubeLogLine(uuid, line);
+                            emitProc(p, 'console output', line);
+                            if (p.state === 'starting' && line.includes(')! For help, type ')) {
+                                p.state = 'running';
+                                emitProc(p, 'status', 'running');
+                            }
+                        }
+                    };
+                    child.stdout?.on('data', onText);
+                    child.stderr?.on('data', onText);
+                    setTimeout(() => {
+                        if (p.process === child && p.state === 'starting') {
+                            p.state = 'running';
+                            emitProc(p, 'status', 'running');
+                        }
+                    }, 5000);
+                    child.on('close', (code) => {
+                        playerManager.clearOnline(uuid);
+                        p.process = null;
+                        p.state = 'offline';
+                        p.startedAt = null;
+                        emitProc(p, 'status', 'offline');
+                        emitProc(p, 'daemon message', `Process exited (code=${code ?? 'null'})`);
+                    });
+                } catch (err: any) {
+                    p.process = null;
+                    p.state = 'offline';
+                    emitProc(p, 'daemon message', `Start error: ${err?.message || String(err)}`);
+                    emitProc(p, 'status', 'offline');
                 }
-            };
-            child.stdout?.on('data', onText);
-            child.stderr?.on('data', onText);
-            setTimeout(() => {
-                if (p.process === child && p.state === 'starting') {
-                    p.state = 'running';
-                    emitProc(p, 'status', 'running');
-                }
-            }, 5000);
-            child.on('close', (code) => {
-                playerManager.clearOnline(uuid);
-                p.process = null;
-                p.state = 'offline';
-                p.startedAt = null;
-                emitProc(p, 'status', 'offline');
-                emitProc(p, 'daemon message', `Process exited (code=${code ?? 'null'})`);
-            });
+            })();
+            return;
         } else if (action === 'stop' || action === 'kill') {
             if (!p.process) {
                 p.state = 'offline';
