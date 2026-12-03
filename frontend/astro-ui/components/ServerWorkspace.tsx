@@ -263,15 +263,15 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
 
     const [onlineMode, setOnlineMode] = useState<boolean>(true);
     useEffect(() => {
-        apiRequest<{ onlineMode: boolean }>(`/api/client/servers/${serverId}/online-mode`)
+        apiRequest<{ onlineMode: boolean }>(`/api/client/servers/${identifier}/online-mode`)
             .then((d) => setOnlineMode(Boolean(d.onlineMode)))
             .catch(() => {});
-    }, [serverId]);
+    }, [identifier]);
 
     const toggleOnlineMode = async () => {
         const next = !onlineMode;
         try {
-            await apiRequest(`/api/client/servers/${serverId}/online-mode`, {
+            await apiRequest(`/api/client/servers/${identifier}/online-mode`, {
                 method: 'POST',
                 body: JSON.stringify({ onlineMode: next }),
             });
