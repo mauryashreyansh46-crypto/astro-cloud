@@ -10,6 +10,24 @@ interface Track {
 
 const STORAGE_KEY = 'astro_console_playlist';
 
+function extractYouTubeId(url: string): string | null {
+    try {
+        const u = new URL(url);
+        if (u.hostname.includes('youtu.be')) {
+            return u.pathname.replace(/^\//, '').split('/')[0] || null;
+        }
+        if (u.hostname.includes('youtube.com')) {
+            if (u.pathname.startsWith('/shorts/')) {
+                return u.pathname.split('/')[2] || null;
+            }
+            return u.searchParams.get('v');
+        }
+    } catch {
+        // ignore invalid URL
+    }
+    return null;
+}
+
 export const ConsoleMusicPlayer: React.FC = () => {
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const [tracks, setTracks] = useState<Track[]>(() => {
@@ -47,11 +65,18 @@ export const ConsoleMusicPlayer: React.FC = () => {
     }, [volume]);
 
     const currentTrack = tracks[currentIdx] || null;
+    const ytId = currentTrack ? extractYouTubeId(currentTrack.url) : null;
 
     const togglePlay = () => {
-        const el = audioRef.current;
-        if (!el || !currentTrack) return;
+        if (!currentTrack) return;
         sfx.playClick();
+        if (ytId) {
+            setErr('');
+            setPlaying((p) => !p);
+            return;
+        }
+        const el = audioRef.current;
+        if (!el) return;
         if (playing) {
             el.pause();
             setPlaying(false);
@@ -61,7 +86,7 @@ export const ConsoleMusicPlayer: React.FC = () => {
                 .play()
                 .then(() => setPlaying(true))
                 .catch(() => {
-                    setErr('Could not play audio URL (check CORS / direct MP3/OGG stream URL).');
+                    setErr('Could not play audio URL (use a YouTube link or direct MP3/OGG stream URL).');
                     setPlaying(false);
                 });
         }
@@ -168,15 +193,27 @@ export const ConsoleMusicPlayer: React.FC = () => {
 
             {err && <div style={{ fontSize: 11.5, color: '#fca5a5' }}>{err}</div>}
 
-            <audio
-                ref={audioRef}
-                src={currentTrack?.url || ''}
-                loop={loop}
-                onEnded={() => {
-                    if (!loop && tracks.length > 1) nextTrack();
-                    else if (!loop) setPlaying(false);
-                }}
-            />
+            {ytId && playing ? (
+                <iframe
+                    key={`${ytId}-${currentIdx}`}
+                    width="100%"
+                    height="80"
+                    style={{ borderRadius: 8, border: '1px solid var(--ac-border)' }}
+                    src={`https://www.youtube.com/embed/${encodeURIComponent(ytId)}?autoplay=1&loop=${loop ? 1 : 0}&playlist=${encodeURIComponent(ytId)}`}
+                    title={currentTrack?.name || 'YouTube Audio'}
+                    allow="autoplay; encrypted-media"
+                />
+            ) : (
+                <audio
+                    ref={audioRef}
+                    src={ytId ? '' : currentTrack?.url || ''}
+                    loop={loop}
+                    onEnded={() => {
+                        if (!loop && tracks.length > 1) nextTrack();
+                        else if (!loop) setPlaying(false);
+                    }}
+                />
+            )}
 
             <form onSubmit={addTrack} style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <input

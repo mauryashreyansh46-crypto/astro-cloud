@@ -1639,6 +1639,7 @@ router.post('/servers/:server/software', requireServerAccess('startup.update'), 
     const mcVersion = String(req.body?.mcVersion || 'latest').trim();
     const jarFile = String(req.body?.jarFile || 'server.jar').trim();
     const wipeOldJar = req.body?.wipeOldJar !== false;
+    const wipeWorld = Boolean(req.body?.wipeWorld);
 
     const targetEgg =
         (await db.queryOne<any>('SELECT * FROM eggs WHERE LOWER(software_type) = ?', [software])) ||
@@ -1703,6 +1704,11 @@ router.post('/servers/:server/software', requireServerAccess('startup.update'), 
             const oldJar = `${serverDir}/${jarFile}`;
             if (fs.existsSync(oldJar)) {
                 fs.rmSync(oldJar, { force: true });
+            }
+        }
+        if (wipeWorld) {
+            for (const w of ['world', 'world_nether', 'world_the_end']) {
+                fs.rmSync(`${serverDir}/${w}`, { recursive: true, force: true });
             }
         }
 

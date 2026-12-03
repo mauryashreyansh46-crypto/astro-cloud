@@ -85,6 +85,7 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
     const [selectedSw, setSelectedSw] = useState('paper');
     const [swVersions, setSwVersions] = useState<string[]>([]);
     const [selectedVer, setSelectedVer] = useState('latest');
+    const [wipeWorld, setWipeWorld] = useState(false);
     const [swInstalling, setSwInstalling] = useState(false);
 
     // Minekube & Custom IP
@@ -306,6 +307,7 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                     mcVersion: selectedVer,
                     jarFile: swData?.jarFile || 'server.jar',
                     wipeOldJar: true,
+                    wipeWorld,
                 }),
             });
             notify('ok', `Installed ${selectedSw.toUpperCase()} (${res.installedMcVersion})!`);
@@ -877,6 +879,11 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 ))}
                             </select>
                         </div>
+
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, paddingBottom: 10, cursor: 'pointer' }}>
+                            <input type="checkbox" checked={wipeWorld} onChange={(e) => setWipeWorld(e.target.checked)} />
+                            Reset World (recommended when downgrading version)
+                        </label>
 
                         <button
                             type="button"
