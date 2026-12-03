@@ -102,7 +102,8 @@ class DiscordBotManager {
 
     private async buildManagePayload(srv: any) {
         const st = processManager.getState(srv.uuid);
-        const ip = srv.custom_domain || srv.minekub_endpoint || `${srv.ip || '0.0.0.0'}:${srv.port || 25565}`;
+        const hostIp = srv.ip && srv.ip !== '0.0.0.0' ? srv.ip : (srv.node_fqdn || '127.0.0.1');
+        const ip = srv.custom_domain || srv.minekub_endpoint || `${hostIp}:${srv.port || 25565}`;
         let expText = 'Lifetime (No Expiry)';
         if (srv.expires_at) {
             const msLeft = new Date(srv.expires_at.includes('T') ? srv.expires_at : srv.expires_at.replace(' ', 'T') + 'Z').getTime() - Date.now();
@@ -142,7 +143,103 @@ class DiscordBotManager {
         };
     }
 
+    private async registerSlashCommands(botRow: any, appId?: string): Promise<void> {
+        if (!appId) return;
+        const cmds = this.parseCmds(botRow.custom_commands);
+        const sanitize = (s: string, fallback: string) => (s || fallback).toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 32) || fallback;
+        const slashDefs = [
+            {
+                name: sanitize(cmds.create, 'mc-create'),
+                description: 'Create & deploy a new Minecraft server',
+                options: [
+                    { name: 'name', description: 'Server name (e.g. pinehut)', type: 3, required: true },
+                    { name: 'owner', description: 'Owner Discord @user or username', type: 3, required: true },
+                    {
+                        name: 'software',
+                        description: 'Server software',
+                        type: 3,
+                        required: false,
+                        choices: [
+                            { name: 'Paper', value: 'paper' },
+                            { name: 'Purpur', value: 'purpur' },
+                            { name: 'Vanilla', value: 'vanilla' },
+                            { name: 'Fabric', value: 'fabric' },
+                            { name: 'Forge', value: 'forge' },
+                        ],
+                    },
+                    { name: 'version', description: 'Minecraft version (e.g. latest or 1.21.11)', type: 3, required: false },
+                    { name: 'ram_mb', description: 'RAM in MiB (e.g. 3000)', type: 4, required: false },
+                    { name: 'disk_mb', description: 'Disk in MiB (e.g. 5000)', type: 4, required: false },
+                    { name: 'days', description: 'Duration in days (0 = lifetime)', type: 4, required: false },
+                    { name: 'autostart', description: 'Auto-start after install?', type: 5, required: false },
+                ],
+            },
+            {
+                name: sanitize(cmds.manage, 'manage'),
+                description: 'Manage a Minecraft server (Start/Stop/Restart)',
+                options: [{ name: 'server', description: 'Server name or short ID', type: 3, required: true }],
+            },
+            { name: sanitize(cmds.servers, 'servers'), description: 'List all Astro Cloud servers' },
+            {
+                name: sanitize(cmds.suspend, 'suspend'),
+                description: 'Suspend a server (Admin only)',
+                options: [{ name: 'server', description: 'Server name or short ID', type: 3, required: true }],
+            },
+            {
+                name: sanitize(cmds.unsuspend, 'unsuspend'),
+                description: 'Unsuspend a server (Admin only)',
+                options: [
+                    { name: 'server', description: 'Server name or short ID', type: 3, required: true },
+                    { name: 'days', description: 'Extra days to add (default 30)', type: 4, required: false },
+                ],
+            },
+            {
+                name: sanitize(cmds.admin_add, 'admin-add'),
+                description: 'Grant Bot Admin to a Discord user',
+                options: [{ name: 'user', description: 'Discord user to promote', type: 6, required: true }],
+            },
+            {
+                name: sanitize(cmds.announce, 'announce'),
+                description: 'Send an announcement to all server owners (Admin only)',
+                options: [{ name: 'message', description: 'Announcement text', type: 3, required: true }],
+            },
+            { name: sanitize(cmds.help, 'help'), description: 'Show Astro Cloud Bot commands' },
+        ];
+        const headers = { Authorization: `Bot ${botRow.token}`, 'Content-Type': 'application/json' };
+        try {
+            if (botRow.guild_id) {
+                await fetch(`https://discord.com/api/v10/applications/${appId}/guilds/${botRow.guild_id}/commands`, {
+                    method: 'PUT', headers, body: JSON.stringify(slashDefs),
+                });
+            }
+            await fetch(`https://discord.com/api/v10/applications/${appId}/commands`, {
+                method: 'PUT', headers, body: JSON.stringify(slashDefs),
+            });
+        } catch {
+            // ignore slash registration failures
+        }
+    }
+
     private async handleInteraction(botRow: any, interaction: any): Promise<void> {
+        if (interaction.type === 2) {
+            const prefix = String(botRow.prefix || '!');
+            const cmdName = String(interaction.data?.name || '');
+            const opts = Array.isArray(interaction.data?.options) ? interaction.data.options : [];
+            const argStr = opts.map((o: any) => (o.type === 6 ? `<@${o.value}>` : String(o.value))).join(' ');
+            const syntheticMsg = {
+                content: `${prefix}${cmdName} ${argStr}`.trim(),
+                author: interaction.member?.user || interaction.user,
+                channel_id: interaction.channel_id,
+                guild_id: interaction.guild_id,
+            };
+            await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ type: 4, data: { content: `Running \`/${cmdName}\`...`, flags: 64 } }),
+            }).catch(() => {});
+            await this.handleCommand(botRow, syntheticMsg);
+            return;
+        }
         const customId = String(interaction.data?.custom_id || '');
         if (!customId.startsWith('ac:')) return;
         const parts = customId.split(':');
@@ -269,13 +366,13 @@ class DiscordBotManager {
             const target = args[0];
             const srv = target
                 ? await db.queryOne<any>(
-                      `SELECT s.*, a.ip, a.port, n.name AS node_name, e.name AS egg_name
+                      `SELECT s.*, a.ip, a.port, n.name AS node_name, n.fqdn AS node_fqdn, e.name AS egg_name
                        FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id LEFT JOIN nodes n ON n.id = s.node_id LEFT JOIN eggs e ON e.id = s.egg_id
                        WHERE LOWER(s.name) = ? OR LOWER(s.uuidShort) = ? LIMIT 1`,
                       [target.toLowerCase(), target.toLowerCase()]
                   )
                 : await db.queryOne<any>(
-                      `SELECT s.*, a.ip, a.port, n.name AS node_name, e.name AS egg_name
+                      `SELECT s.*, a.ip, a.port, n.name AS node_name, n.fqdn AS node_fqdn, e.name AS egg_name
                        FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id LEFT JOIN nodes n ON n.id = s.node_id LEFT JOIN eggs e ON e.id = s.egg_id
                        WHERE s.owner_discord_id = ? ORDER BY s.id DESC LIMIT 1`,
                       [authorId]
@@ -497,6 +594,7 @@ class DiscordBotManager {
                     state.username = payload.d?.user?.username || row.name;
                     void db.execute("UPDATE discord_bots SET status = 'online' WHERE id = ?", [botId]);
                     void this.updatePresence(ws);
+                    void this.registerSlashCommands(row, payload.d?.application?.id);
                     if (state.presenceTimer) clearInterval(state.presenceTimer);
                     state.presenceTimer = setInterval(() => void this.updatePresence(ws), 30_000);
                     logger.info('Discord bot connected', { botId, username: state.username });

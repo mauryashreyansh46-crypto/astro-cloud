@@ -46,8 +46,19 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
     const [botGuild, setBotGuild] = useState('');
     const [botPrefix, setBotPrefix] = useState('!');
     const [botPrimaryAdmin, setBotPrimaryAdmin] = useState('');
-    const [botCreateCmd, setBotCreateCmd] = useState('mc-create');
-    const [botManageCmd, setBotManageCmd] = useState('manage');
+    const [botCmds, setBotCmds] = useState<Record<string, string>>({
+        help: 'help',
+        servers: 'servers',
+        info: 'info',
+        manage: 'manage',
+        power: 'power',
+        create: 'mc-create',
+        delete: 'mc-delete',
+        suspend: 'suspend',
+        unsuspend: 'unsuspend',
+        admin_add: 'admin-add',
+        announce: 'announce',
+    });
     const [botPerms, setBotPerms] = useState<string[]>(['list_servers', 'server_info', 'power_control', 'create_server']);
     const [appName, setAppName] = useState('Astro Cloud');
     const [appLogo, setAppLogo] = useState('');
@@ -743,8 +754,32 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                             <input className="ac-input" placeholder="Guild ID (optional)" value={botGuild} onChange={(e) => setBotGuild(e.target.value)} />
                             <input className="ac-input" placeholder="Prefix (!)" value={botPrefix} onChange={(e) => setBotPrefix(e.target.value)} />
                             <input className="ac-input" placeholder="Primary Admin Discord ID (locks after set)" value={botPrimaryAdmin} onChange={(e) => setBotPrimaryAdmin(e.target.value)} />
-                            <input className="ac-input" placeholder="Create Cmd (mc-create)" value={botCreateCmd} onChange={(e) => setBotCreateCmd(e.target.value)} />
-                            <input className="ac-input" placeholder="Manage Cmd (manage)" value={botManageCmd} onChange={(e) => setBotManageCmd(e.target.value)} />
+                            <div style={{ gridColumn: '1 / -1', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: 8 }}>
+                                {(
+                                    [
+                                        ['create', 'Create Server Cmd'],
+                                        ['manage', 'Manage Server Cmd'],
+                                        ['servers', 'List Servers Cmd'],
+                                        ['info', 'Server Info Cmd'],
+                                        ['power', 'Power Cmd'],
+                                        ['delete', 'Delete Server Cmd'],
+                                        ['suspend', 'Suspend Cmd'],
+                                        ['unsuspend', 'Unsuspend Cmd'],
+                                        ['admin_add', 'Add Admin Cmd'],
+                                        ['announce', 'Announce Cmd'],
+                                        ['help', 'Help Cmd'],
+                                    ] as const
+                                ).map(([k, label]) => (
+                                    <input
+                                        key={k}
+                                        className="ac-input"
+                                        placeholder={label}
+                                        title={label}
+                                        value={botCmds[k] || ''}
+                                        onChange={(e) => setBotCmds((prev) => ({ ...prev, [k]: e.target.value }))}
+                                    />
+                                ))}
+                            </div>
                         </div>
                         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12.5 }}>
                             {(['list_servers', 'server_info', 'power_control', 'create_server', 'delete_server'] as const).map((p) => (
@@ -774,10 +809,7 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                                 guild_id: botGuild || undefined,
                                                 prefix: botPrefix || '!',
                                                 primary_admin_id: botPrimaryAdmin || undefined,
-                                                custom_commands: {
-                                                    create: botCreateCmd || 'mc-create',
-                                                    manage: botManageCmd || 'manage',
-                                                },
+                                                custom_commands: botCmds,
                                                 permissions: botPerms,
                                             }),
                                         });
