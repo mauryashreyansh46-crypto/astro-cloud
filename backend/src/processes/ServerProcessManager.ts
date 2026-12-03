@@ -1,5 +1,6 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { config } from '../config/index';
 import { db } from '../database/connection';
@@ -508,6 +509,25 @@ class ServerProcessManager {
         await ensureMinekubeAutoInstalled(server.uuid, serverDir, server.software_type || 'paper', (line) => {
             this.appendLog(server.uuid, managed, line, 'daemon message');
         });
+
+        // Free orphan processes holding this server's port so Address already in use never crashes startup
+        const targetPort = Number(server.primary_port || 25565);
+        const portInUse = await new Promise<boolean>((resolve) => {
+            const probe = net.createServer();
+            probe.once('error', () => resolve(true));
+            probe.once('listening', () => {
+                probe.close(() => resolve(false));
+            });
+            probe.listen(targetPort, '0.0.0.0');
+        });
+        if (portInUse && process.platform !== 'win32') {
+            try {
+                execSync(`fuser -k ${targetPort}/tcp 2>/dev/null || lsof -ti :${targetPort} | xargs -r kill -9 2>/dev/null || true`, { stdio: 'ignore' });
+                await new Promise((r) => setTimeout(r, 400));
+            } catch {
+                // ignore
+            }
+        }
         this.appendLog(
             server.uuid,
             managed,
