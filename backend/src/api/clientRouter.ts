@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import { Request, Response, Router } from 'express';
 import jwt from 'jsonwebtoken';
@@ -1870,6 +1871,56 @@ router.post('/servers/:server/plugins/install', requireServerAccess('file.create
         res.json({ ok: true, ...out });
     } catch (err) {
         res.status(500).json(formatApiError(500, 'PluginInstallException', (err as Error).message));
+    }
+});
+
+router.get('/servers/:server/online-mode', requireServerAccess(), async (req: Request, res: Response) => {
+    const serverDir = processManager.getServerDir(req.server!.uuid);
+    const propsPath = path.join(serverDir, 'server.properties');
+    let onlineMode = true;
+    try {
+        if (fs.existsSync(propsPath)) {
+            const raw = fs.readFileSync(propsPath, 'utf8');
+            const m = raw.match(/^online-mode=(true|false)/m);
+            if (m) onlineMode = m[1] === 'true';
+        }
+    } catch {}
+    res.json({ onlineMode });
+});
+
+router.post('/servers/:server/online-mode', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const onlineMode = Boolean(req.body?.onlineMode);
+    const serverDir = processManager.getServerDir(req.server!.uuid);
+    const propsPath = path.join(serverDir, 'server.properties');
+    const setProp = (raw: string, key: string, val: string) =>
+        new RegExp(`^${key}=`, 'm').test(raw)
+            ? raw.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${val}`)
+            : `${raw.trimEnd()}\n${key}=${val}\n`;
+
+    try {
+        let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
+        raw = setProp(raw, 'online-mode', onlineMode ? 'true' : 'false');
+        raw = setProp(raw, 'enforce-secure-profile', onlineMode ? 'true' : 'false');
+        fs.writeFileSync(propsPath, raw);
+
+        // Also update Minekube / Gate plugin configs if present
+        for (const rel of ['plugins/MinekubeConnect/config.yml', 'plugins/minekube-connect/config.yml', 'plugins/Gate/config.yml']) {
+            const p = path.join(serverDir, rel);
+            if (!fs.existsSync(p)) continue;
+            let cfg = fs.readFileSync(p, 'utf8');
+            if (/offlineMode\s*:/i.test(cfg)) {
+                cfg = cfg.replace(/offlineMode\s*:\s*(true|false)/gi, `offlineMode: ${!onlineMode}`);
+            } else {
+                cfg += `\nofflineMode: ${!onlineMode}\n`;
+            }
+            if (/onlineMode\s*:/i.test(cfg)) {
+                cfg = cfg.replace(/onlineMode\s*:\s*(true|false)/gi, `onlineMode: ${onlineMode}`);
+            }
+            fs.writeFileSync(p, cfg);
+        }
+        res.json({ ok: true, onlineMode });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'OnlineModeException', (err as Error).message));
     }
 });
 

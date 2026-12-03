@@ -261,6 +261,27 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
         }
     };
 
+    const [onlineMode, setOnlineMode] = useState<boolean>(true);
+    useEffect(() => {
+        apiRequest<{ onlineMode: boolean }>(`/api/client/servers/${serverId}/online-mode`)
+            .then((d) => setOnlineMode(Boolean(d.onlineMode)))
+            .catch(() => {});
+    }, [serverId]);
+
+    const toggleOnlineMode = async () => {
+        const next = !onlineMode;
+        try {
+            await apiRequest(`/api/client/servers/${serverId}/online-mode`, {
+                method: 'POST',
+                body: JSON.stringify({ onlineMode: next }),
+            });
+            setOnlineMode(next);
+            notify('ok', next ? 'Online Mode ON (Premium only). Restart server to apply.' : 'Offline / Cracked Mode ON (server.properties + Minekube). Restart server to apply.');
+        } catch (err: any) {
+            notify('err', err.message);
+        }
+    };
+
     const runPlayerAction = async (action: string, extra: Record<string, any> = {}) => {
         sfx.playPlayerAction();
         try {
@@ -818,6 +839,15 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 </button>
                                 <button type="button" className="ac-btn" style={{ padding: '5px 9px', fontSize: 11 }} onClick={() => void runPlayerAction('weather', { value: 'clear' })}>
                                     <CloudRain size={12} /> Clear Weather
+                                </button>
+                                <button
+                                    type="button"
+                                    className={`ac-btn ${onlineMode ? 'ac-btn-success' : 'ac-btn-danger'}`}
+                                    style={{ padding: '5px 9px', fontSize: 11 }}
+                                    onClick={() => void toggleOnlineMode()}
+                                    title="Toggle Online Mode (Premium) / Offline Mode (Cracked) in server.properties & Minekube"
+                                >
+                                    {onlineMode ? 'Online Mode: ON' : 'Offline/Cracked: ON'}
                                 </button>
                             </div>
                         </div>
