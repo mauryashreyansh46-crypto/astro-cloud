@@ -265,10 +265,21 @@ class DiscordBotManager {
             }
         });
 
-        ws.on('close', (code) => {
+        ws.on('close', (code, reason) => {
             if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
-            state.status = code === 4004 ? 'error' : 'offline';
-            state.lastError = code === 4004 ? 'Invalid Discord Bot Token' : undefined;
+            const reasonText = reason?.toString() || '';
+            if (code === 4004) {
+                state.status = 'error';
+                state.lastError = 'Invalid Bot Token (use Bot -> Reset Token, not Client Secret).';
+            } else if (code === 4014) {
+                state.status = 'error';
+                state.lastError = 'Enable MESSAGE CONTENT INTENT in Discord Developer Portal -> Bot!';
+            } else if (code !== 1000 && code !== 1001) {
+                state.status = 'error';
+                state.lastError = `Discord Gateway closed (${code}${reasonText ? `: ${reasonText}` : ''})`;
+            } else {
+                state.status = 'offline';
+            }
             void db.execute('UPDATE discord_bots SET status = ? WHERE id = ?', [state.status, botId]);
         });
 

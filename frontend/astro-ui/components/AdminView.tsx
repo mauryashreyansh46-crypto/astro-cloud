@@ -782,6 +782,11 @@ export const AdminView: React.FC<Props> = ({ onBack, onOpenServer }) => {
                                     <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', marginTop: 3 }}>
                                         Prefix: <code>{b.prefix}</code> • Perms: {(b.permissions || []).join(', ')}
                                     </div>
+                                    {b.lastError && (
+                                        <div style={{ fontSize: 11.5, color: '#fca5a5', marginTop: 4 }}>
+                                            Error: {b.lastError}
+                                        </div>
+                                    )}
                                 </div>
                                 <div style={{ display: 'flex', gap: 6 }}>
                                     <button type="button" className="ac-btn ac-btn-success" onClick={async () => { await apiRequest(`/api/admin/bots/${b.id}/start`, { method: 'POST' }); sfx.playBotConnect(); void loadAll(); }}>
