@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&family=Orbitron:wght@600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&family=JetBrains+Mono:wght@400;500;700&family=Silkscreen:wght@400;700&display=swap');
 
 :root {
   --ac-accent: #7c3aed;
@@ -22,9 +22,86 @@ html, body, #app {
   min-height: 100vh;
   background: var(--ac-bg);
   color: var(--ac-text);
-  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   overflow-x: hidden;
   transition: background-color 0.6s ease, color 0.4s ease;
+}
+
+.ac-display {
+  font-family: 'Space Grotesk', 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.ac-pixel {
+  font-family: 'Silkscreen', 'JetBrains Mono', monospace;
+  letter-spacing: 0.04em;
+}
+
+/* World-Class Sidebar + Workspace Shell */
+.ac-shell {
+  position: relative;
+  z-index: 2;
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 256px 1fr;
+}
+
+.ac-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 18px 14px;
+  background: linear-gradient(180deg, rgba(6, 10, 18, 0.92), rgba(4, 7, 13, 0.96));
+  backdrop-filter: blur(22px);
+  border-right: 1px solid var(--ac-border);
+  box-shadow: 6px 0 30px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+}
+
+.ac-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ac-muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.18s ease;
+}
+
+.ac-nav-item:hover {
+  color: var(--ac-text);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.08);
+  transform: translateX(2px);
+}
+
+.ac-nav-item.active {
+  color: #ffffff;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--ac-accent) 28%, transparent), color-mix(in srgb, var(--ac-accent-2) 18%, transparent));
+  border-color: color-mix(in srgb, var(--ac-accent) 60%, transparent);
+  box-shadow: 0 0 20px -6px var(--ac-glow), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+@media (max-width: 920px) {
+  .ac-shell {
+    grid-template-columns: 1fr;
+  }
+  .ac-sidebar {
+    position: relative;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--ac-border);
+  }
 }
 
 /* Minecraft-inspired Deepslate / Obsidian Voxel Micro-Texture Overlay */

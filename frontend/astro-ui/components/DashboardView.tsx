@@ -192,6 +192,36 @@ export const DashboardView: React.FC<Props> = ({ user, onOpenServer, onOpenAdmin
                 </div>
             </div>
 
+            {/* 4-Card Bento Fleet Stats Strip */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 12 }}>
+                {[
+                    { label: 'TOTAL INSTANCES', value: String(servers.length), sub: 'Hosted Minecraft Nodes', color: 'var(--ac-accent-2)' },
+                    { label: 'ONLINE BEACONS', value: `${onlineCount}`, sub: 'Live & Accepting Players', color: '#10b981' },
+                    {
+                        label: 'ALLOCATED RAM',
+                        value: `${(servers.reduce((acc, s) => acc + Number(s.attributes?.limits?.memory || 0), 0) / 1024).toFixed(1)} GiB`,
+                        sub: 'Cluster Memory Pool',
+                        color: 'var(--ac-accent)',
+                    },
+                    {
+                        label: 'ACTIVE NODES',
+                        value: String(new Set(servers.map((s) => s.attributes?.node || 'Local Node')).size || 1),
+                        sub: 'Multi-VPS Mesh',
+                        color: '#f59e0b',
+                    },
+                ].map((stat) => (
+                    <div key={stat.label} className="ac-card" style={{ padding: '14px 16px', display: 'grid', gap: 4, borderLeft: `3px solid ${stat.color}` }}>
+                        <div className="ac-pixel" style={{ fontSize: 10, color: 'var(--ac-muted)' }}>
+                            {stat.label}
+                        </div>
+                        <div className="ac-display" style={{ fontSize: 24, fontWeight: 700, color: stat.color }}>
+                            {stat.value}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>{stat.sub}</div>
+                    </div>
+                ))}
+            </div>
+
             {/* Filter Toolbar */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                 <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
@@ -279,6 +309,7 @@ export const DashboardView: React.FC<Props> = ({ user, onOpenServer, onOpenAdmin
                                     animationDelay: `${idx * 0.05}s`,
                                     position: 'relative',
                                     overflow: 'hidden',
+                                    borderTop: `3px solid ${statusColor}`,
                                 }}
                             >
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 14 }}>
