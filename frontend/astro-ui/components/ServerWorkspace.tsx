@@ -261,6 +261,8 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
         }
     };
 
+    const [motdInput, setMotdInput] = useState('');
+    const [iconUrlInput, setIconUrlInput] = useState('');
     const [onlineMode, setOnlineMode] = useState<boolean>(true);
     useEffect(() => {
         apiRequest<{ onlineMode: boolean }>(`/api/client/servers/${identifier}/online-mode`)
@@ -599,6 +601,61 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                             </form>
                         </div>
                         <ConsoleMusicPlayer />
+                        <div className="ac-card" style={{ padding: 14, display: 'grid', gap: 10 }}>
+                            <div style={{ fontSize: 13, fontWeight: 600 }}>MOTD Maker &amp; Server Icon (64x64 PNG)</div>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                <input
+                                    className="ac-input"
+                                    style={{ flex: 1, minWidth: 200 }}
+                                    placeholder="MOTD (e.g. \u00A7bAstro Cloud \u00A77| \u00A7aCracked & Premium)"
+                                    value={motdInput}
+                                    onChange={(e) => setMotdInput(e.target.value)}
+                                />
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-primary"
+                                    onClick={async () => {
+                                        try {
+                                            await apiRequest(`/api/client/servers/${identifier}/motd`, {
+                                                method: 'POST',
+                                                body: JSON.stringify({ motd: motdInput }),
+                                            });
+                                            notify('ok', 'MOTD saved to server.properties! Restart server to apply.');
+                                        } catch (err: any) {
+                                            notify('err', err.message);
+                                        }
+                                    }}
+                                >
+                                    Save MOTD
+                                </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                <input
+                                    className="ac-input"
+                                    style={{ flex: 1, minWidth: 200 }}
+                                    placeholder="Server Icon PNG URL (https://.../icon.png)"
+                                    value={iconUrlInput}
+                                    onChange={(e) => setIconUrlInput(e.target.value)}
+                                />
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-primary"
+                                    onClick={async () => {
+                                        try {
+                                            await apiRequest(`/api/client/servers/${identifier}/icon`, {
+                                                method: 'POST',
+                                                body: JSON.stringify({ iconUrl: iconUrlInput }),
+                                            });
+                                            notify('ok', 'server-icon.png saved! Restart server to apply.');
+                                        } catch (err: any) {
+                                            notify('err', err.message);
+                                        }
+                                    }}
+                                >
+                                    Set Icon
+                                </button>
+                            </div>
+                        </div>
                     </div>
 
                     {/* Right: Integrated Player Management */}

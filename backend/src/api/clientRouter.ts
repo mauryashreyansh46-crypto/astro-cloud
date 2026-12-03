@@ -1929,4 +1929,37 @@ router.post('/servers/:server/online-mode', requireServerAccess('file.update'), 
     }
 });
 
+router.post('/servers/:server/motd', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const motd = String(req.body?.motd || '').trim();
+    const serverDir = processManager.getServerDir(req.server!.uuid);
+    const propsPath = path.join(serverDir, 'server.properties');
+    try {
+        let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
+        raw = /^motd=/m.test(raw) ? raw.replace(/^motd=.*$/m, `motd=${motd}`) : `${raw.trimEnd()}\nmotd=${motd}\n`;
+        fs.writeFileSync(propsPath, raw);
+        res.json({ ok: true, motd });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'MotdException', (err as Error).message));
+    }
+});
+
+router.post('/servers/:server/icon', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const iconUrl = String(req.body?.iconUrl || '').trim();
+    if (!iconUrl) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'iconUrl is required'));
+        return;
+    }
+    const serverDir = processManager.getServerDir(req.server!.uuid);
+    const iconPath = path.join(serverDir, 'server-icon.png');
+    try {
+        const r = await fetch(iconUrl);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const buf = Buffer.from(await r.arrayBuffer());
+        fs.writeFileSync(iconPath, buf);
+        res.json({ ok: true });
+    } catch (err) {
+        res.status(500).json(formatApiError(500, 'IconException', (err as Error).message));
+    }
+});
+
 export default router;
