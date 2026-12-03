@@ -62,9 +62,13 @@ export const ThemeCanvas: React.FC<Props> = ({ themeId }) => {
         }));
 
         let tick = 0;
+        let lastFrameTime = 0;
 
-        const draw = () => {
-            tick += 0.016;
+        const draw = (now: number) => {
+            rafId = requestAnimationFrame(draw);
+            if (document.hidden || now - lastFrameTime < 55) return;
+            lastFrameTime = now;
+            tick += 0.045;
             ctx.clearRect(0, 0, width, height);
 
             if (themeId === 'cosmic-nebula') {
@@ -186,13 +190,10 @@ export const ThemeCanvas: React.FC<Props> = ({ themeId }) => {
                         e.x = Math.random() * width;
                     }
                     ctx.fillStyle = `rgba(249, 115, 22, ${e.alpha})`;
-                    ctx.shadowColor = '#ef4444';
-                    ctx.shadowBlur = 10;
                     ctx.beginPath();
                     ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
                     ctx.fill();
                 }
-                ctx.shadowBlur = 0;
             } else if (themeId === 'solar-eclipse') {
                 const cx = width * 0.5;
                 const cy = height * 0.42;
@@ -237,8 +238,6 @@ export const ThemeCanvas: React.FC<Props> = ({ themeId }) => {
                 ctx.fill();
             }
             ctx.globalAlpha = 1;
-
-            rafId = requestAnimationFrame(draw);
         };
 
         rafId = requestAnimationFrame(draw);

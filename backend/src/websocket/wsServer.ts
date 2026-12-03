@@ -3,7 +3,16 @@ import jwt from 'jsonwebtoken';
 import { WebSocket, WebSocketServer } from 'ws';
 import { config } from '../config/index';
 import { db } from '../database/connection';
-import { buildNodeWsUrl, callRemoteNode, getNodeForServer, isRemoteNode } from '../nodes/nodeBridge';
+import {
+    buildNodeWsUrl,
+    callRemoteNode,
+    getNodeForServer,
+    hasActiveAgentTunnel,
+    isRemoteNode,
+    registerAgentTunnel,
+    sendRemoteAgentWsCommand,
+    subscribeRemoteAgentConsole,
+} from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { logger } from '../utils/logger';
 
@@ -21,13 +30,37 @@ function sendWs(ws: WebSocket, event: string, args: string[] = []): void {
 
 export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
     const wss = new WebSocketServer({ noServer: true });
+    const agentWss = new WebSocketServer({ noServer: true });
 
     httpServer.on('upgrade', (request, socket, head) => {
-        let pathname = '/';
+        let reqUrl: URL;
         try {
-            pathname = new URL(request.url || '/', 'http://localhost').pathname;
+            reqUrl = new URL(request.url || '/', 'http://localhost');
         } catch {
             socket.destroy();
+            return;
+        }
+        const pathname = reqUrl.pathname;
+        if (pathname === '/ws/node-agent') {
+            const tokenId = reqUrl.searchParams.get('tokenId') || '';
+            const token = reqUrl.searchParams.get('token') || '';
+            void db
+                .queryOne<{ id: number; name: string }>(
+                    "SELECT id, name FROM nodes WHERE daemon_token_id = ? AND daemon_token = ? LIMIT 1",
+                    [tokenId, token]
+                )
+                .then((nodeRow) => {
+                    if (!nodeRow) {
+                        socket.destroy();
+                        return;
+                    }
+                    agentWss.handleUpgrade(request, socket, head, (ws) => {
+                        void db.execute("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?", [nodeRow.id]).catch(() => {});
+                        registerAgentTunnel(nodeRow.id, ws);
+                        logger.info('Remote node reverse tunnel connected', { nodeId: nodeRow.id, name: nodeRow.name });
+                    });
+                })
+                .catch(() => socket.destroy());
             return;
         }
         const match = pathname.match(/^\/ws\/servers\/([a-f0-9-]+)\/?$/i);
@@ -130,18 +163,25 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
 
                     const node = await getNodeForServer(server.node_id);
                     if (isRemoteNode(node)) {
-                        const agentWsUrl = `${buildNodeWsUrl(node!, serverUuid)}?token=${encodeURIComponent(
-                            `${node!.daemon_token_id}.${node!.daemon_token}`
-                        )}`;
-                        remoteSocket = new WebSocket(agentWsUrl);
-                        remoteSocket.on('message', (data) => {
-                            if (ws.readyState === WebSocket.OPEN) {
-                                ws.send(data.toString());
-                            }
-                        });
-                        remoteSocket.on('error', (err) => {
-                            sendWs(ws, 'daemon error', [`Remote node stream error: ${err.message}`]);
-                        });
+                        if (hasActiveAgentTunnel(node!.id)) {
+                            if (unsubscribe) unsubscribe();
+                            unsubscribe = subscribeRemoteAgentConsole(node!.id, serverUuid, (ev, data) => {
+                                sendWs(ws, ev, data ? [data] : []);
+                            });
+                        } else {
+                            const agentWsUrl = `${buildNodeWsUrl(node!, serverUuid)}?token=${encodeURIComponent(
+                                `${node!.daemon_token_id}.${node!.daemon_token}`
+                            )}`;
+                            remoteSocket = new WebSocket(agentWsUrl, { handshakeTimeout: 4000 });
+                            remoteSocket.on('message', (data) => {
+                                if (ws.readyState === WebSocket.OPEN) {
+                                    ws.send(data.toString());
+                                }
+                            });
+                            remoteSocket.on('error', (err) => {
+                                sendWs(ws, 'daemon error', [`Remote node stream error: ${err.message}`]);
+                            });
+                        }
                     } else {
                         // Subscribe to live local server events
                         if (unsubscribe) unsubscribe();
@@ -255,6 +295,13 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                 if (remoteSocket && remoteSocket.readyState === WebSocket.OPEN) {
                     remoteSocket.send(JSON.stringify({ event: 'send command', args: [arg0] }));
                     return;
+                }
+                const cmdSrv = await getCachedServer(false);
+                if (cmdSrv) {
+                    const cmdNode = await getNodeForServer(cmdSrv.node_id);
+                    if (isRemoteNode(cmdNode) && sendRemoteAgentWsCommand(cmdNode!.id, serverUuid, arg0)) {
+                        return;
+                    }
                 }
                 try {
                     processManager.sendCommand(serverUuid, arg0);

@@ -425,10 +425,89 @@ async function sendHeartbeat(): Promise<void> {
     }
 }
 
+function connectReverseTunnel(): void {
+    if (!PANEL_URL || !NODE_TOKEN_ID || !NODE_TOKEN) return;
+    const base = PANEL_URL.replace(/\/+$/, '').replace(/^http/i, 'ws');
+    const wsUrl = `${base}/ws/node-agent?tokenId=${encodeURIComponent(NODE_TOKEN_ID)}&token=${encodeURIComponent(NODE_TOKEN)}`;
+    const ws = new WebSocket(wsUrl);
+    const activeListeners = new Map<string, (event: string, data: string) => void>();
+
+    ws.on('open', () => {
+        console.log(`[astro-node] Reverse WebSocket tunnel connected to ${PANEL_URL}`);
+    });
+
+    ws.on('message', async (raw) => {
+        let msg: any;
+        try { msg = JSON.parse(raw.toString()); } catch { return; }
+        if (msg.type === 'rpc' && msg.id) {
+            try {
+                const headers: Record<string, string> = { Authorization: `Bearer ${NODE_TOKEN_ID}.${NODE_TOKEN}` };
+                const init: RequestInit = { method: String(msg.method || 'GET'), headers };
+                if (msg.body !== undefined && init.method !== 'GET' && init.method !== 'HEAD') {
+                    if (typeof msg.body === 'string') {
+                        headers['Content-Type'] = 'text/plain; charset=utf-8';
+                        init.body = msg.body;
+                    } else {
+                        headers['Content-Type'] = 'application/json';
+                        init.body = JSON.stringify(msg.body);
+                    }
+                }
+                const r = await fetch(`http://127.0.0.1:${NODE_PORT}${msg.path}`, init);
+                const ct = r.headers.get('content-type') || '';
+                const body = r.status === 204 ? null : ct.includes('application/json') ? await r.json() : await r.text();
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'rpc_res', id: msg.id, status: r.status, body }));
+                }
+            } catch (err: any) {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'rpc_res', id: msg.id, status: 500, body: err?.message || 'RPC error' }));
+                }
+            }
+        } else if (msg.type === 'ws_sub' && msg.uuid) {
+            const uuid = String(msg.uuid);
+            const p = getProc(uuid);
+            if (!activeListeners.has(uuid)) {
+                const listener = (event: string, data: string) => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({ type: 'ws_event', uuid, event, data }));
+                    }
+                };
+                activeListeners.set(uuid, listener);
+                p.listeners.add(listener);
+            }
+            if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'ws_event', uuid, event: 'status', data: p.state }));
+                for (const l of p.logs) {
+                    ws.send(JSON.stringify({ type: 'ws_event', uuid, event: 'console output', data: l }));
+                }
+            }
+        } else if (msg.type === 'ws_cmd' && msg.uuid) {
+            const p = getProc(String(msg.uuid));
+            if (p.process?.stdin?.writable) {
+                p.process.stdin.write(String(msg.command || '') + '\n');
+            }
+        }
+    });
+
+    const cleanup = () => {
+        for (const [uuid, fn] of activeListeners) {
+            getProc(uuid).listeners.delete(fn);
+        }
+        activeListeners.clear();
+        setTimeout(connectReverseTunnel, 3000);
+    };
+
+    ws.on('close', cleanup);
+    ws.on('error', () => {
+        try { ws.close(); } catch {}
+    });
+}
+
 server.listen(NODE_PORT, '0.0.0.0', () => {
     console.log(`[astro-node] Astro Cloud Remote Node Agent listening on port ${NODE_PORT}`);
     if (PANEL_URL) {
         void sendHeartbeat();
         setInterval(() => void sendHeartbeat(), 15_000);
+        connectReverseTunnel();
     }
 });
