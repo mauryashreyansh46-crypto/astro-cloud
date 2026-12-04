@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db } from '../database/connection';
@@ -15,12 +15,16 @@ export interface MinekubeStatus {
     customDomain: string | null;
     cfTunnelHostname: string | null;
     cfTunnelActive: boolean;
+    boreEndpoint: string | null;
+    boreActive: boolean;
     configExists: boolean;
     platform: string;
 }
 
 const detectedEndpoints = new Map<string, string>();
 const cfTunnelProcs = new Map<string, ChildProcess>();
+const boreProcs = new Map<string, ChildProcess>();
+const boreEndpoints = new Map<string, string>();
 
 function ensureSecureProfileDisabled(serverDir: string): void {
     const propsPath = path.join(serverDir, 'server.properties');
@@ -103,6 +107,8 @@ export function getMinekubeStatus(
         customDomain: customDomain || null,
         cfTunnelHostname: cfTunnelHostname || null,
         cfTunnelActive: cfTunnelProcs.has(serverUuid),
+        boreEndpoint: boreEndpoints.get(serverUuid) || null,
+        boreActive: boreProcs.has(serverUuid),
         configExists,
         platform: softwareType,
     };
@@ -172,6 +178,73 @@ export async function stopServerCfTunnel(serverUuid: string): Promise<void> {
         cfTunnelProcs.delete(serverUuid);
     }
     await db.execute('UPDATE servers SET cf_tunnel_token = NULL WHERE uuid = ?', [serverUuid]);
+}
+
+async function ensureBoreBinary(): Promise<string> {
+    if (process.platform === 'win32') return 'bore';
+    const binDir = path.resolve(process.cwd(), 'runtime/bin');
+    const borePath = path.join(binDir, 'bore');
+    if (fs.existsSync(borePath)) return borePath;
+    fs.mkdirSync(binDir, { recursive: true });
+    const arch = process.arch === 'arm64' ? 'aarch64-unknown-linux-musl' : 'x86_64-unknown-linux-musl';
+    const url = `https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-${arch}.tar.gz`;
+    const tgz = path.join(binDir, 'bore.tar.gz');
+    execSync(`curl -fsSL "${url}" -o "${tgz}" && tar -xzf "${tgz}" -C "${binDir}" && rm -f "${tgz}" && chmod +x "${borePath}"`, { stdio: 'ignore' });
+    return borePath;
+}
+
+export async function startCrackedBoreTunnel(serverUuid: string, port: number): Promise<{ active: boolean; endpoint: string | null }> {
+    const existing = boreProcs.get(serverUuid);
+    if (existing) {
+        try { existing.kill('SIGTERM'); } catch {}
+        boreProcs.delete(serverUuid);
+    }
+    const boreBin = await ensureBoreBinary();
+    const child = spawn(boreBin, ['local', String(port), '--to', 'bore.pub'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    boreProcs.set(serverUuid, child);
+
+    const detected = await new Promise<string | null>((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+            if (!done) {
+                done = true;
+                resolve(boreEndpoints.get(serverUuid) || null);
+            }
+        }, 8000);
+        const onData = (chunk: Buffer) => {
+            const text = chunk.toString('utf8');
+            const m = text.match(/bore\.pub:(\d+)/i);
+            if (m && !done) {
+                done = true;
+                clearTimeout(timer);
+                const ep = `bore.pub:${m[1]}`;
+                boreEndpoints.set(serverUuid, ep);
+                resolve(ep);
+            }
+        };
+        child.stdout?.on('data', onData);
+        child.stderr?.on('data', onData);
+        child.on('exit', () => {
+            boreProcs.delete(serverUuid);
+            boreEndpoints.delete(serverUuid);
+            if (!done) {
+                done = true;
+                clearTimeout(timer);
+                resolve(null);
+            }
+        });
+    });
+
+    return { active: boreProcs.has(serverUuid), endpoint: detected };
+}
+
+export function stopCrackedBoreTunnel(serverUuid: string): void {
+    const existing = boreProcs.get(serverUuid);
+    if (existing) {
+        try { existing.kill('SIGTERM'); } catch {}
+        boreProcs.delete(serverUuid);
+    }
+    boreEndpoints.delete(serverUuid);
 }
 
 export async function installMinekubeConnect(

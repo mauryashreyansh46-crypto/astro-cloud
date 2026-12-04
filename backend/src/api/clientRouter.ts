@@ -17,7 +17,16 @@ import { db } from '../database/connection';
 import * as fileManager from '../files/fileManager';
 import { PathTraversalError } from '../files/pathSafety';
 import { formatApiError, getRequestHost, isHttpsRequest, requireAuth, requireServerAccess, sha256Hex } from '../middleware/auth';
-import { getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect, saveCustomDomain, startServerCfTunnel, stopServerCfTunnel } from '../minecraft/minekub';
+import {
+    getMinekubeStatus,
+    installMinekubeConnect,
+    removeMinekubeConnect,
+    saveCustomDomain,
+    startCrackedBoreTunnel,
+    startServerCfTunnel,
+    stopCrackedBoreTunnel,
+    stopServerCfTunnel,
+} from '../minecraft/minekub';
 import { installModrinthProject, searchModrinthProjects } from '../minecraft/modrinth';
 import { playerManager } from '../minecraft/playerManager';
 import { fetchVersionsForSoftware, installMinecraftServer, SOFTWARE_DEFINITIONS, SupportedSoftware } from '../minecraft/software';
@@ -1833,6 +1842,37 @@ router.post('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.upd
 
 router.delete('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     await stopServerCfTunnel(req.server!.uuid);
+    res.status(204).end();
+});
+
+router.post('/servers/:server/minekube/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+    const port = Number(alloc?.port || 25565);
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/minekube/bore`, { port }));
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
+        }
+        return;
+    }
+    const out = await startCrackedBoreTunnel(server.uuid, port);
+    res.json(out);
+});
+
+router.delete('/servers/:server/minekube/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube/bore`);
+        } catch {}
+        res.status(204).end();
+        return;
+    }
+    stopCrackedBoreTunnel(server.uuid);
     res.status(204).end();
 });
 

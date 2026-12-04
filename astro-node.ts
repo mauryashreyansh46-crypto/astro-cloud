@@ -14,7 +14,15 @@ import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { ensureJavaRuntime } from './backend/src/minecraft/java';
-import { ensureMinekubeAutoInstalled, ingestMinekubeLogLine, getMinekubeStatus, installMinekubeConnect, removeMinekubeConnect } from './backend/src/minecraft/minekub';
+import {
+    ensureMinekubeAutoInstalled,
+    getMinekubeStatus,
+    ingestMinekubeLogLine,
+    installMinekubeConnect,
+    removeMinekubeConnect,
+    startCrackedBoreTunnel,
+    stopCrackedBoreTunnel,
+} from './backend/src/minecraft/minekub';
 import { installModrinthProject, searchModrinthProjects } from './backend/src/minecraft/modrinth';
 import { playerManager } from './backend/src/minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from './backend/src/minecraft/software';
@@ -254,10 +262,18 @@ app.post('/agent/servers/:uuid/command', (req, res) => {
 
 app.get('/agent/servers/:uuid/resources', (req, res) => {
     const p = getProc(req.params.uuid);
+    let memBytes = 0;
+    if (p.process?.pid && process.platform === 'linux') {
+        try {
+            const st = fs.readFileSync(`/proc/${p.process.pid}/status`, 'utf8');
+            const m = st.match(/VmRSS:\s+(\d+)\s+kB/);
+            if (m) memBytes = Number(m[1]) * 1024;
+        } catch {}
+    }
     res.json({
         state: p.state,
         uptime: p.startedAt ? Date.now() - p.startedAt : 0,
-        memory_bytes: 0,
+        memory_bytes: memBytes,
         cpu_absolute: 0,
         disk_bytes: 0,
         network: { rx_bytes: 0, tx_bytes: 0 },
@@ -316,6 +332,16 @@ app.post('/agent/servers/:uuid/minekube', async (req, res) => {
 app.delete('/agent/servers/:uuid/minekube', async (req, res) => {
     const dir = getSafeServerDir(req.params.uuid);
     await removeMinekubeConnect(req.params.uuid, dir);
+    res.status(204).end();
+});
+
+app.post('/agent/servers/:uuid/minekube/bore', async (req, res) => {
+    const out = await startCrackedBoreTunnel(req.params.uuid, Number(req.body?.port || 25565));
+    res.json(out);
+});
+
+app.delete('/agent/servers/:uuid/minekube/bore', (_req, res) => {
+    stopCrackedBoreTunnel(_req.params.uuid);
     res.status(204).end();
 });
 

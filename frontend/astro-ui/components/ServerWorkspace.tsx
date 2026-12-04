@@ -485,6 +485,24 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                         </div>
                         <div className="ac-mono" style={{ fontSize: 12, color: 'var(--ac-muted)', marginTop: 4, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                             <span>Node: {server.node} • Local: {localAddress}</span>
+                            {minekube?.boreEndpoint && (
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-success"
+                                    style={{ padding: '3px 10px', fontSize: 11.5 }}
+                                    onClick={() => {
+                                        sfx.playCopyIp();
+                                        navigator.clipboard?.writeText(minekube.boreEndpoint);
+                                        setCopiedAddr('bore');
+                                        setTimeout(() => setCopiedAddr(null), 1600);
+                                    }}
+                                    title="Click to copy Cracked + Premium Direct TCP IP (bore.pub)"
+                                >
+                                    <Globe size={12} />
+                                    <span>{minekube.boreEndpoint}</span>
+                                    {copiedAddr === 'bore' ? <Check size={12} /> : <Copy size={12} />}
+                                </button>
+                            )}
                             {minekube?.endpoint && (
                                 <button
                                     type="button"
@@ -1165,6 +1183,58 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
             {/* TAB 3: MINEKUBE CONNECT (NO PLAYIT!) */}
             {tab === 'minekube' && (
                 <div className="ac-card" style={{ padding: 24, display: 'grid', gap: 16 }}>
+                    <div className="ac-glass" style={{ padding: 14, borderRadius: 12, display: 'grid', gap: 10, borderColor: 'rgba(16,185,129,0.45)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                            <div>
+                                <div style={{ fontWeight: 700, fontSize: 14, color: '#6ee7b7' }}>
+                                    Direct Cracked + Premium Public IP (bore.pub TCP Tunnel)
+                                </div>
+                                <div style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
+                                    Works directly in TLauncher, SKlauncher, PojavLauncher &amp; Official MC with NO Mojang session errors!
+                                </div>
+                            </div>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-success"
+                                    onClick={async () => {
+                                        try {
+                                            notify('ok', 'Starting Direct Cracked TCP Tunnel (bore.pub)...');
+                                            const r = await apiRequest<any>(`/api/client/servers/${identifier}/minekube/bore`, { method: 'POST' });
+                                            await loadMinekube();
+                                            notify('ok', r.endpoint ? `Cracked Public IP Ready: ${r.endpoint}` : 'Tunnel started!');
+                                        } catch (err: any) {
+                                            notify('err', err.message);
+                                        }
+                                    }}
+                                >
+                                    Start Cracked IP (bore.pub)
+                                </button>
+                                {minekube?.boreActive && (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-danger"
+                                        onClick={async () => {
+                                            await apiRequest(`/api/client/servers/${identifier}/minekube/bore`, { method: 'DELETE' });
+                                            await loadMinekube();
+                                            notify('ok', 'Stopped Cracked TCP Tunnel.');
+                                        }}
+                                    >
+                                        Stop Tunnel
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                        {minekube?.boreEndpoint && (
+                            <div style={{ fontSize: 13, background: 'rgba(0,0,0,0.35)', padding: '10px 12px', borderRadius: 8 }}>
+                                Connect Directly: <code style={{ color: '#4ade80', fontWeight: 700 }}>{minekube.boreEndpoint}</code>
+                                <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', marginTop: 4 }}>
+                                    Custom Domain (Cloudflare DNS SRV): Service <code>_minecraft</code> • Protocol <code>_tcp</code> • Target <code>bore.pub</code> • Port <code>{String(minekube.boreEndpoint).split(':')[1]}</code>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
                         <div>
                             <h3 className="ac-display" style={{ margin: '0 0 4px', fontSize: 18 }}>
@@ -1199,7 +1269,7 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                 </div>
                                 {!onlineMode && (
                                     <div style={{ fontSize: 11.5, color: '#fbbf24', marginTop: 4 }}>
-                                        Cracked/Offline players: join <code>cracked.minekube.net</code> and run <code>/browser join {String(minekube.endpoint).replace('.play.minekube.net', '')}</code> (or use direct VPS IP:Port).
+                                        Cracked/Offline players: join <code>cracked.minekube.net</code> and run <code>/browser join {String(minekube.endpoint).replace('.play.minekube.net', '')}</code> — OR start the Direct Cracked TCP Tunnel (<code>bore.pub</code>) below!
                                     </div>
                                 )}
                             </div>
