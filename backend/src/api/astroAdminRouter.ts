@@ -5,6 +5,7 @@ import bcrypt from 'bcryptjs';
 import { Request, Response, Router } from 'express';
 import { config } from '../config/index';
 import { db } from '../database/connection';
+import { hasActiveAgentTunnel } from '../nodes/nodeBridge';
 import { discoverJavaRuntimes } from '../minecraft/java';
 import { formatApiError, getRequestHost, isHttpsRequest, requireAdmin } from '../middleware/auth';
 import { buildNodeBaseUrl, callRemoteNode, isRemoteNode } from '../nodes/nodeBridge';
@@ -215,7 +216,7 @@ router.get('/nodes', async (req: Request, res: Response) => {
             sysInfo = null;
         }
         const hbMs = n.last_heartbeat_at ? new Date(n.last_heartbeat_at.includes('T') ? n.last_heartbeat_at : n.last_heartbeat_at.replace(' ', 'T') + 'Z').getTime() : 0;
-        const online = n.id === 1 || (hbMs > 0 && Date.now() - hbMs < 45_000);
+        const online = n.id === 1 || hasActiveAgentTunnel(n.id) || (hbMs > 0 && Date.now() - hbMs < 45_000);
         return {
             ...n,
             online,

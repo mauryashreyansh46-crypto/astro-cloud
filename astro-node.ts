@@ -475,8 +475,9 @@ server.on('upgrade', (request, socket, head) => {
 
 async function sendHeartbeat(): Promise<void> {
     if (!PANEL_URL) return;
+    const base = PANEL_URL.replace(/\/+$/, '');
     try {
-        await fetch(`${PANEL_URL}/api/node-agent/heartbeat`, {
+        await fetch(`${base}/api/node-agent/heartbeat`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
