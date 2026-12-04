@@ -507,7 +507,7 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                     {copiedAddr === 'bore' ? <Check size={12} /> : <Copy size={12} />}
                                 </button>
                             )}
-                            {minekube?.endpoint && (
+                            {minekube?.endpoint && onlineMode && (
                                 <button
                                     type="button"
                                     className="ac-btn ac-btn-primary"
