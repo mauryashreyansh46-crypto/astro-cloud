@@ -501,7 +501,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                 <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <h1 className="ac-h1">Admin Control Plane</h1>
+                        <h1 className="ac-h1">Admin Panel</h1>
                         {isSuperAdmin && (
                             <span className="ac-badge ac-badge-accent"><Shield size={10.5} /> Super Admin</span>
                         )}
@@ -1092,7 +1092,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                             </div>
                         </div>
                         <div>
-                            <label className="ac-label">Default Discord `!panel` Message (optional)</label>
+                            <label className="ac-label">Default Discord <code className="ac-mono">!panel</code> Message (optional)</label>
                             <textarea className="ac-textarea" rows={2} value={botPanelMessage} onChange={(e) => setBotPanelMessage(e.target.value)} placeholder="Leave blank to auto-show Panel URL + Register link" />
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 10, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--ac-border)' }}>
@@ -1116,7 +1116,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
 
                     {/* Live Discord !panel Preview */}
                     <div className="ac-card ac-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                        <h3 className="ac-h2">Live Discord `!panel` Preview</h3>
+                        <h3 className="ac-h2">Live Discord <code className="ac-mono">!panel</code> Preview</h3>
                         <p className="ac-muted" style={{ fontSize: 12, margin: 0 }}>
                             When a user runs <span className="ac-mono">!panel</span> in Discord (without a per-bot override), this exact embed appears — zero hardcoded branding:
                         </p>

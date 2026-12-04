@@ -14,6 +14,9 @@ import {
     WifiOff,
     Unlock,
     Lock,
+    RotateCw,
+    Globe,
+    Zap,
 } from 'lucide-react';
 import { copyToClipboard } from '../../api';
 import { formatBytes, formatMb, formatUptime } from '../../themes';
@@ -39,6 +42,16 @@ interface Props {
     onlineMode: boolean | null;
     onlineModeBusy: boolean;
     onToggleOnlineMode: () => void;
+    restartNeeded?: boolean;
+    onRestartServer?: () => void;
+    nodeOffline?: boolean;
+    minekubeEndpoint?: string | null;
+    boreEndpoint?: string | null;
+    customDomain?: string | null;
+    cfTunnelHostname?: string | null;
+    boreBusy?: boolean;
+    onStartBore?: () => void;
+    onOpenNetwork?: () => void;
     canConsole: boolean;
 }
 
@@ -73,7 +86,7 @@ function renderAnsiLine(line: string): React.ReactNode {
         if (/Done \([0-9.]+s\)!|Server marked as running/i.test(line)) {
             return <span style={{ color: '#4ade80', fontWeight: 600 }}>{line}</span>;
         }
-        if (/container@astro-cloud~/i.test(line)) {
+        if (/container@[a-z0-9._-]+~/i.test(line)) {
             return <span style={{ color: 'var(--ac-accent-2)', fontWeight: 600 }}>{line}</span>;
         }
         return line;
@@ -131,6 +144,16 @@ export const ConsoleTab: React.FC<Props> = ({
     onlineMode,
     onlineModeBusy,
     onToggleOnlineMode,
+    restartNeeded,
+    onRestartServer,
+    nodeOffline,
+    minekubeEndpoint,
+    boreEndpoint,
+    customDomain,
+    cfTunnelHostname,
+    boreBusy,
+    onStartBore,
+    onOpenNetwork,
     canConsole,
 }) => {
     const toast = useToast();
@@ -236,33 +259,225 @@ export const ConsoleTab: React.FC<Props> = ({
                         </span>
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--ac-muted)', marginTop: 'auto' }}>
-                        {onlineMode !== null && (
-                            <button
-                                type="button"
-                                onClick={onToggleOnlineMode}
-                                disabled={onlineModeBusy}
-                                style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 5,
-                                    padding: '2px 8px',
-                                    borderRadius: 99,
-                                    fontSize: 11,
-                                    fontWeight: 600,
-                                    cursor: 'pointer',
-                                    border: `1px solid ${onlineMode ? 'rgba(56,189,248,0.38)' : 'rgba(245,158,11,0.45)'}`,
-                                    background: onlineMode ? 'rgba(56,189,248,0.12)' : 'rgba(245,158,11,0.14)',
-                                    color: onlineMode ? '#7dd3fc' : '#fde68a',
-                                }}
-                                title="Click to toggle Online (Premium) vs Offline (Cracked) & sync Minekube Connect"
-                            >
-                                {onlineMode ? <Lock size={11} /> : <Unlock size={11} />}
-                                {onlineModeBusy ? 'Syncing…' : onlineMode ? 'Premium Mode' : 'Cracked / Offline ON'}
-                            </button>
-                        )}
+                        {onlineMode === null ? (nodeOffline ? 'Node Offline' : 'Reading mode…') : onlineMode ? 'Mojang Auth ON' : 'Cracked + Premium'}
                     </div>
                 </div>
             </div>
+
+            {/* Prominent Player Auth Toggle + Live Join IPs Bar */}
+            {(() => {
+                const mkClean = minekubeEndpoint ? String(minekubeEndpoint).replace(/\.play\.minekube\.net$/i, '') : null;
+                const mkFull = mkClean ? `${mkClean}.play.minekube.net` : null;
+                const isCracked = onlineMode === false;
+                const copyChip = (val: string, label: string) => {
+                    void copyToClipboard(val).then((ok) => {
+                        if (ok) toast.success(`Copied ${label}: ${val}`);
+                    });
+                };
+                return (
+                    <div
+                        className="ac-card"
+                        style={{
+                            padding: '12px 15px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 10,
+                            borderColor: isCracked ? 'rgba(245,158,11,0.42)' : 'var(--ac-border)',
+                            background: isCracked ? 'rgba(245,158,11,0.06)' : undefined,
+                        }}
+                    >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+                                <div
+                                    style={{
+                                        width: 34,
+                                        height: 34,
+                                        borderRadius: 9,
+                                        display: 'grid',
+                                        placeItems: 'center',
+                                        background: isCracked ? 'rgba(245,158,11,0.16)' : 'rgba(56,189,248,0.14)',
+                                        color: isCracked ? '#fbbf24' : '#38bdf8',
+                                        flexShrink: 0,
+                                    }}
+                                >
+                                    {isCracked ? <Unlock size={16} /> : <Lock size={16} />}
+                                </div>
+                                <div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                        <span style={{ fontWeight: 700, fontSize: 13 }}>
+                                            {onlineMode === null
+                                                ? 'Online Mode (Player Auth)'
+                                                : isCracked
+                                                ? 'Cracked + Online Mode (Offline Players Allowed)'
+                                                : 'Online Mode ON (Premium Accounts Only)'}
+                                        </span>
+                                        <span className={`ac-badge ${isCracked ? 'ac-badge-starting' : 'ac-badge-running'}`} style={{ fontSize: 10.5 }}>
+                                            {onlineMode === null ? (nodeOffline ? 'Offline' : 'Syncing') : isCracked ? 'OFF · Cracked + Premium' : 'ON · Premium Only'}
+                                        </span>
+                                    </div>
+                                    <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', marginTop: 2 }}>
+                                        {isCracked
+                                            ? 'Synced: online-mode=false, enforce-secure-profile=false, throttle=-1, allow-offline-mode-players: true.'
+                                            : 'Turn OFF & restart so both cracked (TLauncher/SKlauncher) and premium Minecraft players can join.'}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                                {restartNeeded && onRestartServer && !nodeOffline && (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-primary ac-btn-sm"
+                                        onClick={onRestartServer}
+                                        style={{ fontWeight: 700 }}
+                                    >
+                                        <RotateCw size={13} /> Restart to Apply
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={onlineMode === true}
+                                    disabled={onlineModeBusy || nodeOffline || !canConsole}
+                                    onClick={onToggleOnlineMode}
+                                    style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: 9,
+                                        padding: '6px 12px',
+                                        borderRadius: 99,
+                                        cursor: onlineModeBusy || nodeOffline ? 'not-allowed' : 'pointer',
+                                        opacity: onlineModeBusy || nodeOffline ? 0.55 : 1,
+                                        border: `1px solid ${isCracked ? 'rgba(245,158,11,0.5)' : 'rgba(56,189,248,0.45)'}`,
+                                        background: isCracked ? 'rgba(245,158,11,0.16)' : 'rgba(56,189,248,0.16)',
+                                        color: isCracked ? '#fde68a' : '#bae6fd',
+                                        fontWeight: 700,
+                                        fontSize: 12,
+                                    }}
+                                    title="ON = Online Mode (Premium only) · OFF = Offline + Online (Cracked + Premium)"
+                                >
+                                    <span>{onlineModeBusy ? 'Syncing…' : isCracked ? 'Cracked: ON' : 'Online: ON'}</span>
+                                    <span
+                                        style={{
+                                            width: 34,
+                                            height: 18,
+                                            borderRadius: 99,
+                                            background: isCracked ? '#d97706' : '#0284c7',
+                                            position: 'relative',
+                                            display: 'inline-block',
+                                            transition: 'background 0.2s',
+                                        }}
+                                    >
+                                        <span
+                                            style={{
+                                                width: 14,
+                                                height: 14,
+                                                borderRadius: '50%',
+                                                background: '#fff',
+                                                position: 'absolute',
+                                                top: 2,
+                                                left: isCracked ? 2 : 18,
+                                                transition: 'left 0.2s',
+                                            }}
+                                        />
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Live Join IPs Strip */}
+                        {(mkFull || boreEndpoint || customDomain || cfTunnelHostname || isCracked) && (
+                            <div
+                                style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    gap: 7,
+                                    paddingTop: 8,
+                                    borderTop: '1px solid var(--ac-border)',
+                                    fontSize: 11.5,
+                                }}
+                            >
+                                <span style={{ color: 'var(--ac-muted)', display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 600 }}>
+                                    <Globe size={12} /> Join IPs:
+                                </span>
+                                {mkFull && (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs ac-mono"
+                                        onClick={() => copyChip(mkFull, 'Minekube IP')}
+                                        title="Minekube Connect (Premium Java & Bedrock)"
+                                    >
+                                        <Copy size={10.5} /> {mkFull}
+                                    </button>
+                                )}
+                                {isCracked && mkClean && (
+                                    <>
+                                        <button
+                                            type="button"
+                                            className="ac-btn ac-btn-xs ac-mono"
+                                            style={{ borderColor: 'rgba(245,158,11,0.45)', color: '#fde68a' }}
+                                            onClick={() => copyChip('cracked.minekube.net', 'Minekube Cracked Lobby')}
+                                            title="Official Minekube Cracked entry server"
+                                        >
+                                            <Copy size={10.5} /> Cracked: cracked.minekube.net
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="ac-btn ac-btn-xs ac-mono"
+                                            style={{ borderColor: 'rgba(245,158,11,0.45)', color: '#fde68a' }}
+                                            onClick={() => copyChip(`/browser join ${mkClean}`, 'Join Command')}
+                                            title="Run inside cracked.minekube.net lobby"
+                                        >
+                                            <Copy size={10.5} /> /browser join {mkClean}
+                                        </button>
+                                    </>
+                                )}
+                                {boreEndpoint ? (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs ac-mono"
+                                        style={{ borderColor: 'rgba(34,197,94,0.45)', color: '#86efac' }}
+                                        onClick={() => copyChip(boreEndpoint, 'Direct Cracked+Online IP')}
+                                        title="Direct 1-click IP for BOTH Cracked & Premium Java players"
+                                    >
+                                        <Zap size={10.5} /> Direct: {boreEndpoint}
+                                    </button>
+                                ) : isCracked && onStartBore && !nodeOffline ? (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs"
+                                        disabled={boreBusy}
+                                        onClick={onStartBore}
+                                        style={{ borderColor: 'rgba(34,197,94,0.4)', color: '#86efac' }}
+                                    >
+                                        <Zap size={10.5} /> {boreBusy ? 'Starting Bore…' : 'Start Direct 1-Click IP (bore.pub)'}
+                                    </button>
+                                ) : null}
+                                {(customDomain || cfTunnelHostname) && (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs ac-mono"
+                                        onClick={() => copyChip(String(customDomain || cfTunnelHostname), 'Custom Domain')}
+                                    >
+                                        <Copy size={10.5} /> {customDomain || cfTunnelHostname}
+                                    </button>
+                                )}
+                                {onOpenNetwork && (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-ghost ac-btn-xs"
+                                        style={{ marginLeft: 'auto', fontSize: 11 }}
+                                        onClick={onOpenNetwork}
+                                    >
+                                        Network & Cloudflare →
+                                    </button>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                );
+            })()}
 
             {/* Console Container */}
             <div className="ac-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -311,7 +526,7 @@ export const ConsoleTab: React.FC<Props> = ({
                         {visibleLogs.length === 0 ? (
                             <div style={{ color: '#64748b', fontStyle: 'italic' }}>
                                 {logs.length === 0
-                                    ? 'container@astro-cloud~ Waiting for console output… Click Start to boot your server.'
+                                    ? `${(window as any).SiteConfiguration?.consolePrefix || 'container@panel~'} Waiting for console output… Click Start to boot your server.`
                                     : 'No log lines match your filter.'}
                             </div>
                         ) : (

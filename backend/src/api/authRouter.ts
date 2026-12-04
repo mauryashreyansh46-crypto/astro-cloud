@@ -4,7 +4,18 @@ import { Request, Response, Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config/index';
 import { db } from '../database/connection';
-import { ensureCsrfCookie, formatApiError, getCookieOptions, sha256Hex } from '../middleware/auth';
+import {
+    clearAllCookieVariants,
+    clearCookieJarVariant,
+    ensureCsrfCookie,
+    formatApiError,
+    getAllCookieValues,
+    getClientIp,
+    getCookieOptions,
+    isHttpsRequest,
+    parseSqlTimestampMs,
+    sha256Hex,
+} from '../middleware/auth';
 import { logActivity } from '../services/activityService';
 import { safeEqual } from '../utils/crypto';
 import { verifyTotpCode } from '../utils/totp';
@@ -16,6 +27,11 @@ const authLimiter = rateLimit({
     max: 30,
     standardHeaders: true,
     legacyHeaders: false,
+    validate: { trustProxy: false, xForwardedForHeader: false, default: false },
+    keyGenerator: (req) => {
+        const cfIp = String(req.headers['cf-connecting-ip'] || '').split(',')[0].trim();
+        return cfIp || getClientIp(req);
+    },
     handler: (_req, res) => {
         res.status(429).json(
             formatApiError(429, 'TooManyRequestsHttpException', 'Too many authentication attempts. Please wait a minute.')
@@ -47,6 +63,13 @@ async function createSessionForUser(req: Request, res: Response, userId: number)
             expiresSql,
         ]
     );
+    const https = isHttpsRequest(req);
+    const crossSiteIframe = config.allowIframeEmbed && https;
+    // Clear any stale legacy v3 cookie sitting in the opposite Partitioned/unpartitioned jar
+    if (https) {
+        clearCookieJarVariant(res, config.sessionCookieName, true, !crossSiteIframe, true);
+    }
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.cookie(config.sessionCookieName, sid, getCookieOptions(req, true, config.sessionTtlHours * 3600 * 1000));
 }
 
@@ -74,8 +97,28 @@ async function getAuthSettings() {
 }
 
 router.get('/sanctum/csrf-cookie', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     ensureCsrfCookie(req, res, true);
     res.status(204).end();
+});
+
+router.get('/auth/me', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Vary', 'Cookie');
+    if (!req.user) {
+        res.json({ authenticated: false, user: null });
+        return;
+    }
+    res.json({
+        authenticated: true,
+        user: {
+            uuid: req.user.uuid,
+            username: req.user.username,
+            email: req.user.email,
+            root_admin: Boolean(req.user.root_admin),
+            super_admin: Boolean(req.user.super_admin),
+        },
+    });
 });
 
 router.get('/auth/status', async (_req: Request, res: Response) => {
@@ -377,10 +420,8 @@ router.post('/auth/password/reset', authLimiter, async (req: Request, res: Respo
         return;
     }
     if (resetRow.created_at) {
-        const createdStr = resetRow.created_at.includes('T')
-            ? resetRow.created_at
-            : resetRow.created_at.replace(' ', 'T') + 'Z';
-        if (Date.now() - new Date(createdStr).getTime() > 60 * 60 * 1000) {
+        const createdMs = parseSqlTimestampMs(resetRow.created_at);
+        if (createdMs > 0 && Date.now() - createdMs > 60 * 60 * 1000) {
             await db.execute('DELETE FROM password_resets WHERE id = ?', [resetRow.id]);
             res.status(400).json(formatApiError(400, 'ExpiredTokenException', 'This password reset token has expired (1h limit).'));
             return;
@@ -407,11 +448,13 @@ router.post('/auth/password/reset', authLimiter, async (req: Request, res: Respo
 });
 
 router.post('/auth/logout', async (req: Request, res: Response) => {
-    const sid = req.cookies?.[config.sessionCookieName];
-    if (sid) {
-        await db.execute('DELETE FROM sessions WHERE id = ?', [sid]);
+    const sids = getAllCookieValues(req, config.sessionCookieName);
+    for (const sid of sids) {
+        await db.execute('DELETE FROM sessions WHERE id = ?', [sid]).catch(() => {});
     }
-    res.clearCookie(config.sessionCookieName, getCookieOptions(req, true));
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    clearAllCookieVariants(req, res, config.sessionCookieName, true);
+    clearAllCookieVariants(req, res, 'XSRF-TOKEN', false);
     res.status(204).end();
 });
 

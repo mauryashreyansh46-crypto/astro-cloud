@@ -197,7 +197,7 @@ const ShellApp: React.FC = () => {
     const breadcrumb = activeServerId
         ? knownServers.find((s) => s.identifier === activeServerId)?.name || `Server ${activeServerId}`
         : isAdminRoute
-        ? 'Admin Control Plane'
+        ? 'Admin Panel'
         : isAccountRoute
         ? 'Account & Security'
         : 'Server Fleet';
@@ -259,7 +259,7 @@ const ShellApp: React.FC = () => {
                                 }}
                             >
                                 <Shield size={16} />
-                                <span>Admin Plane</span>
+                                <span>Admin Panel</span>
                             </button>
                         )}
 

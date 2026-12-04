@@ -107,17 +107,31 @@ router.get('/locales/locale.json', (req: Request, res: Response) => {
     res.json(response);
 });
 
+function getBundleVersion(): string {
+    try {
+        const jsStat = fs.statSync(path.join(config.paths.frontendPublicDir, 'astro', 'astro-cloud.js'));
+        return `${config.appVersion}-${Math.floor(jsStat.mtimeMs / 1000)}`;
+    } catch {
+        return config.appVersion;
+    }
+}
+
 async function renderSpa(req: Request, res: Response) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Vary', 'Cookie');
+
     const csrfToken = ensureCsrfCookie(req, res);
     const isAuthRoute = req.path.startsWith('/auth');
 
     if (!req.user && !isAuthRoute) {
-        res.redirect('/auth/login');
+        res.redirect(302, '/auth/login');
         return;
     }
 
     if (req.user && isAuthRoute && req.path !== '/auth/logout') {
-        res.redirect('/');
+        res.redirect(302, '/');
         return;
     }
 
@@ -158,7 +172,6 @@ async function renderSpa(req: Request, res: Response) {
         },
     };
 
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.render('wrapper', {
         appName: siteSettings.name,
         csrfToken,
@@ -167,6 +180,7 @@ async function renderSpa(req: Request, res: Response) {
         safeJson: safeJsonForHtml,
         isAuthRoute,
         mainBundleSrc: '/astro/astro-cloud.js',
+        assetVersion: getBundleVersion(),
     });
 }
 

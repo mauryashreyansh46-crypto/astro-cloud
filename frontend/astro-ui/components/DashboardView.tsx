@@ -335,7 +335,7 @@ export const DashboardView: React.FC<Props> = ({
                     <p className="ac-muted" style={{ fontSize: 13, maxWidth: 380, margin: '0 auto 18px' }}>
                         {servers.length === 0
                             ? isAdmin
-                                ? 'Create your first Paper, Purpur, Fabric, or Velocity server from the Admin Control Plane.'
+                                ? 'Create your first Paper, Purpur, Fabric, or Velocity server from the Admin Panel.'
                                 : 'Ask an administrator to deploy or share a Minecraft server with your account.'
                             : 'Try clearing the search query or switching status tabs.'}
                     </p>

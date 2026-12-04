@@ -57,7 +57,7 @@ export const CommandPalette: React.FC<Props> = ({
             list.push({
                 id: 'nav-admin',
                 group: 'Navigation',
-                label: 'Admin Control Plane',
+                label: 'Admin Panel',
                 hint: '/admin',
                 icon: <Shield size={15} />,
                 run: () => onNavigate('/admin'),

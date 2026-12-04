@@ -480,7 +480,7 @@ export const AccountView: React.FC<Props> = ({ user }) => {
                             <input className="ac-input" required value={sshName} onChange={(e) => setSshName(e.target.value)} placeholder="Laptop Ed25519" />
                         </div>
                         <div>
-                            <label className="ac-label">Public Key (`ssh-ed25519 ...` or `ssh-rsa ...`)</label>
+                            <label className="ac-label">Public Key (ssh-ed25519 or ssh-rsa)</label>
                             <textarea className="ac-textarea ac-mono" required rows={4} value={sshPub} onChange={(e) => setSshPub(e.target.value)} placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA..." />
                         </div>
                         <button type="submit" className="ac-btn ac-btn-primary ac-btn-sm" disabled={sshBusy} style={{ alignSelf: 'flex-start' }}>

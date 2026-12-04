@@ -525,7 +525,8 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
 
         clearOrphanMinecraftOnPort(port, uuid);
         setState(uuid, 'starting');
-        emitEvent(uuid, 'console output', `container@astro-cloud~ Preparing server on remote node (port ${port})...`);
+        const cp = process.env.CONSOLE_PREFIX || 'container@panel~';
+        emitEvent(uuid, 'console output', `${cp} Preparing server on remote node (port ${port})...`);
 
         // Ensure EULA accepted & unique server port written
         const eulaPath = path.join(dir, 'eula.txt');
@@ -558,6 +559,43 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             (l) => emitEvent(uuid, 'console output', l),
             true // CRITICAL: skipDbUpdate = true on remote agent!
         );
+
+        // Auto-boot any saved Cloudflare Zero Trust tunnel for this remote server
+        try {
+            const cfFile = path.join(dir, '.astro-cf-tunnel.json');
+            if (fs.existsSync(cfFile)) {
+                const savedCf = JSON.parse(fs.readFileSync(cfFile, 'utf8'));
+                if (savedCf?.token) {
+                    void startServerCfTunnel(uuid, String(savedCf.token), String(savedCf.hostname || ''), true)
+                        .then((r) => {
+                            if (r.active && r.hostname) {
+                                emitEvent(uuid, 'console output', `[Cloudflare] Tunnel active: ${r.hostname}`);
+                            }
+                        })
+                        .catch(() => {});
+                }
+            }
+        } catch {}
+
+        // If Cracked / Offline mode is enabled, also auto-start direct Bore.pub TCP tunnel (Cracked + Premium direct IP!)
+        const isOnlineMode = readServerOnlineMode(dir);
+        if (!isOnlineMode) {
+            const mkStat = getMinekubeStatus(uuid, dir, sw);
+            if (mkStat.customName) {
+                emitEvent(
+                    uuid,
+                    'console output',
+                    `[Connect] Cracked mode active! Premium: ${mkStat.customName}.play.minekube.net | Cracked Minekube: join cracked.minekube.net -> /browser join ${mkStat.customName}`
+                );
+            }
+            void startCrackedBoreTunnel(uuid, port)
+                .then((b) => {
+                    if (b.endpoint) {
+                        emitEvent(uuid, 'console output', `[Direct IP] Cracked + Premium 1-click IP ready: ${b.endpoint}`);
+                    }
+                })
+                .catch(() => {});
+        }
 
         let javaBin = 'java';
         try {
@@ -596,7 +634,7 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
         const spawnCmd = useRunSh ? 'bash' : javaBin;
         const spawnArgs = useRunSh ? ['run.sh', 'nogui'] : javaArgs;
 
-        emitEvent(uuid, 'console output', `container@astro-cloud~ ${path.basename(spawnCmd)} -Xms${xmsMb}M -Xmx${xmxMb}M ...`);
+        emitEvent(uuid, 'console output', `${process.env.CONSOLE_PREFIX || 'container@panel~'} ${path.basename(spawnCmd)} -Xms${xmsMb}M -Xmx${xmxMb}M ...`);
 
         const child = spawn(spawnCmd, spawnArgs, {
             cwd: dir,
@@ -625,8 +663,9 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             for (const rawLine of text.split(/\r?\n/)) {
                 if (!rawLine) continue;
                 emitEvent(uuid, 'console output', rawLine);
+                const plain = rawLine.replace(/\u001b\[[0-9;]*m/g, '');
+                void ingestMinekubeLogLine(uuid, plain, true);
                 if (m.state === 'starting') {
-                    const plain = rawLine.replace(/\u001b\[[0-9;]*m/g, '');
                     if (
                         /\bDone \([^)]+\)! For help/i.test(plain) ||
                         /Listening on \//i.test(plain) ||
@@ -661,8 +700,9 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             m.startedAt = 0;
             fs.rmSync(getPidFilePath(uuid), { force: true });
             const wasManual = m.manualStop;
+            stopCrackedBoreTunnel(uuid);
             setState(uuid, 'offline');
-            emitEvent(uuid, 'console output', `container@astro-cloud~ Server stopped (code=${code ?? 'null'}, signal=${sig ?? 'none'}).`);
+            emitEvent(uuid, 'console output', `${process.env.CONSOLE_PREFIX || 'container@panel~'} Server stopped (code=${code ?? 'null'}, signal=${sig ?? 'none'}).`);
             flushLogBatch(m);
 
             // Auto-restart on unexpected crash (up to 3 times within 90s)
@@ -947,23 +987,26 @@ app.get('/agent/servers/:uuid/plugins', (req: Request, res: Response) => {
     res.json({ folder, items });
 });
 
-app.post('/agent/servers/:uuid/plugins', async (req: Request, res: Response) => {
+const handleRemotePluginInstall = async (req: Request, res: Response) => {
     const uuid = sanitizeUuid(req.params.uuid);
     const dir = getServerDir(uuid);
-    const { projectId, software, mcVersion } = req.body || {};
+    const { projectId, software, mcVersion, versionId } = req.body || {};
     try {
         const out = await installModrinthProject(
             String(projectId),
             dir,
             String(software || 'paper'),
-            mcVersion ? String(mcVersion) : undefined
+            mcVersion ? String(mcVersion) : undefined,
+            versionId ? String(versionId) : undefined
         );
         invalidateDiskCache(uuid);
         res.json({ ok: true, ...out, version: out.versionNumber });
     } catch (err) {
         res.status(500).json({ error: (err as Error).message });
     }
-});
+};
+app.post('/agent/servers/:uuid/plugins', handleRemotePluginInstall);
+app.post('/agent/servers/:uuid/plugins/install', handleRemotePluginInstall);
 
 app.delete('/agent/servers/:uuid/plugins/:filename', (req: Request, res: Response) => {
     const uuid = sanitizeUuid(req.params.uuid);
@@ -1016,12 +1059,18 @@ app.post('/agent/servers/:uuid/minekube/token', (req: Request, res: Response) =>
     const uuid = sanitizeUuid(req.params.uuid);
     const dir = getServerDir(uuid);
     try {
+        const hasTokenField = req.body?.token !== undefined;
         const token = String(req.body?.token ?? '');
+        const clearToken = Boolean(req.body?.clearToken);
+        const shouldWriteToken = clearToken || (hasTokenField && token.trim().length > 0);
         const customEndpoint = req.body?.customEndpoint ? String(req.body.customEndpoint) : undefined;
-        const result = saveMinekubeToken(dir, token);
+        let result: { hasToken?: boolean } = {};
+        if (shouldWriteToken) {
+            result = saveMinekubeToken(dir, clearToken ? '' : token);
+        }
         const onlineMode = readServerOnlineMode(dir);
         const diagnostics = syncMinekubeOfflineMode(dir, onlineMode, customEndpoint);
-        res.json({ ok: true, ...result, diagnostics });
+        res.json({ ok: true, hasToken: result.hasToken ?? diagnostics.hasToken, diagnostics });
     } catch (err) {
         res.status(400).json({ error: (err as Error).message });
     }
@@ -1064,6 +1113,13 @@ app.post('/agent/servers/:uuid/minekube/cf-tunnel', async (req: Request, res: Re
     const token = String(req.body?.token || '');
     const hostname = String(req.body?.hostname || '');
     try {
+        const dir = getServerDir(uuid);
+        const cfFile = path.join(dir, '.astro-cf-tunnel.json');
+        if (token) {
+            fs.writeFileSync(cfFile, JSON.stringify({ token, hostname }), { mode: 0o600 });
+        } else {
+            fs.rmSync(cfFile, { force: true });
+        }
         const out = await startServerCfTunnel(uuid, token, hostname, true);
         res.json({ ok: true, ...out });
     } catch (err) {
@@ -1072,7 +1128,9 @@ app.post('/agent/servers/:uuid/minekube/cf-tunnel', async (req: Request, res: Re
 });
 
 app.delete('/agent/servers/:uuid/minekube/cf-tunnel', async (req: Request, res: Response) => {
-    await stopServerCfTunnel(sanitizeUuid(req.params.uuid), true);
+    const uuid = sanitizeUuid(req.params.uuid);
+    fs.rmSync(path.join(getServerDir(uuid), '.astro-cf-tunnel.json'), { force: true });
+    await stopServerCfTunnel(uuid, true);
     res.status(204).end();
 });
 

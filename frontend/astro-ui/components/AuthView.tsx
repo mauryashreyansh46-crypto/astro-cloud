@@ -86,6 +86,27 @@ export const AuthView: React.FC<Props> = ({
             .catch(() => {});
     }, []);
 
+    const verifySessionAndNavigate = async (target: string) => {
+        try {
+            const me = await fetch(`/auth/me?_=${Date.now()}`, {
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { Accept: 'application/json' },
+            }).then((r) => (r.ok ? r.json() : null));
+            if (me && me.authenticated === false) {
+                setError(
+                    'Login succeeded, but your browser did not persist the session cookie. ' +
+                        'Clear site cookies for this domain (or open the panel directly outside any iframe) and try signing in again.'
+                );
+                return;
+            }
+        } catch {
+            // Fall through and attempt navigation if /auth/me check failed due to transient network error
+        }
+        const safeTarget = target && target.startsWith('/') ? target : '/';
+        window.location.replace(safeTarget);
+    };
+
     const handleLogin = async (e: React.FormEvent) => {
         e.preventDefault();
         setError(null);
@@ -101,7 +122,7 @@ export const AuthView: React.FC<Props> = ({
                 setMode('checkpoint');
                 return;
             }
-            window.location.href = res?.data?.intended || '/';
+            await verifySessionAndNavigate(res?.data?.intended || '/');
         } catch (err: any) {
             setError(err?.message || 'Sign in failed.');
         } finally {
@@ -121,7 +142,7 @@ export const AuthView: React.FC<Props> = ({
                     ...(useRecovery ? { recovery_token: recoveryToken.trim() } : { authentication_code: totpCode.trim() }),
                 }),
             });
-            window.location.href = res?.data?.intended || '/';
+            await verifySessionAndNavigate(res?.data?.intended || '/');
         } catch (err: any) {
             setError(err?.message || 'Verification failed.');
         } finally {
@@ -151,7 +172,7 @@ export const AuthView: React.FC<Props> = ({
                 return;
             }
             if (res?.data?.complete) {
-                window.location.href = res?.data?.intended || '/';
+                await verifySessionAndNavigate(res?.data?.intended || '/');
                 return;
             }
             setNotice('Account created successfully! Sign in below.');

@@ -73,7 +73,14 @@ export const PlayersTab: React.FC<{ serverId: string }> = ({ serverId }) => {
         try {
             await apiRequest(`/api/client/servers/${serverId}/players/action`, {
                 method: 'POST',
-                body: JSON.stringify({ action, player: clean, reason: extra || reason || undefined }),
+                body: JSON.stringify({
+                    action,
+                    player: clean,
+                    reason: extra || reason || undefined,
+                    ...(action === 'gamemode' && extra ? { gamemode: extra } : {}),
+                    ...(action === 'tp' && extra ? { target: extra } : {}),
+                    ...(action === 'msg' && (extra || reason) ? { message: extra || reason } : {}),
+                }),
             });
             toast.success(`Executed ${action} on ${clean}`);
             setTimeout(() => void load(), 800);

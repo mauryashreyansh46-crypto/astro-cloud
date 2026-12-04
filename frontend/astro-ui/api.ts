@@ -1,6 +1,19 @@
 function getCookie(name: string): string {
-    const m = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
-    return m ? decodeURIComponent(m[1]) : '';
+    const parts = document.cookie ? document.cookie.split(';') : [];
+    const prefix = `${name}=`;
+    let found = '';
+    for (const part of parts) {
+        const t = part.trim();
+        if (t.startsWith(prefix)) {
+            const raw = t.slice(prefix.length);
+            try {
+                found = decodeURIComponent(raw);
+            } catch {
+                found = raw;
+            }
+        }
+    }
+    return found;
 }
 
 export class ApiError extends Error {

@@ -26,13 +26,13 @@
         <script>
             window.SiteConfiguration = <%- safeJson(siteConfiguration) %>;
         </script>
-        <link rel="stylesheet" href="/astro/astro-cloud.css?v=4.0.0">
+        <link rel="stylesheet" href="/astro/astro-cloud.css?v=<%= encodeURIComponent(assetVersion || '4.0.1') %>">
         <style>
             html, body, #app { background: #070c0e; min-height: 100vh; margin: 0; color: #e6f4f1; }
         </style>
     </head>
     <body class="bg-neutral-900">
         <div id="app"></div>
-        <script src="<%= mainBundleSrc %>?v=4.0.0" crossorigin="anonymous"></script>
+        <script src="<%= mainBundleSrc %>?v=<%= encodeURIComponent(assetVersion || '4.0.1') %>" crossorigin="anonymous"></script>
     </body>
 </html>

@@ -99,11 +99,64 @@ export function getRequestHost(req: Request, fallbackPort = config.port): string
     return `localhost:${fallbackPort}`;
 }
 
+/**
+ * Safely converts a SQLite string timestamp ("YYYY-MM-DD HH:MM:SS"), ISO string,
+ * or MySQL `Date` object into UTC epoch milliseconds (returns 0 if invalid).
+ */
+export function parseSqlTimestampMs(val: unknown): number {
+    if (!val) return 0;
+    if (val instanceof Date) {
+        const ms = val.getTime();
+        return Number.isNaN(ms) ? 0 : ms;
+    }
+    if (typeof val === 'number') {
+        return Number.isFinite(val) ? val : 0;
+    }
+    const s = String(val).trim();
+    if (!s) return 0;
+    const normalized = s.includes('T') ? s : s.replace(' ', 'T') + (s.endsWith('Z') ? '' : 'Z');
+    const ms = new Date(normalized).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Extracts ALL occurrences of a cookie name from the raw `Cookie:` header.
+ * Critical for upgrades from v3 (`Partitioned` cookies) to v4 (unpartitioned cookies):
+ * Chrome sends both `name=old_dead; name=new_valid`, while `cookie-parser` only keeps the first!
+ */
+export function getAllCookieValues(req: Request, name: string): string[] {
+    const out: string[] = [];
+    const raw = req.headers.cookie;
+    if (typeof raw === 'string' && raw.length > 0) {
+        const prefix = `${name}=`;
+        for (const part of raw.split(';')) {
+            const trimmed = part.trim();
+            if (!trimmed.startsWith(prefix)) continue;
+            const valRaw = trimmed.slice(prefix.length).trim();
+            if (!valRaw) continue;
+            try {
+                const decoded = decodeURIComponent(valRaw.replace(/^"|"$/g, ''));
+                if (decoded && !out.includes(decoded)) out.push(decoded);
+            } catch {
+                const plain = valRaw.replace(/^"|"$/g, '');
+                if (plain && !out.includes(plain)) out.push(plain);
+            }
+        }
+    }
+    const parsed = req.cookies?.[name];
+    if (typeof parsed === 'string' && parsed && !out.includes(parsed)) {
+        out.push(parsed);
+    }
+    return out;
+}
+
 export function isHttpsRequest(req: Request): boolean {
     if (req.secure) return true;
     const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
     if (xfProto.split(',').some((p) => p.trim() === 'https')) return true;
     if (String(req.headers['x-forwarded-ssl'] || '').toLowerCase() === 'on') return true;
+    const cfVisitor = String(req.headers['cf-visitor'] || '').toLowerCase();
+    if (cfVisitor.includes('"https"')) return true;
     const origin = String(req.headers.origin || '').toLowerCase();
     const referer = String(req.headers.referer || '').toLowerCase();
     if (origin.startsWith('https://') || referer.startsWith('https://')) return true;
@@ -127,13 +180,50 @@ export function getCookieOptions(req: Request, httpOnly: boolean, maxAge?: numbe
     };
 }
 
+/**
+ * Expires a cookie in the legacy v3 `Partitioned` jar (and/or unpartitioned jar)
+ * so Chrome CHIPS never keeps a dead duplicate session/CSRF cookie shadowing a fresh login.
+ */
+export function clearCookieJarVariant(res: Response, name: string, httpOnly: boolean, partitioned: boolean, secure: boolean): void {
+    const parts = [
+        `${name}=`,
+        'Path=/',
+        'Max-Age=0',
+        'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    ];
+    if (httpOnly) parts.push('HttpOnly');
+    if (partitioned) {
+        parts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+        if (secure) parts.push('Secure');
+        parts.push('SameSite=Lax');
+    }
+    res.append('Set-Cookie', parts.join('; '));
+}
+
+export function clearAllCookieVariants(req: Request, res: Response, name: string, httpOnly: boolean): void {
+    const https = isHttpsRequest(req);
+    clearCookieJarVariant(res, name, httpOnly, false, https);
+    if (https) {
+        clearCookieJarVariant(res, name, httpOnly, true, true);
+    }
+}
+
 export function ensureCsrfCookie(req: Request, res: Response, forceSet = false): string {
-    let token = req.cookies?.['XSRF-TOKEN'];
-    if (!token || typeof token !== 'string' || token.length < 16) {
+    const allTokens = getAllCookieValues(req, 'XSRF-TOKEN');
+    // Prefer the most recent valid token if duplicate cookies exist (e.g. legacy Partitioned v3 + new v4)
+    let token = allTokens.length > 0 ? allTokens[allTokens.length - 1] : '';
+    const hasDuplicates = allTokens.length > 1;
+    if (!token || token.length < 16) {
         token = crypto.randomBytes(24).toString('hex');
         forceSet = true;
     }
-    if (forceSet) {
+    if (forceSet || hasDuplicates) {
+        const https = isHttpsRequest(req);
+        const crossSiteIframe = config.allowIframeEmbed && https;
+        if (https) {
+            clearCookieJarVariant(res, 'XSRF-TOKEN', false, !crossSiteIframe, true);
+        }
         res.cookie('XSRF-TOKEN', token, getCookieOptions(req, false));
     }
     return token;
@@ -155,7 +245,7 @@ function shouldRecordActivityWrite(key: string): boolean {
     return true;
 }
 
-export async function attachSessionUser(req: Request, _res: Response, next: NextFunction): Promise<void> {
+export async function attachSessionUser(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
         // 1. Check Bearer API Key first (Client ptlc_ or Application ptla_)
         const authHeader = req.headers.authorization;
@@ -198,28 +288,32 @@ export async function attachSessionUser(req: Request, _res: Response, next: Next
             }
         }
 
-        // 2. Check session cookie
-        const sid = req.cookies?.[config.sessionCookieName];
-        if (sid && typeof sid === 'string') {
-            const session = await db.queryOne<{ id: string; user_id: number; expires_at: string }>(
-                'SELECT id, user_id, expires_at FROM sessions WHERE id = ?',
-                [sid]
-            );
-            const expStr = session?.expires_at
-                ? session.expires_at.includes('T')
-                    ? session.expires_at
-                    : session.expires_at.replace(' ', 'T') + 'Z'
-                : '';
-            if (session && new Date(expStr).getTime() > Date.now()) {
-                const user = await db.queryOne<AuthUser>('SELECT * FROM users WHERE id = ?', [session.user_id]);
-                if (user && (user.root_admin || !user.account_status || user.account_status === 'approved')) {
-                    req.user = user;
-                    req.sessionId = sid;
-                    if (shouldRecordActivityWrite(`sess:${sid}`)) {
-                        await db.execute('UPDATE sessions SET last_activity = ? WHERE id = ?', [
-                            Math.floor(Date.now() / 1000),
-                            sid,
-                        ]);
+        // 2. Check ALL session cookie values (handles legacy v3 Partitioned + v4 unpartitioned duplicates in Chrome CHIPS!)
+        const sids = getAllCookieValues(req, config.sessionCookieName);
+        if (sids.length > 0) {
+            // Check newest/last cookie first, then fall back to earlier ones
+            for (const sid of [...sids].reverse()) {
+                const session = await db.queryOne<{ id: string; user_id: number; expires_at: string | Date }>(
+                    'SELECT id, user_id, expires_at FROM sessions WHERE id = ?',
+                    [sid]
+                );
+                if (session && parseSqlTimestampMs(session.expires_at) > Date.now()) {
+                    const user = await db.queryOne<AuthUser>('SELECT * FROM users WHERE id = ?', [session.user_id]);
+                    if (user && (user.root_admin || !user.account_status || user.account_status === 'approved')) {
+                        req.user = user;
+                        req.sessionId = sid;
+                        // Self-heal duplicate legacy Partitioned cookies automatically on first hit
+                        if (sids.length > 1 && isHttpsRequest(req)) {
+                            const crossSiteIframe = config.allowIframeEmbed;
+                            clearCookieJarVariant(res, config.sessionCookieName, true, !crossSiteIframe, true);
+                        }
+                        if (shouldRecordActivityWrite(`sess:${sid}`)) {
+                            await db.execute('UPDATE sessions SET last_activity = ? WHERE id = ?', [
+                                Math.floor(Date.now() / 1000),
+                                sid,
+                            ]);
+                        }
+                        break;
                     }
                 }
             }
@@ -247,14 +341,14 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
         return;
     }
 
-    const cookieToken = req.cookies?.['XSRF-TOKEN'];
+    const cookieTokens = getAllCookieValues(req, 'XSRF-TOKEN');
     const headerToken =
         (req.headers['x-xsrf-token'] as string) ||
         (req.headers['x-csrf-token'] as string) ||
         (req.body?._token as string);
 
-    if (!cookieToken || !headerToken) {
-        const msg = !cookieToken
+    if (cookieTokens.length === 0 || !headerToken) {
+        const msg = cookieTokens.length === 0
             ? 'Session/CSRF cookie was not sent by your browser. Reload the page or open the app URL in a new tab if cookies are blocked in the iframe.'
             : 'CSRF token mismatch. Please refresh the page and try again.';
         res.status(419).json(formatApiError(419, 'TokenMismatchException', msg));
@@ -263,7 +357,8 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
 
     try {
         const decoded = decodeURIComponent(headerToken);
-        if (!safeEqual(cookieToken, decoded)) {
+        const matched = cookieTokens.some((ct) => safeEqual(ct, decoded));
+        if (!matched) {
             res.status(419).json(formatApiError(419, 'TokenMismatchException', 'CSRF token mismatch.'));
             return;
         }

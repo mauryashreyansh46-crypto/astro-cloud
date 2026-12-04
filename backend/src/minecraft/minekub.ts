@@ -33,6 +33,8 @@ export interface MinekubeStatus {
     hasToken: boolean;
     allowOfflineModePlayers: boolean;
     platform: string;
+    configYaml?: string | null;
+    authPluginsDetected?: string[];
     diagnostics: MinekubeDiagnostics;
 }
 
@@ -228,7 +230,27 @@ export function syncMinekubeOfflineMode(
             let vRaw = fs.readFileSync(velocityToml, 'utf8');
             if (/^online-mode\s*=/m.test(vRaw)) {
                 vRaw = vRaw.replace(/^online-mode\s*=\s*(true|false)/m, `online-mode = ${onlineMode}`);
-                fs.writeFileSync(velocityToml, vRaw);
+            }
+            if (/^force-key-authentication\s*=/m.test(vRaw)) {
+                vRaw = vRaw.replace(/^force-key-authentication\s*=\s*(true|false)/m, 'force-key-authentication = false');
+            }
+            fs.writeFileSync(velocityToml, vRaw);
+        } catch {
+            // ignore
+        }
+    }
+
+    // BungeeCord / Waterfall root config.yml (only touch if Bungee-specific keys exist)
+    const bungeeCfg = path.join(serverDir, 'config.yml');
+    if (fs.existsSync(bungeeCfg)) {
+        try {
+            let bRaw = fs.readFileSync(bungeeCfg, 'utf8');
+            if (/^online_mode\s*:/m.test(bRaw) && /^listeners\s*:/m.test(bRaw)) {
+                bRaw = bRaw.replace(/^online_mode\s*:\s*(true|false)/m, `online_mode: ${onlineMode}`);
+                if (/^enforce_secure_profile\s*:/m.test(bRaw)) {
+                    bRaw = bRaw.replace(/^enforce_secure_profile\s*:\s*(true|false)/m, 'enforce_secure_profile: false');
+                }
+                fs.writeFileSync(bungeeCfg, bRaw);
             }
         } catch {
             // ignore
@@ -240,15 +262,21 @@ export function syncMinekubeOfflineMode(
 
 /**
  * Saves a user's Minekube Connect endpoint token to `plugins/connect/token.json`
- * (official minekube/connect-java token file — supports either raw token string or JSON payload).
+ * (official minekube/connect-java token file — supports raw token string, `CONNECT_TOKEN=...`,
+ * or JSON payload downloaded from https://app.minekube.com).
  */
 export function saveMinekubeToken(serverDir: string, rawTokenInput: string): { hasToken: boolean } {
     const cfgDir = path.join(serverDir, 'plugins', 'connect');
     const tokenPath = path.join(cfgDir, 'token.json');
-    const trimmed = String(rawTokenInput || '').trim();
+    let trimmed = String(rawTokenInput || '').trim();
     if (!trimmed) {
         if (fs.existsSync(tokenPath)) fs.rmSync(tokenPath, { force: true });
         return { hasToken: false };
+    }
+    // Support pasting `CONNECT_TOKEN=T-xxxx` or `export CONNECT_TOKEN="T-xxxx"`
+    const envMatch = trimmed.match(/^(?:export\s+)?CONNECT_TOKEN\s*=\s*(.+)$/i);
+    if (envMatch) {
+        trimmed = envMatch[1].trim();
     }
     fs.mkdirSync(cfgDir, { recursive: true });
     let payload: string;
@@ -258,10 +286,13 @@ export function saveMinekubeToken(serverDir: string, rawTokenInput: string): { h
         if (!parsed || typeof parsed !== 'object') {
             throw new Error('Invalid token.json content.');
         }
+        if (typeof (parsed as any).token === 'string') {
+            (parsed as any).token = (parsed as any).token.trim().replace(/[\r\n]/g, '');
+        }
         payload = JSON.stringify(parsed);
     } else {
-        // Strip accidental quotes/newlines; Minekube expects exact token without trailing newline
-        const clean = trimmed.replace(/^["']|["']$/g, '').replace(/[\r\n]/g, '');
+        // Strip accidental quotes/newlines/spaces; Minekube expects exact token without trailing newline
+        const clean = trimmed.replace(/^["']|["']$/g, '').replace(/[\r\n\s]/g, '');
         if (clean.length < 8) {
             throw new Error('Minekube Connect token looks too short.');
         }
@@ -324,13 +355,38 @@ export function ingestMinekubeLogLine(serverUuid: string, rawLine: string, skipD
     return null;
 }
 
+const MINEKUBE_JAR_RE =
+    /^(?:connect(?:-(?:spigot|paper|velocity|bungee|bukkit|java|waterfall))?|minekube-connect)(?:[-_v.]\d[\w.-]*)?\.jar$/i;
+
 export function findMinekubeJar(serverDir: string): string | null {
     const pluginsDir = path.join(serverDir, 'plugins');
     if (!fs.existsSync(pluginsDir)) return null;
     try {
         const files = fs.readdirSync(pluginsDir);
-        const match = files.find((f) => /connect.*\.jar$/i.test(f) || /minekube.*\.jar$/i.test(f));
+        const match = files.find((f) => MINEKUBE_JAR_RE.test(f));
         return match || null;
+    } catch {
+        return null;
+    }
+}
+
+function detectAuthLoginPlugins(serverDir: string): string[] {
+    const pluginsDir = path.join(serverDir, 'plugins');
+    if (!fs.existsSync(pluginsDir)) return [];
+    try {
+        return fs
+            .readdirSync(pluginsDir)
+            .filter((f) => /\.jar$/i.test(f) && /(fastlogin|loginto|librelogin|nlogin|authme|jpremium|nexauth|openlogin)/i.test(f));
+    } catch {
+        return [];
+    }
+}
+
+function readSafeConfigYaml(serverDir: string): string | null {
+    const cfgPath = path.join(serverDir, 'plugins', 'connect', 'config.yml');
+    if (!fs.existsSync(cfgPath)) return null;
+    try {
+        return fs.readFileSync(cfgPath, 'utf8').slice(0, 4000);
     } catch {
         return null;
     }
@@ -380,6 +436,8 @@ export function getMinekubeStatus(
         hasToken: diagnostics.hasToken,
         allowOfflineModePlayers: diagnostics.allowOfflineModePlayers,
         platform: softwareType,
+        configYaml: readSafeConfigYaml(serverDir),
+        authPluginsDetected: detectAuthLoginPlugins(serverDir),
         diagnostics,
     };
 }
@@ -622,42 +680,72 @@ export async function installMinekubeConnect(
     const pluginsDir = path.join(serverDir, 'plugins');
     fs.mkdirSync(pluginsDir, { recursive: true });
 
-    const res = await fetch(`https://api.modrinth.com/v2/project/${MINEKUBE_MODRINTH_PROJECT}/version`, {
-        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-        signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) {
-        throw new Error(`Modrinth API returned HTTP ${res.status} while fetching Minekube Connect`);
-    }
-    const versions = (await res.json()) as Array<{
-        loaders?: string[];
-        files?: Array<{ url: string; filename: string; primary?: boolean }>;
-    }>;
-
     const sw = softwareType.toLowerCase();
-    const targetLoader = sw === 'velocity' ? 'velocity' : sw === 'bungeecord' ? 'bungeecord' : 'paper';
+    const ghAsset =
+        sw === 'velocity'
+            ? 'connect-velocity.jar'
+            : sw === 'bungeecord' || sw === 'waterfall'
+              ? 'connect-bungee.jar'
+              : 'connect-spigot.jar';
 
-    const matchedVer =
-        versions.find((v) => v.loaders?.some((l) => l.toLowerCase() === targetLoader)) ||
-        versions.find((v) =>
-            v.loaders?.some((l) => ['paper', 'spigot', 'purpur', 'folia', 'bukkit'].includes(l.toLowerCase()))
-        ) ||
-        versions[0];
+    let buffer: Buffer | null = null;
+    let destName = ghAsset;
 
-    const fileObj = matchedVer?.files?.find((f) => f.primary) || matchedVer?.files?.[0];
-    if (!fileObj?.url) {
-        throw new Error('Could not find a downloadable Minekube Connect jar from Modrinth.');
+    // 1. Prefer official latest GitHub release from minekube/connect-java (always newest e.g. v0.15.18+, full MC 1.13–26.3 support)
+    try {
+        const ghUrl = `https://github.com/minekube/connect-java/releases/latest/download/${ghAsset}`;
+        const dl = await safeFetchBuffer(ghUrl, {
+            maxBytes: 60 * 1024 * 1024,
+            timeoutMs: 45_000,
+            headers: { 'User-Agent': USER_AGENT },
+        });
+        if (dl.buffer.length > 50_000) {
+            buffer = dl.buffer;
+            destName = ghAsset;
+        }
+    } catch {
+        buffer = null;
     }
 
-    const { buffer } = await safeFetchBuffer(fileObj.url, {
-        maxBytes: 60 * 1024 * 1024,
-        timeoutMs: 60_000,
-        headers: { 'User-Agent': USER_AGENT },
-    });
+    // 2. Automatic Modrinth API fallback if GitHub is unreachable or rate-limited
+    if (!buffer) {
+        const res = await fetch(`https://api.modrinth.com/v2/project/${MINEKUBE_MODRINTH_PROJECT}/version`, {
+            headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+            signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) {
+            throw new Error(`Failed to fetch Minekube Connect from GitHub & Modrinth (HTTP ${res.status})`);
+        }
+        const versions = (await res.json()) as Array<{
+            loaders?: string[];
+            files?: Array<{ url: string; filename: string; primary?: boolean }>;
+        }>;
 
-    // Replace any older connect jar to avoid duplicate plugin loading errors
+        const targetLoader = sw === 'velocity' ? 'velocity' : sw === 'bungeecord' ? 'bungeecord' : 'paper';
+
+        const matchedVer =
+            versions.find((v) => v.loaders?.some((l) => l.toLowerCase() === targetLoader)) ||
+            versions.find((v) =>
+                v.loaders?.some((l) => ['paper', 'spigot', 'purpur', 'folia', 'bukkit'].includes(l.toLowerCase()))
+            ) ||
+            versions[0];
+
+        const fileObj = matchedVer?.files?.find((f) => f.primary) || matchedVer?.files?.[0];
+        if (!fileObj?.url) {
+            throw new Error('Could not find a downloadable Minekube Connect jar from GitHub or Modrinth.');
+        }
+
+        const dl = await safeFetchBuffer(fileObj.url, {
+            maxBytes: 60 * 1024 * 1024,
+            timeoutMs: 60_000,
+            headers: { 'User-Agent': USER_AGENT },
+        });
+        buffer = dl.buffer;
+        destName = path.basename(fileObj.filename || ghAsset).replace(/[^a-zA-Z0-9._-]/g, '_');
+    }
+
+    // Replace any older official Minekube connect jar to avoid duplicate plugin loading errors
     const prevJar = findMinekubeJar(serverDir);
-    const destName = path.basename(fileObj.filename || 'minekube-connect.jar').replace(/[^a-zA-Z0-9._-]/g, '_');
     if (prevJar && prevJar !== destName) {
         fs.rmSync(path.join(pluginsDir, prevJar), { force: true });
     }

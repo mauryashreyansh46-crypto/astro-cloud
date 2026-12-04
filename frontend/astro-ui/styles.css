@@ -712,26 +712,25 @@ html.ac-perf-mode .ac-modal {
     background: rgba(255, 255, 255, 0.03);
 }
 
-/* Workspace Tabs */
+/* Workspace Tabs — wraps cleanly so every tab is visible with zero clipping! */
 .ac-tabs {
     display: flex;
-    gap: 4px;
-    overflow-x: auto;
-    padding: 5px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    padding: 6px;
     background: rgba(5, 10, 13, 0.68);
     border: 1px solid var(--ac-border);
     border-radius: var(--ac-radius-md);
-    scrollbar-width: none;
-}
-.ac-tabs::-webkit-scrollbar {
-    display: none;
+    max-width: 100%;
 }
 
 .ac-tab {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 7px 12px;
+    padding: 6px 11px;
+    font-size: 12.5px;
     border-radius: 8px;
     font-size: 12.5px;
     font-weight: 600;

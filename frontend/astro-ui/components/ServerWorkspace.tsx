@@ -97,6 +97,10 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
 
     const [onlineMode, setOnlineMode] = useState<boolean | null>(null);
     const [onlineModeBusy, setOnlineModeBusy] = useState(false);
+    const [restartNeeded, setRestartNeeded] = useState(false);
+    const [nodeOffline, setNodeOffline] = useState(false);
+    const [minekubeInfo, setMinekubeInfo] = useState<any>(null);
+    const [boreBusy, setBoreBusy] = useState(false);
 
     const wsRef = useRef<WebSocket | null>(null);
     const pendingLogsRef = useRef<string[]>([]);
@@ -130,7 +134,8 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
             apiRequest<any>(`/api/client/servers/${serverId}`),
             apiRequest<any>(`/api/client/servers/${serverId}/resources`),
             apiRequest<any>(`/api/client/servers/${serverId}/online-mode`),
-        ]).then(([srvRes, resRes, omRes]) => {
+            apiRequest<any>(`/api/client/servers/${serverId}/minekube`),
+        ]).then(([srvRes, resRes, omRes, mkRes]) => {
             if (cancelled) return;
             if (srvRes.status === 'rejected') {
                 setError(srvRes.reason?.message || 'Unable to load server.');
@@ -149,8 +154,18 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
                 setUptimeMs(Number(r.uptime || 0));
                 if (r.tps !== undefined) setTps(Number(r.tps));
             }
-            if (omRes.status === 'fulfilled' && typeof omRes.value?.onlineMode === 'boolean') {
-                setOnlineMode(omRes.value.onlineMode);
+            if (omRes.status === 'fulfilled') {
+                if (typeof omRes.value?.onlineMode === 'boolean') {
+                    setOnlineMode(omRes.value.onlineMode);
+                } else {
+                    setOnlineMode(null);
+                }
+                if (omRes.value?.nodeOffline) setNodeOffline(true);
+            }
+            if (mkRes.status === 'fulfilled' && mkRes.value) {
+                setMinekubeInfo(mkRes.value);
+                if (mkRes.value.nodeOffline) setNodeOffline(true);
+                else setNodeOffline(false);
             }
             setLoading(false);
         });
@@ -200,9 +215,38 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
                             ws.send(JSON.stringify({ event: 'send logs', args: [null] }));
                             ws.send(JSON.stringify({ event: 'send stats', args: [null] }));
                         } else if (event === 'console output' || event === 'install output' || event === 'daemon message') {
-                            if (typeof arg === 'string') enqueueLog(arg);
+                            if (typeof arg === 'string') {
+                                enqueueLog(arg);
+                                const mkHit = arg.match(/([a-z0-9][a-z0-9-]*\.play\.minekube\.net)/i);
+                                const boreHit = arg.match(/(bore\.pub:\d+)/i);
+                                if (mkHit) {
+                                    const ep = mkHit[1].toLowerCase();
+                                    setMinekubeInfo((prev: any) => ({ ...(prev || {}), endpoint: ep, installed: true, enabled: true }));
+                                    setServer((prev: any) => (prev ? { ...prev, minekub_endpoint: ep, minekub_enabled: true } : prev));
+                                }
+                                if (boreHit) {
+                                    const bep = boreHit[1].toLowerCase();
+                                    setMinekubeInfo((prev: any) => ({ ...(prev || {}), boreEndpoint: bep, boreActive: true }));
+                                }
+                            }
                         } else if (event === 'status') {
-                            if (typeof arg === 'string') setState(arg);
+                            if (typeof arg === 'string') {
+                                setState(arg);
+                                if (arg === 'running') {
+                                    setRestartNeeded(false);
+                                    void apiRequest<any>(`/api/client/servers/${serverId}/minekube`)
+                                        .then((mk) => {
+                                            if (!mk) return;
+                                            setMinekubeInfo(mk);
+                                            if (mk.endpoint) {
+                                                setServer((prev: any) => (prev ? { ...prev, minekub_endpoint: mk.endpoint } : prev));
+                                            }
+                                        })
+                                        .catch(() => {});
+                                } else if (arg === 'offline') {
+                                    setMinekubeInfo((prev: any) => (prev ? { ...prev, boreEndpoint: null, boreActive: false } : prev));
+                                }
+                            }
                         } else if (event === 'stats') {
                             const s = typeof arg === 'string' ? JSON.parse(arg) : arg;
                             if (!s) return;
@@ -291,24 +335,48 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
     };
 
     const toggleOnlineMode = async () => {
-        if (onlineMode === null) return;
-        const next = !onlineMode;
+        if (nodeOffline) {
+            toast.error('Remote node is offline. Connect astro-node on that VPS first (Admin Panel → Nodes → Join / Token).');
+            return;
+        }
+        const current = onlineMode === null ? true : onlineMode;
+        const next = !current;
         setOnlineModeBusy(true);
         try {
-            await apiRequest(`/api/client/servers/${serverId}/online-mode`, {
+            const res = await apiRequest<any>(`/api/client/servers/${serverId}/online-mode`, {
                 method: 'POST',
                 body: JSON.stringify({ onlineMode: next }),
             });
             setOnlineMode(next);
+            const needsRestart = Boolean(res?.restartRequired || state === 'running' || state === 'starting');
+            setRestartNeeded(needsRestart);
+            // Refresh Minekube / Bore diagnostics
+            void apiRequest<any>(`/api/client/servers/${serverId}/minekube`).then(setMinekubeInfo).catch(() => {});
             toast.success(
                 next
-                    ? 'Switched to Premium (online-mode=true) & synced Minekube Connect! Restart server.'
-                    : 'Switched to Cracked / Offline (online-mode=false, allow-offline-mode-players: true)! Restart server.'
+                    ? 'Online Mode ON (Premium Only) — server.properties & Minekube synced!' + (needsRestart ? ' Click Restart to apply.' : '')
+                    : 'Cracked + Online Mode ON (online-mode=false, allow-offline-mode-players: true, throttle: -1)!' + (needsRestart ? ' Click Restart to apply.' : '')
             );
         } catch (err: any) {
             toast.error(err?.message || 'Failed to toggle online-mode.');
         } finally {
             setOnlineModeBusy(false);
+        }
+    };
+
+    const startDirectBore = async () => {
+        if (nodeOffline) return;
+        setBoreBusy(true);
+        try {
+            const res = await apiRequest<any>(`/api/client/servers/${serverId}/minekube/bore`, { method: 'POST' });
+            const ep = res?.endpoint || res?.address;
+            toast.success(ep ? `Direct Cracked + Online IP ready: ${ep}` : 'Direct Bore TCP tunnel started!');
+            const fresh = await apiRequest<any>(`/api/client/servers/${serverId}/minekube`).catch(() => null);
+            if (fresh) setMinekubeInfo(fresh);
+        } catch (err: any) {
+            toast.error(err?.message || 'Could not start Bore TCP tunnel.');
+        } finally {
+            setBoreBusy(false);
         }
     };
 
@@ -432,7 +500,31 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
                 </div>
             </div>
 
-            {/* 12-Tab Horizontal Strip */}
+            {/* Remote Node Offline Warning Banner */}
+            {nodeOffline && (
+                <div
+                    className="ac-card"
+                    style={{
+                        padding: '11px 15px',
+                        borderColor: 'rgba(245,158,11,0.55)',
+                        background: 'rgba(245,158,11,0.1)',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        fontSize: 12.5,
+                        color: '#fde68a',
+                    }}
+                >
+                    <div>
+                        <strong>Remote Node &ldquo;{server.node || 'Worker VPS'}&rdquo; is Offline.</strong>{' '}
+                        Go to <strong>Admin Panel → Nodes → Join / Token</strong>, copy the PM2 Join Command, and run it on that VPS to reconnect live stats, Console, Files, and Minekube sync.
+                    </div>
+                </div>
+            )}
+
+            {/* 12-Tab Wrapping Bar (zero clipping, all tabs visible!) */}
             <div className="ac-tabs" role="tablist">
                 {TABS.map((t) => (
                     <button
@@ -473,6 +565,19 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
                     onlineMode={onlineMode}
                     onlineModeBusy={onlineModeBusy}
                     onToggleOnlineMode={() => void toggleOnlineMode()}
+                    restartNeeded={restartNeeded}
+                    onRestartServer={() => {
+                        setRestartNeeded(false);
+                        void sendPower(isRunning || isStarting ? 'restart' : 'start');
+                    }}
+                    nodeOffline={nodeOffline}
+                    minekubeEndpoint={minekubeInfo?.endpoint || server.minekub_endpoint || null}
+                    boreEndpoint={minekubeInfo?.boreEndpoint || minekubeInfo?.boreAddress || null}
+                    customDomain={minekubeInfo?.customDomain || server.custom_domain || null}
+                    cfTunnelHostname={minekubeInfo?.cfTunnelHostname || server.cf_tunnel_hostname || null}
+                    boreBusy={boreBusy}
+                    onStartBore={() => void startDirectBore()}
+                    onOpenNetwork={() => setTab('network')}
                     canConsole={!isSuspended}
                 />
             )}
@@ -481,7 +586,32 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
             {tab === 'motd' && <MotdIconTab serverId={serverId} serverName={server.name} />}
             {tab === 'plugins' && <PluginsTab serverId={serverId} />}
             {tab === 'software' && <SoftwareTab serverId={serverId} />}
-            {tab === 'network' && <NetworkMinekubeTab serverId={serverId} />}
+            {tab === 'network' && (
+                <NetworkMinekubeTab
+                    serverId={serverId}
+                    onlineMode={onlineMode}
+                    onlineModeBusy={onlineModeBusy}
+                    onToggleOnlineMode={() => void toggleOnlineMode()}
+                    onRestartServer={() => {
+                        setRestartNeeded(false);
+                        void sendPower(isRunning || isStarting ? 'restart' : 'start');
+                    }}
+                    serverState={state}
+                    onUpdated={(patch) => {
+                        setMinekubeInfo((prev: any) => ({ ...(prev || {}), ...patch }));
+                        setServer((prev: any) =>
+                            prev
+                                ? {
+                                      ...prev,
+                                      ...(patch.endpoint !== undefined ? { minekub_endpoint: patch.endpoint } : {}),
+                                      ...(patch.customDomain !== undefined ? { custom_domain: patch.customDomain } : {}),
+                                      ...(patch.cfTunnelHostname !== undefined ? { cf_tunnel_hostname: patch.cfTunnelHostname } : {}),
+                                  }
+                                : prev
+                        );
+                    }}
+                />
+            )}
             {tab === 'backups' && <BackupsTab serverId={serverId} />}
             {tab === 'schedules' && <SchedulesTab serverId={serverId} />}
             {tab === 'databases' && <DatabasesTab serverId={serverId} />}

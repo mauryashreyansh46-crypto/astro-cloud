@@ -1938,7 +1938,7 @@ router.get('/servers/:server/software', requireServerAccess('startup.read'), asy
 router.post('/servers/:server/software', requireServerAccess('startup.update'), async (req: Request, res: Response) => {
     const server = req.server!;
     const software = String(req.body?.software || 'paper').toLowerCase() as SupportedSoftware;
-    const mcVersion = String(req.body?.mcVersion || 'latest').trim();
+    const mcVersion = String(req.body?.mcVersion || req.body?.version || 'latest').trim();
     let jarFile: string;
     try {
         jarFile = sanitizeJarFilename(req.body?.jarFile, 'server.jar');
@@ -1947,7 +1947,7 @@ router.post('/servers/:server/software', requireServerAccess('startup.update'), 
         return;
     }
     const wipeOldJar = req.body?.wipeOldJar !== false;
-    const wipeWorld = Boolean(req.body?.wipeWorld);
+    const wipeWorld = Boolean(req.body?.wipeWorld ?? req.body?.wipe);
 
     const targetEgg =
         (await db.queryOne<any>('SELECT * FROM eggs WHERE LOWER(software_type) = ?', [software])) ||
@@ -2056,15 +2056,39 @@ router.get('/servers/:server/minekube', requireServerAccess(), async (req: Reque
     if (isRemoteNode(node)) {
         try {
             const status = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/minekube?software=${encodeURIComponent(sw)}`);
+            const resolvedEp = status?.endpoint || server.minekub_endpoint || null;
+            if (status?.endpoint && status.endpoint !== server.minekub_endpoint) {
+                void db.execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
+                    String(status.endpoint).slice(0, 190),
+                    server.uuid,
+                ]).catch(() => {});
+            }
             res.json({
                 ...status,
-                endpoint: status?.endpoint || server.minekub_endpoint || null,
+                nodeOffline: false,
+                nodeName: node!.name,
+                endpoint: resolvedEp,
                 customDomain: server.custom_domain || status?.customDomain || null,
                 cfTunnelHostname: server.cf_tunnel_hostname || status?.cfTunnelHostname || null,
             });
             return;
         } catch (err) {
-            res.status(502).json(formatApiError(502, 'DaemonConnectionException', (err as Error).message));
+            const ep = server.minekub_endpoint || null;
+            res.json({
+                nodeOffline: true,
+                nodeName: node!.name,
+                offlineError: (err as Error).message,
+                installed: Boolean(server.minekub_enabled || ep),
+                enabled: Boolean(server.minekub_enabled),
+                endpoint: ep,
+                customName: ep ? String(ep).replace(/\.play\.minekube\.net$/i, '') : null,
+                customDomain: server.custom_domain || null,
+                cfTunnelHostname: server.cf_tunnel_hostname || null,
+                cfTunnelActive: false,
+                boreEndpoint: null,
+                boreActive: false,
+                diagnostics: {},
+            });
             return;
         }
     }
@@ -2083,7 +2107,7 @@ router.get('/servers/:server/minekube', requireServerAccess(), async (req: Reque
 });
 
 router.post('/servers/:server/minekube/custom-domain', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const customDomain = String(req.body?.customDomain || '').trim();
+    const customDomain = String(req.body?.customDomain ?? req.body?.domain ?? '').trim();
     await saveCustomDomain(req.server!.uuid, customDomain);
     res.json({ ok: true, customDomain });
 });
@@ -2098,11 +2122,15 @@ router.post('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.upd
     if (isRemoteNode(node)) {
         const cleanHost = hostname.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
         await db.execute('UPDATE servers SET cf_tunnel_hostname = ? WHERE uuid = ?', [cleanHost || null, req.server!.uuid]);
-        const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${req.server!.uuid}/minekube/cf-tunnel`, {
-            token,
-            hostname: cleanHost,
-        });
-        res.json({ ok: true, ...out });
+        try {
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${req.server!.uuid}/minekube/cf-tunnel`, {
+                token,
+                hostname: cleanHost,
+            });
+            res.json({ ok: true, ...out });
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', `Hostname saved, but remote node "${node!.name}" is offline: ${(err as Error).message}`));
+        }
         return;
     }
     const out = await startServerCfTunnel(req.server!.uuid, token, hostname);
@@ -2188,7 +2216,10 @@ router.post('/servers/:server/minekube', requireServerAccess('file.create'), asy
 // Save or clear official Minekube Connect `plugins/connect/token.json` + optional endpoint name
 router.post('/servers/:server/minekube/token', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     const server = req.server!;
+    const hasTokenField = req.body?.token !== undefined;
     const token = String(req.body?.token ?? '');
+    const clearToken = Boolean(req.body?.clearToken);
+    const shouldWriteToken = clearToken || (hasTokenField && token.trim().length > 0);
     const customEndpoint = String(req.body?.customEndpoint || '').trim();
     const cleanName = customEndpoint
         .toLowerCase()
@@ -2200,7 +2231,8 @@ router.post('/servers/:server/minekube/token', requireServerAccess('file.update'
     try {
         if (isRemoteNode(node)) {
             const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/token`, {
-                token,
+                ...(shouldWriteToken ? { token: clearToken ? '' : token } : {}),
+                clearToken,
                 customEndpoint: cleanName || undefined,
             });
             if (cleanName) {
@@ -2213,7 +2245,10 @@ router.post('/servers/:server/minekube/token', requireServerAccess('file.update'
             return;
         }
         const serverDir = processManager.getServerDir(server.uuid);
-        const result = saveMinekubeToken(serverDir, token);
+        let result: { hasToken?: boolean } = {};
+        if (shouldWriteToken) {
+            result = saveMinekubeToken(serverDir, clearToken ? '' : token);
+        }
         const currentOnline = readServerOnlineMode(serverDir);
         const diagnostics = syncMinekubeOfflineMode(serverDir, currentOnline, cleanName || undefined);
         if (cleanName) {
@@ -2224,7 +2259,7 @@ router.post('/servers/:server/minekube/token', requireServerAccess('file.update'
         }
         res.json({
             ok: true,
-            ...result,
+            hasToken: result.hasToken ?? diagnostics.hasToken,
             diagnostics,
             endpointHint: cleanName ? `${cleanName}.play.minekube.net` : null,
             restartRequired: processManager.getState(server.uuid) !== 'offline',
@@ -2240,8 +2275,12 @@ router.post('/servers/:server/minekube/repair', requireServerAccess('file.update
     const onlineMode = typeof req.body?.onlineMode === 'boolean' ? req.body.onlineMode : undefined;
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
-        const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/repair`, { onlineMode });
-        res.json({ ok: true, ...out });
+        try {
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/repair`, { onlineMode });
+            res.json({ ok: true, ...out });
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', `Remote node "${node!.name}" is offline: ${(err as Error).message}`));
+        }
         return;
     }
     const serverDir = processManager.getServerDir(server.uuid);
@@ -2258,7 +2297,12 @@ router.delete('/servers/:server/minekube', requireServerAccess('file.delete'), a
     const server = req.server!;
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
-        await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube`);
+        try {
+            await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube`);
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', `Remote node "${node!.name}" is offline: ${(err as Error).message}`));
+            return;
+        }
         await db.execute('UPDATE servers SET minekub_enabled = 0, minekub_endpoint = NULL WHERE uuid = ?', [server.uuid]);
         res.status(204).end();
         return;
@@ -2299,18 +2343,20 @@ router.post('/servers/:server/plugins/install', requireServerAccess('file.create
     );
     const node = await getNodeForServer(server.node_id);
 
+    const versionId = req.body?.versionId ? String(req.body.versionId).trim() : undefined;
     try {
         if (isRemoteNode(node)) {
             const out = await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/plugins/install`, {
                 projectId,
                 software: sw,
                 mcVersion: mcVar?.val,
+                versionId,
             });
             res.json({ ok: true, ...out });
             return;
         }
         const serverDir = processManager.getServerDir(server.uuid);
-        const out = await installModrinthProject(projectId, serverDir, sw, mcVar?.val);
+        const out = await installModrinthProject(projectId, serverDir, sw, mcVar?.val, versionId);
         processManager.invalidateDiskCache(server.uuid);
         res.json({ ok: true, ...out });
     } catch (err) {
@@ -2322,9 +2368,10 @@ router.get('/servers/:server/online-mode', requireServerAccess(), async (req: Re
     const node = await getNodeForServer(req.server!.node_id);
     if (isRemoteNode(node)) {
         try {
-            res.json(await callRemoteNode(node!, 'GET', `/agent/servers/${req.server!.uuid}/online-mode`));
+            const remote = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${req.server!.uuid}/online-mode`);
+            res.json({ ...remote, nodeOffline: false, nodeName: node!.name });
         } catch {
-            res.json({ onlineMode: true });
+            res.json({ onlineMode: null, nodeOffline: true, nodeName: node!.name });
         }
         return;
     }

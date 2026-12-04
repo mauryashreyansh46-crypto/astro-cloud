@@ -173,6 +173,10 @@ export function transformServer(
             is_installing: server.status === 'installing',
             is_transferring: false,
             skip_scripts: Boolean(server.skip_scripts),
+            minekub_enabled: Boolean(server.minekub_enabled),
+            minekub_endpoint: server.minekub_endpoint || null,
+            custom_domain: server.custom_domain || null,
+            cf_tunnel_hostname: server.cf_tunnel_hostname || null,
             relationships: {
                 allocations: {
                     object: 'list',

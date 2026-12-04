@@ -261,9 +261,10 @@ class DiscordBotManager {
         const ip = srv.custom_domain || srv.minekub_endpoint || `${hostIp}:${srv.port || 25565}`;
         let expText = 'Lifetime (No Expiry)';
         if (srv.expires_at) {
-            const msLeft = new Date(srv.expires_at.includes('T') ? srv.expires_at : srv.expires_at.replace(' ', 'T') + 'Z').getTime() - Date.now();
+            const rawExp = srv.expires_at instanceof Date ? srv.expires_at.toISOString() : String(srv.expires_at);
+            const msLeft = new Date(rawExp.includes('T') ? rawExp : rawExp.replace(' ', 'T') + 'Z').getTime() - Date.now();
             const daysLeft = Math.max(0, Math.ceil(msLeft / 86_400_000));
-            expText = `${srv.expires_at} (${daysLeft} days left)`;
+            expText = `${rawExp.slice(0, 19).replace('T', ' ')} (${daysLeft} days left)`;
         }
         const color = st === 'running' ? brand.embedColor : srv.status === 'suspended' ? 0xef4444 : 0xf59e0b;
 
@@ -1192,7 +1193,8 @@ class DiscordBotManager {
             const now = Date.now();
 
             for (const s of rows) {
-                const expMs = new Date(s.expires_at.includes('T') ? s.expires_at : s.expires_at.replace(' ', 'T') + 'Z').getTime();
+                const rawExp = (s.expires_at as unknown) instanceof Date ? (s.expires_at as unknown as Date).toISOString() : String(s.expires_at);
+                const expMs = new Date(rawExp.includes('T') ? rawExp : rawExp.replace(' ', 'T') + 'Z').getTime();
                 const msLeft = expMs - now;
                 if (msLeft <= 0) {
                     await this.triggerServerPower(s.id, 'kill').catch(() => {});

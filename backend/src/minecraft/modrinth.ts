@@ -51,7 +51,8 @@ export async function installModrinthProject(
     projectId: string,
     serverDir: string,
     softwareType = 'paper',
-    mcVersion?: string
+    mcVersion?: string,
+    versionId?: string
 ): Promise<{ filename: string; folder: string; versionNumber: string }> {
     const sw = softwareType.toLowerCase();
     const isModded = sw === 'fabric' || sw === 'forge' || sw === 'neoforge';
@@ -66,6 +67,7 @@ export async function installModrinthProject(
         throw new Error(`Failed to fetch Modrinth versions (HTTP ${res.status})`);
     }
     const versions = (await res.json()) as Array<{
+        id?: string;
         version_number: string;
         game_versions?: string[];
         loaders?: string[];
@@ -77,6 +79,7 @@ export async function installModrinthProject(
     }
 
     const matched =
+        (versionId ? versions.find((v) => v.id === versionId || v.version_number === versionId) : undefined) ||
         versions.find(
             (v) =>
                 (!mcVersion || mcVersion === 'latest' || v.game_versions?.includes(mcVersion)) &&

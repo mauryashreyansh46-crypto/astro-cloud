@@ -173,9 +173,15 @@ router.post('/users/:id/toggle-admin', async (req: Request, res: Response) => {
 });
 
 router.post('/users', async (req: Request, res: Response) => {
-    const { username, email, name_first, name_last, password, root_admin } = req.body || {};
-    if (!username || !email || !name_first || !name_last || !password || String(password).length < 8) {
-        res.status(422).json(formatApiError(422, 'ValidationException', 'All fields and min 8 char password required.'));
+    const body = req.body || {};
+    const username = String(body.username || '').trim();
+    const email = String(body.email || '').trim();
+    const name_first = String(body.name_first || body.first_name || username || '').trim();
+    const name_last = String(body.name_last || body.last_name || 'User').trim();
+    const password = String(body.password || '');
+    const root_admin = body.root_admin;
+    if (!username || !email || !password || password.length < 8) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Username, email, and min 8 char password required.'));
         return;
     }
     const existing = await db.queryOne('SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?', [
@@ -287,8 +293,13 @@ router.get('/nodes', async (req: Request, res: Response) => {
         } catch {
             sysInfo = null;
         }
-        const hbMs = n.last_heartbeat_at
-            ? new Date(n.last_heartbeat_at.includes('T') ? n.last_heartbeat_at : n.last_heartbeat_at.replace(' ', 'T') + 'Z').getTime()
+        const hbRaw = (n.last_heartbeat_at as unknown) instanceof Date
+            ? (n.last_heartbeat_at as unknown as Date).toISOString()
+            : n.last_heartbeat_at
+              ? String(n.last_heartbeat_at)
+              : '';
+        const hbMs = hbRaw
+            ? new Date(hbRaw.includes('T') ? hbRaw : hbRaw.replace(' ', 'T') + 'Z').getTime()
             : 0;
         const tunnelConnected = hasActiveAgentTunnel(n.id);
         const online = n.id === 1 || tunnelConnected || (hbMs > 0 && Date.now() - hbMs < 45_000);
@@ -540,9 +551,11 @@ router.post('/servers', async (req: Request, res: Response) => {
         startup,
         skip_scripts,
         start_on_completion,
-        minecraft_version,
+        minecraft_version: rawMinecraftVersion,
+        mc_version: rawMcVersion,
         description,
     } = req.body || {};
+    const minecraft_version = String(rawMinecraftVersion || rawMcVersion || 'latest').trim() || 'latest';
 
     if (!name || !owner_id || !egg_id) {
         res.status(422).json(formatApiError(422, 'ValidationException', 'Server name, owner, and software egg are required.'));
