@@ -86,7 +86,18 @@ function verifyDaemonToken(req: Request, expectedUuid: string, expectedPurpose: 
     return claims;
 }
 
-router.post('/api/daemon/servers/:uuid/upload', (req, _res, next) => { req.setTimeout(0); next(); }, directUpload.array('files', 100), async (req: Request, res: Response) => {
+function requireSignedUploadToken(req: Request, res: Response, next: (err?: unknown) => void): void {
+    try {
+        verifyDaemonToken(req, req.params.uuid, 'upload');
+        req.setTimeout(0);
+        res.setTimeout(0);
+        next();
+    } catch (err) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', (err as Error).message));
+    }
+}
+
+router.post('/api/daemon/servers/:uuid/upload', requireSignedUploadToken, directUpload.array('files', 100), async (req: Request, res: Response) => {
     const files = (req.files as Express.Multer.File[]) || [];
     try {
         const claims = verifyDaemonToken(req, req.params.uuid, 'upload');
@@ -163,7 +174,7 @@ router.get('/api/daemon/servers/:uuid/upload/part-info', (req: Request, res: Res
     }
 });
 
-router.post('/api/daemon/servers/:uuid/upload/chunk', (req, _res, next) => { req.setTimeout(0); next(); }, chunkUpload.single('chunk'), async (req: Request, res: Response) => {
+router.post('/api/daemon/servers/:uuid/upload/chunk', requireSignedUploadToken, chunkUpload.single('chunk'), async (req: Request, res: Response) => {
     const file = req.file;
     try {
         const claims = verifyDaemonToken(req, req.params.uuid, 'upload');

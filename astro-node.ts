@@ -1,594 +1,1728 @@
 /**
- * Astro-Node — Lightweight Remote VPS Agent for Astro Cloud
- * Runs with zero Docker and zero systemd required (Node.js + Java).
- * Usage:
- *   PANEL_URL=https://your-panel-url NODE_TOKEN_ID=... NODE_TOKEN=... NODE_PORT=8080 npx tsx astro-node.ts
+ * Astro Cloud v4.0 — Remote Node Agent (`astro-node`)
+ * Run on any secondary Linux VPS (Node 22+, zero Docker, zero systemd needed).
+ *
+ * Features:
+ * - Outbound Reverse WebSocket Tunnel to Panel (works seamlessly behind NAT / CGNAT / firewalls / Cloudflare!)
+ * - Real Linux /proc telemetry: CPU %, RAM (VmRSS), cached async Disk usage, Uptime, PID
+ * - Full File Manager parity: list, read, write, mkdir, rename, copy, chmod, delete, compress, decompress, pull, upload, download
+ * - Full Backup Manager parity: create, list, restore, delete, download (SHA-1 verified)
+ * - Minekube Connect v4 integration: official `allow-offline-mode-players`, `token.json`, `connection-throttle: -1`, `enforce-secure-profile=false`
+ * - Crash-recovery auto-restart (`on-failure`), `.astro.pid` orphan detection & clean Stop/Restart
+ * - Symlink-safe path sandboxing (`resolveServerPath`), SSRF-safe downloads, zip-bomb limits, timing-safe auth
  */
-import 'dotenv/config';
-import { ChildProcess, execSync, spawn } from 'node:child_process';
+import { ChildProcess, execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import express, { NextFunction, Request, Response } from 'express';
+import AdmZip from 'adm-zip';
+import dotenv from 'dotenv';
+import express, { Request, Response } from 'express';
+import * as tar from 'tar';
 import { WebSocket, WebSocketServer } from 'ws';
+import { formatModeString, normalizePosixPath, resolveServerPath } from './backend/src/files/pathSafety';
 import { ensureJavaRuntime } from './backend/src/minecraft/java';
 import {
     ensureMinekubeAutoInstalled,
     getMinekubeStatus,
     ingestMinekubeLogLine,
     installMinekubeConnect,
+    readServerOnlineMode,
     removeMinekubeConnect,
+    saveMinekubeToken,
     startCrackedBoreTunnel,
+    startServerCfTunnel,
+    stopAllTunnels,
     stopCrackedBoreTunnel,
+    stopServerCfTunnel,
+    syncMinekubeOfflineMode,
 } from './backend/src/minecraft/minekub';
-import { installModrinthProject, searchModrinthProjects } from './backend/src/minecraft/modrinth';
-import { playerManager } from './backend/src/minecraft/playerManager';
-import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from './backend/src/minecraft/software';
-import { buildSafeServerJavaArgs } from './backend/src/utils/startup';
+import { installModrinthProject } from './backend/src/minecraft/modrinth';
+import { installMinecraftServer, SupportedSoftware } from './backend/src/minecraft/software';
+import { safeEqual } from './backend/src/utils/crypto';
+import { isValidServerPort, safeFetchBuffer, sanitizeJarFilename } from './backend/src/utils/networkSafety';
 
-const AGENT_VERSION = '2.0.0-astro-node';
-const NODE_PORT = Number(process.env.NODE_PORT || process.env.PORT || 8080);
+dotenv.config();
+
+const AGENT_VERSION = '4.0.0-astro-node';
 const PANEL_URL = (process.env.PANEL_URL || '').replace(/\/+$/, '');
 const NODE_TOKEN_ID = process.env.NODE_TOKEN_ID || '';
 const NODE_TOKEN = process.env.NODE_TOKEN || '';
-const SERVERS_DIR = path.resolve(process.cwd(), process.env.NODE_SERVERS_DIR || 'storage/node-servers');
-const LOGS_DIR = path.resolve(process.cwd(), process.env.NODE_LOGS_DIR || 'storage/node-logs');
+const NODE_PORT = Number(process.env.NODE_PORT || 8080);
+const NODE_HOST = process.env.NODE_HOST || '0.0.0.0';
+const DETACH_ON_SHUTDOWN = process.env.DETACH_SERVERS_ON_SHUTDOWN === 'true';
 
+const SERVERS_DIR = path.resolve(process.cwd(), process.env.NODE_SERVERS_DIR || 'storage/node-servers');
+const BACKUPS_DIR = path.resolve(process.cwd(), process.env.NODE_BACKUPS_DIR || 'storage/node-backups');
+const LOGS_DIR = path.resolve(process.cwd(), process.env.NODE_LOGS_DIR || 'storage/node-logs');
 fs.mkdirSync(SERVERS_DIR, { recursive: true });
+fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 fs.mkdirSync(LOGS_DIR, { recursive: true });
 
 if (!NODE_TOKEN_ID || !NODE_TOKEN) {
-    console.error('[astro-node] ERROR: NODE_TOKEN_ID and NODE_TOKEN environment variables are required.');
+    console.error('[astro-node] ERROR: NODE_TOKEN_ID and NODE_TOKEN env vars are required!');
+    console.error('Example: PANEL_URL="https://panel.example.com" NODE_TOKEN_ID="xxx" NODE_TOKEN="yyy" pm2 start "npx tsx astro-node.ts" --name astro-node');
     process.exit(1);
 }
 
-interface AgentProc {
+const EXPECTED_AUTH = `${NODE_TOKEN_ID}.${NODE_TOKEN}`;
+const MAX_DECOMPRESS_BYTES = 4 * 1024 * 1024 * 1024;
+const MAX_DECOMPRESS_ENTRIES = 50_000;
+const MAX_LOG_FILE_BYTES = 10 * 1024 * 1024;
+const CLK_TCK = 100; // Standard Linux USER_HZ
+
+type ServerState = 'offline' | 'starting' | 'running' | 'stopping';
+
+interface CpuSample {
+    procTicks: number;
+    timeMs: number;
+}
+
+interface ManagedServer {
     uuid: string;
-    process: ChildProcess | null;
-    state: 'offline' | 'starting' | 'running' | 'stopping';
-    startedAt: number | null;
+    proc: ChildProcess | null;
+    state: ServerState;
+    startedAt: number;
     logs: string[];
-    listeners: Set<(event: string, data: string) => void>;
+    subscribers: Set<(ev: string, data?: string) => void>;
+    manualStop: boolean;
+    crashTimestamps: number[];
+    lastMeta?: Record<string, any>;
+    cpuSample?: CpuSample;
+    lastCpuPct: number;
+    pendingLogLines: string[];
+    logFlushTimer?: NodeJS.Timeout;
+    startFallbackTimer?: NodeJS.Timeout;
+    restartTimer?: NodeJS.Timeout;
+    onlinePlayers: Set<string>;
 }
 
-const procs = new Map<string, AgentProc>();
+const servers = new Map<string, ManagedServer>();
+const startingLocks = new Set<string>();
+const diskCache = new Map<string, { bytes: number; at: number; pending?: boolean }>();
 
-function getProc(uuid: string): AgentProc {
-    let p = procs.get(uuid);
-    if (!p) {
-        p = { uuid, process: null, state: 'offline', startedAt: null, logs: [], listeners: new Set() };
-        procs.set(uuid, p);
+function sanitizeUuid(uuid: string): string {
+    const clean = String(uuid || '').trim();
+    if (!/^[a-zA-Z0-9-]{4,64}$/.test(clean)) {
+        throw new Error('Invalid server UUID.');
     }
-    return p;
+    return clean;
 }
 
-function emitProc(p: AgentProc, event: string, data: string): void {
-    if (event === 'console output' || event === 'daemon message' || event === 'daemon error') {
-        p.logs.push(data);
-        if (p.logs.length > 500) p.logs.shift();
-    }
-    for (const fn of p.listeners) {
-        try {
-            fn(event, data);
-        } catch {
-            // ignore
-        }
-    }
-}
-
-function getSafeServerDir(uuid: string): string {
-    const clean = path.basename(uuid);
-    const dir = path.join(SERVERS_DIR, clean);
+function getServerDir(uuid: string): string {
+    const safe = sanitizeUuid(uuid);
+    const dir = path.join(SERVERS_DIR, safe);
     fs.mkdirSync(dir, { recursive: true });
     return dir;
 }
 
-function safeFilePath(serverDir: string, rel: string): string {
-    const clean = rel.replace(/^\/+/, '');
-    const resolved = path.resolve(serverDir, clean);
-    if (resolved !== serverDir && !resolved.startsWith(serverDir + path.sep)) {
-        throw new Error('Path traversal denied');
-    }
-    return resolved;
+function getBackupDir(uuid: string): string {
+    const safe = sanitizeUuid(uuid);
+    const dir = path.join(BACKUPS_DIR, safe);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
 }
 
-function requireAgentAuth(req: Request, res: Response, next: NextFunction): void {
-    const auth = req.headers.authorization || '';
-    const expected = `Bearer ${NODE_TOKEN_ID}.${NODE_TOKEN}`;
-    if (auth !== expected) {
-        res.status(401).json({ error: 'Unauthorized astro-node token' });
+function getPidFilePath(uuid: string): string {
+    return path.join(getServerDir(uuid), '.astro.pid');
+}
+
+function getLogFilePath(uuid: string): string {
+    return path.join(LOGS_DIR, `${sanitizeUuid(uuid)}.log`);
+}
+
+function isProcessAliveAndMine(pid: number, uuid: string): boolean {
+    if (!Number.isInteger(pid) || pid <= 1) return false;
+    try {
+        process.kill(pid, 0);
+    } catch {
+        return false;
+    }
+    // Verify via /proc/<pid>/cmdline or cwd on Linux to prevent PID reuse false positives
+    if (process.platform === 'linux') {
+        try {
+            const cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+            if (cwd.includes(uuid)) return true;
+        } catch {
+            // fallback to cmdline
+        }
+        try {
+            const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+            return /java|minecraft|paper|purpur|fabric|forge|velocity|bungee/i.test(cmdline);
+        } catch {
+            return false;
+        }
+    }
+    return true;
+}
+
+function detectOrphanPid(uuid: string): number | null {
+    const pidFile = getPidFilePath(uuid);
+    try {
+        if (!fs.existsSync(pidFile)) return null;
+        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        if (isProcessAliveAndMine(pid, uuid)) return pid;
+        fs.rmSync(pidFile, { force: true });
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+function readTailLines(filePath: string, maxBytes = 64 * 1024, maxLines = 300): string[] {
+    try {
+        if (!fs.existsSync(filePath)) return [];
+        const stat = fs.statSync(filePath);
+        if (stat.size === 0) return [];
+        const start = Math.max(0, stat.size - maxBytes);
+        const len = stat.size - start;
+        const fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, start);
+        fs.closeSync(fd);
+        const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
+        return lines.slice(-maxLines);
+    } catch {
+        return [];
+    }
+}
+
+function getManaged(uuid: string): ManagedServer {
+    const safe = sanitizeUuid(uuid);
+    let m = servers.get(safe);
+    if (!m) {
+        const orphanPid = detectOrphanPid(safe);
+        m = {
+            uuid: safe,
+            proc: null,
+            state: orphanPid ? 'running' : 'offline',
+            startedAt: orphanPid ? Date.now() : 0,
+            logs: readTailLines(getLogFilePath(safe)),
+            subscribers: new Set(),
+            manualStop: false,
+            crashTimestamps: [],
+            lastCpuPct: 0,
+            pendingLogLines: [],
+            onlinePlayers: new Set(),
+        };
+        servers.set(safe, m);
+    } else if (!m.proc && m.state === 'offline') {
+        const orphanPid = detectOrphanPid(safe);
+        if (orphanPid) {
+            m.state = 'running';
+            if (!m.startedAt) m.startedAt = Date.now();
+        }
+    }
+    return m;
+}
+
+function flushLogBatch(m: ManagedServer): void {
+    if (m.pendingLogLines.length === 0) return;
+    const chunk = m.pendingLogLines.splice(0, m.pendingLogLines.length).join('\n') + '\n';
+    const logPath = getLogFilePath(m.uuid);
+    void (async () => {
+        try {
+            const st = await fs.promises.stat(logPath).catch(() => null);
+            if (st && st.size > MAX_LOG_FILE_BYTES) {
+                await fs.promises.rename(logPath, `${logPath}.old`).catch(() => {});
+            }
+            await fs.promises.appendFile(logPath, chunk);
+        } catch {
+            // ignore disk log errors
+        }
+    })();
+}
+
+function emitEvent(uuid: string, ev: string, data?: string): void {
+    const m = getManaged(uuid);
+    if (ev === 'console output' && data !== undefined) {
+        m.logs.push(data);
+        if (m.logs.length > 600) m.logs.splice(0, m.logs.length - 600);
+        m.pendingLogLines.push(data);
+        if (!m.logFlushTimer) {
+            m.logFlushTimer = setTimeout(() => {
+                m.logFlushTimer = undefined;
+                flushLogBatch(m);
+            }, 300);
+        }
+        // Track Minekube endpoint without touching SQLite on the remote agent!
+        ingestMinekubeLogLine(uuid, data, true);
+        // Track online player join/leave
+        const clean = data.replace(/\u001b\[[0-9;]*m/g, '');
+        const joinM = clean.match(/:\s*([A-Za-z0-9_]{2,16})\s+joined the game/i);
+        if (joinM) m.onlinePlayers.add(joinM[1]);
+        const leftM = clean.match(/:\s*([A-Za-z0-9_]{2,16})\s+left the game/i);
+        if (leftM) m.onlinePlayers.delete(leftM[1]);
+    }
+    for (const cb of m.subscribers) {
+        try { cb(ev, data); } catch {}
+    }
+}
+
+function setState(uuid: string, state: ServerState): void {
+    const m = getManaged(uuid);
+    if (state === 'offline') {
+        m.onlinePlayers.clear();
+        m.cpuSample = undefined;
+        m.lastCpuPct = 0;
+    }
+    m.state = state;
+    emitEvent(uuid, 'status', state);
+}
+
+function invalidateDiskCache(uuid: string): void {
+    diskCache.delete(uuid);
+}
+
+async function computeDirBytesAsync(dir: string): Promise<number> {
+    let total = 0;
+    const stack = [dir];
+    let visited = 0;
+    while (stack.length > 0 && visited < 150_000) {
+        const current = stack.pop()!;
+        let entries: fs.Dirent[];
+        try {
+            entries = await fs.promises.readdir(current, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        for (const e of entries) {
+            visited += 1;
+            const full = path.join(current, e.name);
+            try {
+                if (e.isSymbolicLink()) continue;
+                if (e.isDirectory()) {
+                    stack.push(full);
+                } else if (e.isFile()) {
+                    const st = await fs.promises.stat(full);
+                    total += st.size;
+                }
+            } catch {
+                // skip transient files
+            }
+        }
+    }
+    return total;
+}
+
+function getCachedDiskBytes(uuid: string): number {
+    const now = Date.now();
+    const cached = diskCache.get(uuid);
+    if (cached && now - cached.at < 25_000) {
+        return cached.bytes;
+    }
+    if (!cached?.pending) {
+        const entry = { bytes: cached?.bytes || 0, at: cached?.at || 0, pending: true };
+        diskCache.set(uuid, entry);
+        void computeDirBytesAsync(getServerDir(uuid))
+            .then((bytes) => diskCache.set(uuid, { bytes, at: Date.now(), pending: false }))
+            .catch(() => diskCache.set(uuid, { bytes: entry.bytes, at: Date.now(), pending: false }));
+    }
+    return cached?.bytes || 0;
+}
+
+function readProcMemoryBytes(pid: number): number {
+    if (process.platform !== 'linux') return 0;
+    try {
+        const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+        const rss = status.match(/VmRSS:\s+(\d+)\s+kB/);
+        if (rss) return Number(rss[1]) * 1024;
+    } catch {
+        // ignore
+    }
+    return 0;
+}
+
+function readProcCpuPercent(m: ManagedServer, pid: number): number {
+    if (process.platform !== 'linux') return 0;
+    try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        // Handle process names with spaces/parens by finding last `)`
+        const closeParen = stat.lastIndexOf(')');
+        if (closeParen === -1) return m.lastCpuPct;
+        const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+        // After ')': index 11 = utime, 12 = stime, 13 = cutime, 14 = cstime
+        const utime = Number(fields[11] || 0);
+        const stime = Number(fields[12] || 0);
+        const cutime = Number(fields[13] || 0);
+        const cstime = Number(fields[14] || 0);
+        const procTicks = utime + stime + cutime + cstime;
+        const now = Date.now();
+        if (m.cpuSample && now > m.cpuSample.timeMs) {
+            const deltaTicks = Math.max(0, procTicks - m.cpuSample.procTicks);
+            const deltaSec = (now - m.cpuSample.timeMs) / 1000;
+            const pct = (deltaTicks / CLK_TCK / deltaSec) * 100;
+            m.lastCpuPct = Math.round(Math.max(0, Math.min(pct, os.cpus().length * 100)) * 10) / 10;
+        }
+        m.cpuSample = { procTicks, timeMs: now };
+        return m.lastCpuPct;
+    } catch {
+        return 0;
+    }
+}
+
+function clearOrphanMinecraftOnPort(port: number, uuid: string): void {
+    if (!isValidServerPort(port) || process.platform !== 'linux') return;
+    try {
+        const out = execFileSync('sh', ['-c', `ss -tlnp 2>/dev/null | grep ":${port} " || true`], {
+            encoding: 'utf8',
+            timeout: 2000,
+        });
+        const pidMatches = [...out.matchAll(/pid=(\d+)/g)];
+        for (const match of pidMatches) {
+            const pid = Number(match[1]);
+            if (!pid || pid === process.pid) continue;
+            // ONLY kill if it's an orphaned java/minecraft process (never touch unrelated system daemons!)
+            // AND never kill another currently managed server's PID!
+            let ownedByOtherManaged = false;
+            for (const [otherUuid, other] of servers.entries()) {
+                if (otherUuid !== uuid && other.proc?.pid === pid) {
+                    ownedByOtherManaged = true;
+                    break;
+                }
+            }
+            if (ownedByOtherManaged) {
+                throw new Error(`Port ${port} is already in use by another running Astro Cloud server on this node. Assign a unique port allocation in the Network tab.`);
+            }
+            if (isProcessAliveAndMine(pid, uuid)) {
+                try { process.kill(pid, 'SIGTERM'); } catch {}
+            }
+        }
+    } catch (err) {
+        if ((err as Error).message.includes('already in use by another')) throw err;
+    }
+}
+
+function ensurePortInServerProperties(serverDir: string, port: number, name: string): void {
+    if (!isValidServerPort(port)) return;
+    const propsPath = path.join(serverDir, 'server.properties');
+    try {
+        if (!fs.existsSync(propsPath)) {
+            fs.writeFileSync(
+                propsPath,
+                `# Generated by Astro Cloud v4.0\nserver-port=${port}\nquery.port=${port}\nserver-ip=0.0.0.0\nmotd=${String(name || 'Astro Cloud Server').replace(/[\r\n]/g, ' ')}\nenforce-secure-profile=false\n`
+            );
+            return;
+        }
+        let raw = fs.readFileSync(propsPath, 'utf8');
+        if (/^server-port=/m.test(raw)) {
+            raw = raw.replace(/^server-port=.*$/m, `server-port=${port}`);
+        } else {
+            raw = `${raw.trimEnd()}\nserver-port=${port}\n`;
+        }
+        if (/^query\.port=/m.test(raw)) {
+            raw = raw.replace(/^query\.port=.*$/m, `query.port=${port}`);
+        }
+        fs.writeFileSync(propsPath, raw);
+    } catch {
+        // ignore
+    }
+}
+
+function waitForExit(uuid: string, timeoutMs = 20_000): Promise<boolean> {
+    return new Promise((resolve) => {
+        const start = Date.now();
+        const check = () => {
+            const m = getManaged(uuid);
+            const orphan = detectOrphanPid(uuid);
+            if (!m.proc && !orphan && m.state === 'offline') {
+                resolve(true);
+                return;
+            }
+            if (Date.now() - start >= timeoutMs) {
+                resolve(false);
+                return;
+            }
+            setTimeout(check, 250);
+        };
+        check();
+    });
+}
+
+async function stopServerGracefully(uuid: string, forceKill = false): Promise<void> {
+    const m = getManaged(uuid);
+    m.manualStop = true;
+    if (m.restartTimer) {
+        clearTimeout(m.restartTimer);
+        m.restartTimer = undefined;
+    }
+    if (m.startFallbackTimer) {
+        clearTimeout(m.startFallbackTimer);
+        m.startFallbackTimer = undefined;
+    }
+
+    const orphanPid = !m.proc ? detectOrphanPid(uuid) : null;
+    if (!m.proc && !orphanPid) {
+        setState(uuid, 'offline');
+        return;
+    }
+
+    setState(uuid, 'stopping');
+
+    if (m.proc) {
+        if (forceKill) {
+            emitEvent(uuid, 'console output', '[astro-node] Force killing server process (SIGKILL)...');
+            try { m.proc.kill('SIGKILL'); } catch {}
+            await waitForExit(uuid, 5000);
+            return;
+        }
+        emitEvent(uuid, 'console output', '[astro-node] Sending graceful stop command...');
+        try {
+            m.proc.stdin?.write('stop\n');
+            m.proc.stdin?.write('end\n');
+        } catch {}
+        const exitedClean = await waitForExit(uuid, 18_000);
+        if (!exitedClean && m.proc) {
+            emitEvent(uuid, 'console output', '[astro-node] Graceful stop timed out; sending SIGTERM...');
+            try { m.proc.kill('SIGTERM'); } catch {}
+            const exitedTerm = await waitForExit(uuid, 6000);
+            if (!exitedTerm && m.proc) {
+                emitEvent(uuid, 'console output', '[astro-node] Sending SIGKILL...');
+                try { m.proc.kill('SIGKILL'); } catch {}
+                await waitForExit(uuid, 3000);
+            }
+        }
+    } else if (orphanPid) {
+        emitEvent(uuid, 'console output', `[astro-node] Stopping detached process (PID ${orphanPid})...`);
+        try { process.kill(orphanPid, forceKill ? 'SIGKILL' : 'SIGTERM'); } catch {}
+        const deadline = Date.now() + (forceKill ? 3000 : 12_000);
+        while (Date.now() < deadline && isProcessAliveAndMine(orphanPid, uuid)) {
+            await new Promise((r) => setTimeout(r, 250));
+        }
+        if (isProcessAliveAndMine(orphanPid, uuid)) {
+            try { process.kill(orphanPid, 'SIGKILL'); } catch {}
+        }
+        fs.rmSync(getPidFilePath(uuid), { force: true });
+        setState(uuid, 'offline');
+    }
+}
+
+async function startServerProcess(uuid: string, meta: Record<string, any>): Promise<void> {
+    if (startingLocks.has(uuid)) {
+        emitEvent(uuid, 'console output', '[astro-node] Start already in progress; ignoring duplicate click.');
+        return;
+    }
+    const m = getManaged(uuid);
+    if (m.proc || (m.state === 'running' && detectOrphanPid(uuid))) {
+        emitEvent(uuid, 'status', m.state);
+        return;
+    }
+
+    startingLocks.add(uuid);
+    m.manualStop = false;
+    m.lastMeta = meta;
+
+    try {
+        const dir = getServerDir(uuid);
+        const sw = String(meta.software || 'paper').toLowerCase();
+        const mcVer = String(meta.mcVersion || 'latest');
+        const jar = sanitizeJarFilename(meta.jarFile, 'server.jar');
+        const port = isValidServerPort(meta.port) ? Number(meta.port) : 25565;
+        const name = String(meta.name || 'Astro Cloud Server');
+        const memMb = Math.max(0, Number(meta.memory || 0));
+
+        clearOrphanMinecraftOnPort(port, uuid);
+        setState(uuid, 'starting');
+        emitEvent(uuid, 'console output', `container@astro-cloud~ Preparing server on remote node (port ${port})...`);
+
+        // Ensure EULA accepted & unique server port written
+        const eulaPath = path.join(dir, 'eula.txt');
+        if (!fs.existsSync(eulaPath)) {
+            fs.writeFileSync(eulaPath, 'eula=true\n');
+        }
+        ensurePortInServerProperties(dir, port, name);
+
+        const jarPath = path.join(dir, jar);
+        if (!fs.existsSync(jarPath) && !fs.existsSync(path.join(dir, 'run.sh'))) {
+            emitEvent(uuid, 'console output', `[astro-node] Downloading ${sw} (${mcVer})...`);
+            await installMinecraftServer({
+                serverDir: dir,
+                software: sw as SupportedSoftware,
+                mcVersion: mcVer,
+                jarFile: jar,
+                serverPort: port,
+                serverName: name,
+                acceptEula: true,
+                onLog: (l) => emitEvent(uuid, 'console output', l),
+            });
+            invalidateDiskCache(uuid);
+        }
+
+        // Auto-install or auto-repair Minekube Connect (allow-offline-mode-players, connection-throttle: -1, enforce-secure-profile=false)
+        await ensureMinekubeAutoInstalled(
+            uuid,
+            dir,
+            sw,
+            (l) => emitEvent(uuid, 'console output', l),
+            true // CRITICAL: skipDbUpdate = true on remote agent!
+        );
+
+        let javaBin = 'java';
+        try {
+            const imgStr = String(meta.image || 'java:auto');
+            const javaCheck = await ensureJavaRuntime(
+                { requestedImage: imgStr, mcVersion: mcVer },
+                (l) => emitEvent(uuid, 'console output', l)
+            );
+            if (javaCheck.runtime?.path) javaBin = javaCheck.runtime.path;
+        } catch (err) {
+            emitEvent(uuid, 'console output', `[astro-node] Java auto-select note: ${(err as Error).message}; using system java`);
+        }
+
+        const totalHostMb = Math.floor(os.totalmem() / (1024 * 1024));
+        // Prevent 2 "unlimited" servers from starving the host OS & triggering OOM killer!
+        const safeCapMb = Math.max(1024, Math.floor(totalHostMb * 0.65));
+        const xmxMb = memMb > 0 ? Math.min(memMb, Math.max(512, totalHostMb - 512)) : Math.min(4096, safeCapMb);
+        const xmsMb = Math.min(512, Math.max(256, Math.floor(xmxMb / 4)));
+
+        const javaArgs = [
+            `-Xms${xmsMb}M`,
+            `-Xmx${xmxMb}M`,
+            '-XX:+UseG1GC',
+            '-XX:+ParallelRefProcEnabled',
+            '-XX:MaxGCPauseMillis=200',
+            '-XX:+UnlockExperimentalVMOptions',
+            '-XX:+DisableExplicitGC',
+            '-Dterminal.jline=false',
+            '-Dterminal.ansi=true',
+            '-jar',
+            jar,
+            ...(sw === 'velocity' || sw === 'bungeecord' ? [] : ['nogui']),
+        ];
+
+        const useRunSh = !fs.existsSync(jarPath) && fs.existsSync(path.join(dir, 'run.sh'));
+        const spawnCmd = useRunSh ? 'bash' : javaBin;
+        const spawnArgs = useRunSh ? ['run.sh', 'nogui'] : javaArgs;
+
+        emitEvent(uuid, 'console output', `container@astro-cloud~ ${path.basename(spawnCmd)} -Xms${xmsMb}M -Xmx${xmxMb}M ...`);
+
+        const child = spawn(spawnCmd, spawnArgs, {
+            cwd: dir,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            detached: DETACH_ON_SHUTDOWN,
+            env: {
+                PATH: `${path.dirname(javaBin)}:${process.env.PATH || '/usr/local/bin:/usr/bin:/bin'}`,
+                HOME: dir,
+                TERM: 'xterm-256color',
+                LANG: 'en_US.UTF-8',
+                LC_ALL: 'en_US.UTF-8',
+            },
+        });
+
+        m.proc = child;
+        m.startedAt = Date.now();
+        m.cpuSample = undefined;
+        m.lastCpuPct = 0;
+
+        if (child.pid) {
+            fs.writeFileSync(getPidFilePath(uuid), String(child.pid));
+        }
+
+        const handleData = (buf: Buffer) => {
+            const text = buf.toString('utf8');
+            for (const rawLine of text.split(/\r?\n/)) {
+                if (!rawLine) continue;
+                emitEvent(uuid, 'console output', rawLine);
+                if (m.state === 'starting') {
+                    const plain = rawLine.replace(/\u001b\[[0-9;]*m/g, '');
+                    if (
+                        /\bDone \([^)]+\)! For help/i.test(plain) ||
+                        /Listening on \//i.test(plain) ||
+                        /Connected to Minekube/i.test(plain)
+                    ) {
+                        if (m.startFallbackTimer) {
+                            clearTimeout(m.startFallbackTimer);
+                            m.startFallbackTimer = undefined;
+                        }
+                        setState(uuid, 'running');
+                    }
+                }
+            }
+        };
+
+        child.stdout?.on('data', handleData);
+        child.stderr?.on('data', handleData);
+
+        child.on('error', (err) => {
+            emitEvent(uuid, 'console output', `[astro-node] Process launch error: ${err.message}`);
+            m.proc = null;
+            fs.rmSync(getPidFilePath(uuid), { force: true });
+            setState(uuid, 'offline');
+        });
+
+        child.on('exit', (code, sig) => {
+            if (m.startFallbackTimer) {
+                clearTimeout(m.startFallbackTimer);
+                m.startFallbackTimer = undefined;
+            }
+            m.proc = null;
+            m.startedAt = 0;
+            fs.rmSync(getPidFilePath(uuid), { force: true });
+            const wasManual = m.manualStop;
+            setState(uuid, 'offline');
+            emitEvent(uuid, 'console output', `container@astro-cloud~ Server stopped (code=${code ?? 'null'}, signal=${sig ?? 'none'}).`);
+            flushLogBatch(m);
+
+            // Auto-restart on unexpected crash (up to 3 times within 90s)
+            if (!wasManual && code !== 0 && sig !== 'SIGKILL' && m.lastMeta) {
+                const now = Date.now();
+                m.crashTimestamps = m.crashTimestamps.filter((t) => now - t < 90_000);
+                m.crashTimestamps.push(now);
+                if (m.crashTimestamps.length <= 3) {
+                    emitEvent(
+                        uuid,
+                        'console output',
+                        `[astro-node] Unexpected exit detected (crash ${m.crashTimestamps.length}/3). Auto-restarting in 4s...`
+                    );
+                    m.restartTimer = setTimeout(() => {
+                        m.restartTimer = undefined;
+                        if (!m.manualStop && !m.proc) {
+                            void startServerProcess(uuid, m.lastMeta!).catch((e) =>
+                                emitEvent(uuid, 'console output', `[astro-node] Auto-restart failed: ${(e as Error).message}`)
+                            );
+                        }
+                    }, 4000);
+                } else {
+                    emitEvent(
+                        uuid,
+                        'console output',
+                        '[astro-node] Server crashed 3+ times in 90s. Auto-restart paused so you can inspect console errors.'
+                    );
+                }
+            }
+        });
+
+        // Smart 60s fallback only if JVM stays alive without emitting standard "Done!" line
+        m.startFallbackTimer = setTimeout(() => {
+            m.startFallbackTimer = undefined;
+            if (m.proc && m.state === 'starting') {
+                setState(uuid, 'running');
+            }
+        }, 60_000);
+    } catch (err) {
+        emitEvent(uuid, 'console output', `[astro-node] Startup failed: ${(err as Error).message}`);
+        setState(uuid, 'offline');
+        throw err;
+    } finally {
+        startingLocks.delete(uuid);
+    }
+}
+
+function authMiddleware(req: Request, res: Response, next: () => void): void {
+    const auth = String(req.headers.authorization || '');
+    const supplied = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!supplied || !safeEqual(supplied, EXPECTED_AUTH)) {
+        res.status(401).json({ error: 'Unauthorized node agent token' });
         return;
     }
     next();
 }
 
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '50mb' }));
 app.use(express.text({ type: 'text/plain', limit: '50mb' }));
 
-app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, agent: 'astro-node', version: AGENT_VERSION, uptime: process.uptime() });
+app.get('/health', (_req, res) => {
+    res.json({
+        ok: true,
+        version: AGENT_VERSION,
+        hostname: os.hostname(),
+        cpus: os.cpus().length,
+        totalMemMb: Math.round(os.totalmem() / 1024 / 1024),
+        freeMemMb: Math.round(os.freemem() / 1024 / 1024),
+        activeServers: Array.from(servers.values()).filter((s) => s.state === 'running' || s.state === 'starting').length,
+    });
 });
 
-app.use('/agent', requireAgentAuth);
+app.use('/agent', authMiddleware);
 
-app.post('/agent/servers/:uuid/power', async (req, res) => {
-    const uuid = req.params.uuid;
-    const { action, serverMeta } = req.body || {};
-    const p = getProc(uuid);
-    const serverDir = getSafeServerDir(uuid);
+// ==================== POWER, COMMANDS, STATS, DELETE ====================
+
+app.get('/agent/servers/:uuid/resources', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const m = getManaged(uuid);
+    const pid = m.proc?.pid || detectOrphanPid(uuid);
+    if (!pid && m.state !== 'offline' && !startingLocks.has(uuid)) {
+        m.state = 'offline';
+    } else if (pid && m.state === 'offline') {
+        m.state = 'running';
+    }
+    const memBytes = pid ? readProcMemoryBytes(pid) : 0;
+    const cpuAbsolute = pid ? readProcCpuPercent(m, pid) : 0;
+    const diskBytes = getCachedDiskBytes(uuid);
+
+    res.json({
+        state: m.state,
+        is_suspended: false,
+        pid: pid || null,
+        memory_bytes: memBytes,
+        memory_limit_bytes: Number(m.lastMeta?.memory || 0) * 1024 * 1024,
+        cpu_absolute: cpuAbsolute,
+        disk_bytes: diskBytes,
+        network: { rx_bytes: 0, tx_bytes: 0 },
+        uptime: m.startedAt && (m.state === 'running' || m.state === 'starting') ? Date.now() - m.startedAt : 0,
+        tps: m.state === 'running' ? 20.0 : 0,
+        players: Array.from(m.onlinePlayers),
+    });
+});
+
+app.get('/agent/servers/:uuid/players', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const m = getManaged(uuid);
+    const readJsonArr = (file: string) => {
+        try {
+            const p = path.join(dir, file);
+            return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
+        } catch {
+            return [];
+        }
+    };
+    res.json({
+        online: Array.from(m.onlinePlayers),
+        ops: readJsonArr('ops.json'),
+        whitelist: readJsonArr('whitelist.json'),
+        bannedPlayers: readJsonArr('banned-players.json'),
+        bannedIps: readJsonArr('banned-ips.json'),
+    });
+});
+
+app.post('/agent/servers/:uuid/players/action', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const m = getManaged(uuid);
+    const action = String(req.body?.action || '').toLowerCase();
+    const rawTarget = String(req.body?.player || req.body?.target || '').trim();
+    const reason = String(req.body?.reason || '').replace(/[\r\n]/g, ' ').slice(0, 120);
+    if (!/^[A-Za-z0-9_.:-]{1,48}$/.test(rawTarget)) {
+        res.status(400).json({ error: 'Invalid player name or IP.' });
+        return;
+    }
+    const cmdMap: Record<string, string> = {
+        op: `op ${rawTarget}`,
+        deop: `deop ${rawTarget}`,
+        kick: reason ? `kick ${rawTarget} ${reason}` : `kick ${rawTarget}`,
+        ban: reason ? `ban ${rawTarget} ${reason}` : `ban ${rawTarget}`,
+        unban: `pardon ${rawTarget}`,
+        pardon: `pardon ${rawTarget}`,
+        banip: `ban-ip ${rawTarget}`,
+        unbanip: `pardon-ip ${rawTarget}`,
+        whitelist_add: `whitelist add ${rawTarget}`,
+        whitelist_remove: `whitelist remove ${rawTarget}`,
+        gamemode_survival: `gamemode survival ${rawTarget}`,
+        gamemode_creative: `gamemode creative ${rawTarget}`,
+        gamemode_spectator: `gamemode spectator ${rawTarget}`,
+        heal: `effect give ${rawTarget} minecraft:instant_health 1 10`,
+        kill: `kill ${rawTarget}`,
+    };
+    const cmd = cmdMap[action];
+    if (!cmd) {
+        res.status(400).json({ error: `Unsupported player action: ${action}` });
+        return;
+    }
+    if (!m.proc?.stdin?.writable) {
+        res.status(409).json({ error: 'Server must be running to execute player actions.' });
+        return;
+    }
+    m.proc.stdin.write(cmd + '\n');
+    res.json({ ok: true, command: cmd });
+});
+
+app.post('/agent/servers/:uuid/power', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const action = String(req.body?.action || '').toLowerCase();
+    const meta = req.body?.serverMeta || {};
 
     try {
-        if (action === 'start' || action === 'restart') {
-            if (p.process && action === 'restart') {
-                p.process.kill('SIGTERM');
-                await new Promise((r) => setTimeout(r, 1500));
-            }
-            if (p.process) {
-                res.json({ ok: true, state: p.state });
-                return;
-            }
-            const mcVersion = String(serverMeta?.mcVersion || 'latest');
-            const software = String(serverMeta?.software || 'paper') as SupportedSoftware;
-            const jarFile = String(serverMeta?.jarFile || 'server.jar');
-            const port = Number(serverMeta?.port || 25565);
-            const name = String(serverMeta?.name || 'Astro Cloud Server');
-            const memory = Number(serverMeta?.memory || 0);
-
-            p.state = 'starting';
-            p.startedAt = Date.now();
-            emitProc(p, 'status', 'starting');
-            res.json({ ok: true, state: 'starting' });
-
+        if (action === 'start') {
+            void startServerProcess(uuid, meta).catch((e) =>
+                emitEvent(uuid, 'console output', `[astro-node] Start error: ${(e as Error).message}`)
+            );
+        } else if (action === 'stop') {
+            void stopServerGracefully(uuid, false);
+        } else if (action === 'kill') {
+            await stopServerGracefully(uuid, true);
+        } else if (action === 'restart') {
             void (async () => {
-                try {
-                    if (!fs.existsSync(path.join(serverDir, jarFile))) {
-                        emitProc(p, 'daemon message', `Installing ${software} (${mcVersion})...`);
-                        await installMinecraftServer({
-                            serverDir,
-                            software,
-                            mcVersion,
-                            jarFile,
-                            serverPort: port,
-                            serverName: name,
-                            onLog: (line) => emitProc(p, 'console output', line),
-                        });
-                    }
-                    writeServerProperties(serverDir, port, name);
-                    writeEulaFile(serverDir, true);
-
-                    await ensureMinekubeAutoInstalled(uuid, serverDir, software, (line) => emitProc(p, 'daemon message', line));
-
-                    try {
-                        const propsPath = path.join(serverDir, 'server.properties');
-                        if (fs.existsSync(propsPath) && /^online-mode\s*=\s*false/mi.test(fs.readFileSync(propsPath, 'utf8'))) {
-                            void startCrackedBoreTunnel(uuid, port)
-                                .then((b) => {
-                                    if (b.endpoint) {
-                                        emitProc(p, 'daemon message', `[Astro Cloud] Cracked + Premium Direct IP ready: ${b.endpoint}`);
-                                    }
-                                })
-                                .catch(() => {});
-                        }
-                    } catch {}
-
-                    const portInUse = await new Promise<boolean>((resolve) => {
-                        const probe = net.createServer();
-                        probe.once('error', () => resolve(true));
-                        probe.once('listening', () => {
-                            probe.close(() => resolve(false));
-                        });
-                        probe.listen(port, '0.0.0.0');
-                    });
-                    if (portInUse && process.platform !== 'win32') {
-                        try {
-                            execSync(`fuser -k ${port}/tcp 2>/dev/null || lsof -ti :${port} | xargs -r kill -9 2>/dev/null || true`, { stdio: 'ignore' });
-                            await new Promise((r) => setTimeout(r, 400));
-                        } catch {
-                            // ignore
-                        }
-                    }
-
-                    const javaCheck = await ensureJavaRuntime({ mcVersion }, (line) => emitProc(p, 'console output', line));
-                    if (!javaCheck.runtime || !javaCheck.compatible) {
-                        throw new Error(javaCheck.reason || 'No compatible Java runtime');
-                    }
-
-                    const jvmArgs = buildSafeServerJavaArgs(
-                        serverMeta?.startup || `java -Xms128M -jar ${jarFile} nogui`,
-                        { SERVER_JARFILE: jarFile, SERVER_MEMORY: String(memory) },
-                        memory
-                    );
-
-                    const child = spawn(javaCheck.runtime.path, jvmArgs, {
-                        cwd: serverDir,
-                        stdio: ['pipe', 'pipe', 'pipe'],
-                    });
-                    p.process = child;
-
-                    const onText = (chunk: Buffer) => {
-                        for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-                            if (!line.trim()) continue;
-                            playerManager.ingestLogLine(uuid, line);
-                            ingestMinekubeLogLine(uuid, line);
-                            emitProc(p, 'console output', line);
-                            if (p.state === 'starting' && line.includes(')! For help, type ')) {
-                                p.state = 'running';
-                                emitProc(p, 'status', 'running');
-                            }
-                        }
-                    };
-                    child.stdout?.on('data', onText);
-                    child.stderr?.on('data', onText);
-                    setTimeout(() => {
-                        if (p.process === child && p.state === 'starting') {
-                            p.state = 'running';
-                            emitProc(p, 'status', 'running');
-                        }
-                    }, 5000);
-                    child.on('close', (code) => {
-                        stopCrackedBoreTunnel(uuid);
-                        playerManager.clearOnline(uuid);
-                        p.process = null;
-                        p.state = 'offline';
-                        p.startedAt = null;
-                        emitProc(p, 'status', 'offline');
-                        emitProc(p, 'daemon message', `Process exited (code=${code ?? 'null'})`);
-                    });
-                } catch (err: any) {
-                    p.process = null;
-                    p.state = 'offline';
-                    emitProc(p, 'daemon message', `Start error: ${err?.message || String(err)}`);
-                    emitProc(p, 'status', 'offline');
-                }
-            })();
+                await stopServerGracefully(uuid, false);
+                await new Promise((r) => setTimeout(r, 800));
+                await startServerProcess(uuid, meta);
+            })().catch((e) => emitEvent(uuid, 'console output', `[astro-node] Restart error: ${(e as Error).message}`));
+        } else {
+            res.status(400).json({ error: `Unknown power action: ${action}` });
             return;
-        } else if (action === 'stop' || action === 'kill') {
-            if (!p.process) {
-                p.state = 'offline';
-                emitProc(p, 'status', 'offline');
-            } else if (action === 'kill') {
-                p.process.kill('SIGKILL');
-            } else {
-                p.state = 'stopping';
-                emitProc(p, 'status', 'stopping');
-                p.process.stdin?.write('stop\n');
-            }
         }
-        res.json({ ok: true, state: p.state });
+        res.status(204).end();
     } catch (err) {
         res.status(500).json({ error: (err as Error).message });
     }
 });
 
-app.post('/agent/servers/:uuid/command', (req, res) => {
-    const p = getProc(req.params.uuid);
-    const cmd = String(req.body?.command || '').trim();
-    if (!p.process || !p.process.stdin?.writable) {
-        res.status(400).json({ error: 'Server is offline on remote node' });
+app.post('/agent/servers/:uuid/command', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const cmd = String(req.body?.command || '');
+    const m = getManaged(uuid);
+    if (m.proc?.stdin?.writable) {
+        m.proc.stdin.write(cmd + '\n');
+        res.status(204).end();
         return;
     }
-    p.process.stdin.write(cmd + '\n');
-    res.status(204).end();
+    res.status(409).json({ error: 'Server console is not running or attached on this node.' });
 });
 
-app.get('/agent/servers/:uuid/resources', (req, res) => {
-    const p = getProc(req.params.uuid);
-    let memBytes = 0;
-    if (p.process?.pid && process.platform === 'linux') {
-        try {
-            const st = fs.readFileSync(`/proc/${p.process.pid}/status`, 'utf8');
-            const m = st.match(/VmRSS:\s+(\d+)\s+kB/);
-            if (m) memBytes = Number(m[1]) * 1024;
-        } catch {}
-    }
-    res.json({
-        state: p.state,
-        uptime: p.startedAt ? Date.now() - p.startedAt : 0,
-        memory_bytes: memBytes,
-        cpu_absolute: 0,
-        disk_bytes: 0,
-        network: { rx_bytes: 0, tx_bytes: 0 },
-    });
-});
-
-app.get('/agent/servers/:uuid/players', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    res.json(playerManager.getSnapshot(req.params.uuid, dir));
-});
-
-app.post('/agent/servers/:uuid/players/action', (req, res) => {
-    const p = getProc(req.params.uuid);
-    if (!p.process || !p.process.stdin?.writable) {
-        res.status(400).json({ error: 'Server must be running to run player commands' });
-        return;
-    }
-    const { action, ...rest } = req.body || {};
-    const built = playerManager.buildPlayerCommand(String(action || ''), rest);
-    p.process.stdin.write(built.command + '\n');
-    res.json({ ok: true, command: built.command, summary: built.eventSummary });
-});
-
-app.post('/agent/servers/:uuid/software', async (req, res) => {
-    const uuid = req.params.uuid;
-    const p = getProc(uuid);
-    if (p.process) {
-        p.process.kill('SIGTERM');
-        await new Promise((r) => setTimeout(r, 2000));
-    }
-    const dir = getSafeServerDir(uuid);
-    const { software, mcVersion, jarFile, port, name } = req.body || {};
-    const out = await installMinecraftServer({
-        serverDir: dir,
-        software: software as SupportedSoftware,
-        mcVersion: String(mcVersion || 'latest'),
-        jarFile: String(jarFile || 'server.jar'),
-        serverPort: Number(port || 25565),
-        serverName: String(name || 'Astro Cloud Server'),
-        onLog: (line) => emitProc(p, 'console output', line),
-    });
-    res.json({ ok: true, installedMcVersion: out.installedMcVersion });
-});
-
-app.get('/agent/servers/:uuid/minekube', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    res.json(getMinekubeStatus(req.params.uuid, dir, String(req.query.software || 'paper')));
-});
-
-app.post('/agent/servers/:uuid/minekube', async (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const out = await installMinekubeConnect(req.params.uuid, dir, String(req.body?.software || 'paper'), req.body?.customEndpoint);
-    res.json(out);
-});
-
-app.delete('/agent/servers/:uuid/minekube', async (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    await removeMinekubeConnect(req.params.uuid, dir);
-    res.status(204).end();
-});
-
-app.post('/agent/servers/:uuid/minekube/bore', async (req, res) => {
-    const out = await startCrackedBoreTunnel(req.params.uuid, Number(req.body?.port || 25565));
-    res.json(out);
-});
-
-app.delete('/agent/servers/:uuid/minekube/bore', (_req, res) => {
-    stopCrackedBoreTunnel(_req.params.uuid);
-    res.status(204).end();
-});
-
-app.get('/agent/servers/:uuid/files/list', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const target = safeFilePath(dir, String(req.query.directory || '/'));
-    const entries = fs.existsSync(target) ? fs.readdirSync(target, { withFileTypes: true }) : [];
-    res.json(
-        entries.map((e) => {
-            const st = fs.statSync(path.join(target, e.name));
-            return {
-                name: e.name,
-                isFile: e.isFile(),
-                isDirectory: e.isDirectory(),
-                size: st.size,
-                modifiedAt: st.mtime.toISOString(),
-            };
-        })
-    );
-});
-
-app.get('/agent/servers/:uuid/files/contents', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const target = safeFilePath(dir, String(req.query.file || ''));
-    res.type('text/plain').send(fs.readFileSync(target, 'utf8'));
-});
-
-app.post('/agent/servers/:uuid/files/write', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const target = safeFilePath(dir, String(req.query.file || ''));
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
-    res.status(204).end();
-});
-
-app.post('/agent/servers/:uuid/files/create-folder', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const rootDir = String(req.body?.root || '/');
-    const name = String(req.body?.name || '').replace(/[/\\]/g, '');
-    if (name) {
-        fs.mkdirSync(safeFilePath(dir, path.posix.join(rootDir, name)), { recursive: true });
-    }
-    res.status(204).end();
-});
-
-app.put('/agent/servers/:uuid/files/rename', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const rootDir = String(req.body?.root || '/');
-    for (const item of Array.isArray(req.body?.files) ? req.body.files : []) {
-        const from = safeFilePath(dir, path.posix.join(rootDir, String(item.from || '')));
-        const to = safeFilePath(dir, path.posix.join(rootDir, String(item.to || '')));
-        if (fs.existsSync(from)) fs.renameSync(from, to);
-    }
-    res.status(204).end();
-});
-
-app.post('/agent/servers/:uuid/files/delete', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const rootDir = String(req.body?.root || '/');
-    for (const name of Array.isArray(req.body?.files) ? req.body.files : []) {
-        const target = safeFilePath(dir, path.posix.join(rootDir, String(name)));
-        fs.rmSync(target, { recursive: true, force: true });
-    }
-    res.status(204).end();
-});
-
-app.post('/agent/servers/:uuid/plugins/install', async (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const { projectId, software, mcVersion } = req.body || {};
-    const out = await installModrinthProject(String(projectId), dir, String(software || 'paper'), mcVersion);
-    res.json(out);
-});
-
-app.get('/agent/servers/:uuid/online-mode', (req, res) => {
-    const dir = getSafeServerDir(req.params.uuid);
-    const propsPath = path.join(dir, 'server.properties');
-    let onlineMode = true;
+app.delete('/agent/servers/:uuid', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
     try {
-        if (fs.existsSync(propsPath)) {
-            const m = fs.readFileSync(propsPath, 'utf8').match(/^online-mode=(true|false)/m);
-            if (m) onlineMode = m[1] === 'true';
-        }
-    } catch {}
-    res.json({ onlineMode });
+        await stopServerGracefully(uuid, true);
+        stopCrackedBoreTunnel(uuid);
+        await stopServerCfTunnel(uuid, true);
+        servers.delete(uuid);
+        diskCache.delete(uuid);
+        await Promise.allSettled([
+            fs.promises.rm(path.join(SERVERS_DIR, uuid), { recursive: true, force: true }),
+            fs.promises.rm(path.join(BACKUPS_DIR, uuid), { recursive: true, force: true }),
+            fs.promises.rm(getLogFilePath(uuid), { force: true }),
+            fs.promises.rm(`${getLogFilePath(uuid)}.old`, { force: true }),
+        ]);
+        res.status(204).end();
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
 });
 
-app.post('/agent/servers/:uuid/online-mode', (req, res) => {
-    const onlineMode = Boolean(req.body?.onlineMode);
-    const dir = getSafeServerDir(req.params.uuid);
-    const propsPath = path.join(dir, 'server.properties');
-    const setProp = (raw: string, key: string, val: string) =>
-        new RegExp(`^${key}=`, 'm').test(raw)
-            ? raw.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${val}`)
-            : `${raw.trimEnd()}\n${key}=${val}\n`;
-    let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
-    raw = setProp(raw, 'online-mode', onlineMode ? 'true' : 'false');
-    raw = setProp(raw, 'enforce-secure-profile', onlineMode ? 'true' : 'false');
-    fs.writeFileSync(propsPath, raw);
-    for (const rel of ['plugins/connect/config.yml', 'plugins/MinekubeConnect/config.yml', 'plugins/Gate/config.yml']) {
-        const p = path.join(dir, rel);
-        if (!fs.existsSync(p)) continue;
-        let cfg = fs.readFileSync(p, 'utf8');
-        if (/allowOfflineModePlayers\s*:/i.test(cfg)) {
-            cfg = cfg.replace(/allowOfflineModePlayers\s*:\s*(true|false)/gi, `allowOfflineModePlayers: ${!onlineMode}`);
-        } else if (rel.includes('plugins/connect/')) {
-            if (/^connect:\s*$/m.test(cfg)) {
-                cfg = cfg.replace(/^connect:\s*$/m, `connect:\n  allowOfflineModePlayers: ${!onlineMode}`);
-            } else {
-                cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
+// ==================== SOFTWARE & PLUGINS ====================
+
+app.post('/agent/servers/:uuid/software', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const { software, mcVersion, jarFile, port, name, wipeOldJar, wipeWorld } = req.body || {};
+    try {
+        const safeJar = sanitizeJarFilename(jarFile, 'server.jar');
+        await stopServerGracefully(uuid, false);
+
+        if (wipeOldJar) {
+            const targetJar = path.join(dir, safeJar);
+            if (fs.existsSync(targetJar)) await fs.promises.rm(targetJar, { force: true });
+        }
+        if (wipeWorld) {
+            for (const w of ['world', 'world_nether', 'world_the_end']) {
+                const wp = path.join(dir, w);
+                if (fs.existsSync(wp)) await fs.promises.rm(wp, { recursive: true, force: true });
             }
         }
-        if (/onlineMode\s*:/i.test(cfg)) {
-            cfg = cfg.replace(/onlineMode\s*:\s*(true|false)/gi, `onlineMode: ${onlineMode}`);
-        }
-        fs.writeFileSync(p, cfg);
+        const result = await installMinecraftServer({
+            serverDir: dir,
+            software: String(software || 'paper') as SupportedSoftware,
+            mcVersion: String(mcVersion || 'latest'),
+            jarFile: safeJar,
+            serverPort: isValidServerPort(port) ? Number(port) : 25565,
+            serverName: String(name || 'Astro Cloud Server'),
+            acceptEula: true,
+            onLog: (l) => emitEvent(uuid, 'console output', l),
+        });
+        invalidateDiskCache(uuid);
+        res.json({ ok: true, installedMcVersion: result.installedMcVersion, result });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
     }
-    res.json({ ok: true, onlineMode });
 });
 
-app.post('/agent/servers/:uuid/motd', (req, res) => {
-    const motd = String(req.body?.motd || '').trim();
-    const dir = getSafeServerDir(req.params.uuid);
+app.get('/agent/servers/:uuid/plugins', (req: Request, res: Response) => {
+    const dir = getServerDir(req.params.uuid);
+    const sw = String(req.query.software || 'paper');
+    const folder = ['fabric', 'forge', 'neoforge'].includes(sw.toLowerCase()) ? 'mods' : 'plugins';
+    const targetDir = path.join(dir, folder);
+    const items: Array<{ name: string; size: number; modifiedAt: string }> = [];
+    if (fs.existsSync(targetDir)) {
+        for (const e of fs.readdirSync(targetDir, { withFileTypes: true })) {
+            if (!e.isFile() || !e.name.toLowerCase().endsWith('.jar')) continue;
+            try {
+                const st = fs.statSync(path.join(targetDir, e.name));
+                items.push({ name: e.name, size: st.size, modifiedAt: st.mtime.toISOString() });
+            } catch {}
+        }
+    }
+    res.json({ folder, items });
+});
+
+app.post('/agent/servers/:uuid/plugins', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const { projectId, software, mcVersion } = req.body || {};
+    try {
+        const out = await installModrinthProject(
+            String(projectId),
+            dir,
+            String(software || 'paper'),
+            mcVersion ? String(mcVersion) : undefined
+        );
+        invalidateDiskCache(uuid);
+        res.json({ ok: true, ...out, version: out.versionNumber });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.delete('/agent/servers/:uuid/plugins/:filename', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const folder = req.query.folder === 'mods' ? 'mods' : 'plugins';
+    const base = path.basename(String(req.params.filename || ''));
+    if (!base || base === '.' || base === '..') {
+        res.status(400).json({ error: 'Invalid plugin filename' });
+        return;
+    }
+    const target = resolveServerPath(dir, `/${folder}/${base}`, false);
+    if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+    invalidateDiskCache(uuid);
+    res.status(204).end();
+});
+
+// ==================== MINEKUBE CONNECT, TOKEN, BORE, CF TUNNEL ====================
+
+app.get('/agent/servers/:uuid/minekube', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const sw = String(req.query.software || 'paper');
+    res.json(getMinekubeStatus(uuid, dir, sw));
+});
+
+app.post('/agent/servers/:uuid/minekube', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const { software, customEndpoint, token, onlineMode } = req.body || {};
+    try {
+        const out = await installMinekubeConnect(
+            uuid,
+            dir,
+            String(software || 'paper'),
+            customEndpoint ? String(customEndpoint) : undefined,
+            {
+                skipDbUpdate: true,
+                token: token !== undefined ? String(token) : undefined,
+                onlineMode: typeof onlineMode === 'boolean' ? onlineMode : undefined,
+            }
+        );
+        invalidateDiskCache(uuid);
+        res.json({ ok: true, ...out });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/minekube/token', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    try {
+        const token = String(req.body?.token ?? '');
+        const customEndpoint = req.body?.customEndpoint ? String(req.body.customEndpoint) : undefined;
+        const result = saveMinekubeToken(dir, token);
+        const onlineMode = readServerOnlineMode(dir);
+        const diagnostics = syncMinekubeOfflineMode(dir, onlineMode, customEndpoint);
+        res.json({ ok: true, ...result, diagnostics });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/minekube/repair', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const onlineMode = typeof req.body?.onlineMode === 'boolean' ? req.body.onlineMode : readServerOnlineMode(dir);
+    const diagnostics = syncMinekubeOfflineMode(dir, onlineMode);
+    res.json({ ok: true, diagnostics });
+});
+
+app.delete('/agent/servers/:uuid/minekube', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    await removeMinekubeConnect(uuid, dir, { skipDbUpdate: true });
+    invalidateDiskCache(uuid);
+    res.status(204).end();
+});
+
+app.post('/agent/servers/:uuid/minekube/bore', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const port = Number(req.body?.port || 25565);
+    try {
+        const out = await startCrackedBoreTunnel(uuid, port);
+        res.json(out);
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.delete('/agent/servers/:uuid/minekube/bore', (req: Request, res: Response) => {
+    stopCrackedBoreTunnel(sanitizeUuid(req.params.uuid));
+    res.status(204).end();
+});
+
+app.post('/agent/servers/:uuid/minekube/cf-tunnel', async (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const token = String(req.body?.token || '');
+    const hostname = String(req.body?.hostname || '');
+    try {
+        const out = await startServerCfTunnel(uuid, token, hostname, true);
+        res.json({ ok: true, ...out });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.delete('/agent/servers/:uuid/minekube/cf-tunnel', async (req: Request, res: Response) => {
+    await stopServerCfTunnel(sanitizeUuid(req.params.uuid), true);
+    res.status(204).end();
+});
+
+// ==================== ONLINE/OFFLINE MODE, MOTD & ICON ====================
+
+app.get('/agent/servers/:uuid/online-mode', (req: Request, res: Response) => {
+    const dir = getServerDir(req.params.uuid);
+    const status = getMinekubeStatus(sanitizeUuid(req.params.uuid), dir);
+    res.json({
+        onlineMode: status.diagnostics.onlineMode,
+        diagnostics: status.diagnostics,
+    });
+});
+
+app.post('/agent/servers/:uuid/online-mode', (req: Request, res: Response) => {
+    const uuid = sanitizeUuid(req.params.uuid);
+    const dir = getServerDir(uuid);
+    const onlineMode = Boolean(req.body?.onlineMode);
+    const diagnostics = syncMinekubeOfflineMode(dir, onlineMode);
+    const m = getManaged(uuid);
+    res.json({
+        ok: true,
+        onlineMode,
+        restartRequired: m.state === 'running' || m.state === 'starting',
+        diagnostics,
+    });
+});
+
+app.get('/agent/servers/:uuid/motd', (req: Request, res: Response) => {
+    const dir = getServerDir(req.params.uuid);
+    const propsPath = path.join(dir, 'server.properties');
+    let motd = 'A Minecraft Server — Powered by Astro Cloud';
+    if (fs.existsSync(propsPath)) {
+        const m = fs.readFileSync(propsPath, 'utf8').match(/^motd=(.*)$/m);
+        if (m) motd = m[1];
+    }
+    const iconPath = path.join(dir, 'server-icon.png');
+    res.json({ motd, hasIcon: fs.existsSync(iconPath) });
+});
+
+app.post('/agent/servers/:uuid/motd', (req: Request, res: Response) => {
+    const dir = getServerDir(req.params.uuid);
+    // Strip CR/LF to prevent server.properties newline injection
+    const motd = String(req.body?.motd ?? '')
+        .replace(/\r?\n/g, '\\n')
+        .slice(0, 512);
     const propsPath = path.join(dir, 'server.properties');
     let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
-    raw = /^motd=/m.test(raw) ? raw.replace(/^motd=.*$/m, `motd=${motd}`) : `${raw.trimEnd()}\nmotd=${motd}\n`;
+    if (/^motd=/m.test(raw)) {
+        raw = raw.replace(/^motd=.*$/m, `motd=${motd}`);
+    } else {
+        raw = `${raw.trimEnd()}\nmotd=${motd}\n`;
+    }
     fs.writeFileSync(propsPath, raw);
     res.json({ ok: true, motd });
 });
 
-app.post('/agent/servers/:uuid/icon', async (req, res) => {
-    const iconUrl = String(req.body?.iconUrl || '').trim();
-    const iconBase64 = String(req.body?.iconBase64 || '').trim();
-    const dir = getSafeServerDir(req.params.uuid);
-    const iconPath = path.join(dir, 'server-icon.png');
-    let buf: Buffer;
-    if (iconBase64) {
-        buf = Buffer.from(iconBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
-    } else {
-        const r = await fetch(iconUrl);
-        if (!r.ok) { res.status(400).json({ error: `HTTP ${r.status}` }); return; }
-        buf = Buffer.from(await r.arrayBuffer());
-    }
-    fs.writeFileSync(iconPath, buf);
-    res.json({ ok: true });
-});
-
-app.get('/agent/plugins/search', async (req, res) => {
-    const hits = await searchModrinthProjects(String(req.query.q || ''), String(req.query.software || 'paper'));
-    res.json({ hits });
-});
-
-const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
-
-server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url || '/', 'http://localhost');
-    const match = url.pathname.match(/^\/agent\/ws\/servers\/([a-f0-9-]+)\/?$/i);
-    const token = url.searchParams.get('token') || '';
-    if (!match || token !== `${NODE_TOKEN_ID}.${NODE_TOKEN}`) {
-        socket.destroy();
+app.get('/agent/servers/:uuid/icon', (req: Request, res: Response) => {
+    const iconPath = path.join(getServerDir(req.params.uuid), 'server-icon.png');
+    if (!fs.existsSync(iconPath)) {
+        res.status(404).json({ error: 'No icon found' });
         return;
     }
-    wss.handleUpgrade(request, socket, head, (ws) => {
-        const uuid = match[1];
-        const p = getProc(uuid);
-        const listener = (event: string, data: string) => {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ event, args: data ? [data] : [] }));
-            }
-        };
-        p.listeners.add(listener);
-        listener('status', p.state);
-        for (const l of p.logs) listener('console output', l);
-
-        ws.on('message', (raw) => {
-            try {
-                const msg = JSON.parse(raw.toString());
-                if (msg.event === 'send command' && p.process?.stdin?.writable) {
-                    p.process.stdin.write(String(msg.args?.[0] || '') + '\n');
-                }
-            } catch {
-                // ignore
-            }
-        });
-        ws.on('close', () => p.listeners.delete(listener));
-    });
+    const buf = fs.readFileSync(iconPath);
+    res.json({ dataUrl: `data:image/png;base64,${buf.toString('base64')}` });
 });
+
+app.post('/agent/servers/:uuid/icon', async (req: Request, res: Response) => {
+    const dir = getServerDir(req.params.uuid);
+    const rawUrl = String(req.body?.imageUrl || req.body?.iconUrl || '').trim();
+    const rawData = String(req.body?.imageData || req.body?.iconBase64 || '').trim();
+    try {
+        let buf: Buffer;
+        if (rawData) {
+            const b64 = rawData.includes(',') ? rawData.split(',')[1] : rawData;
+            buf = Buffer.from(b64, 'base64');
+            if (buf.length > 5 * 1024 * 1024) {
+                res.status(400).json({ error: 'Server icon exceeds 5 MB limit.' });
+                return;
+            }
+        } else if (rawUrl) {
+            const fetched = await safeFetchBuffer(rawUrl, {
+                maxBytes: 5 * 1024 * 1024,
+                timeoutMs: 15_000,
+                allowedContentTypes: ['image/'],
+            });
+            buf = fetched.buffer;
+        } else {
+            res.status(400).json({ error: 'Provide iconBase64/imageData or iconUrl/imageUrl' });
+            return;
+        }
+        await fs.promises.writeFile(path.join(dir, 'server-icon.png'), buf);
+        res.json({ ok: true, size: buf.length });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+// ==================== FULL SYMLINK-SAFE FILE MANAGER ====================
+
+app.get('/agent/servers/:uuid/files/list', async (req: Request, res: Response) => {
+    try {
+        const root = getServerDir(req.params.uuid);
+        const dir = normalizePosixPath(String(req.query.directory || '/'));
+        const target = resolveServerPath(root, dir, true);
+        const entries = await fs.promises.readdir(target, { withFileTypes: true });
+        const list = [];
+        for (const e of entries) {
+            const full = path.join(target, e.name);
+            try {
+                // lstat handles broken symlinks gracefully instead of throwing and blanking the Files tab!
+                const st = await fs.promises.lstat(full);
+                const isSymlink = st.isSymbolicLink();
+                let isDirectory = st.isDirectory();
+                let isFile = st.isFile();
+                let size = st.size;
+                if (isSymlink) {
+                    try {
+                        const realSt = await fs.promises.stat(full);
+                        isDirectory = realSt.isDirectory();
+                        isFile = realSt.isFile();
+                        size = realSt.size;
+                    } catch {
+                        isDirectory = false;
+                        isFile = false;
+                    }
+                }
+                const { mode, modeBits } = formatModeString(st.mode, isDirectory);
+                list.push({
+                    name: e.name,
+                    mode,
+                    modeBits,
+                    isFile,
+                    isDirectory,
+                    isSymlink,
+                    size: isFile ? size : 0,
+                    createdAt: st.birthtime.toISOString(),
+                    modifiedAt: st.mtime.toISOString(),
+                });
+            } catch {
+                // skip unreadable transient entry
+            }
+        }
+        list.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
+        res.json(list);
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.get('/agent/servers/:uuid/files/contents', async (req: Request, res: Response) => {
+    try {
+        const root = getServerDir(req.params.uuid);
+        const target = resolveServerPath(root, String(req.query.file || ''), true);
+        const st = await fs.promises.stat(target);
+        if (st.size > 15 * 1024 * 1024) {
+            res.status(413).json({ error: 'File too large to open in text editor (>15 MB). Download it instead.' });
+            return;
+        }
+        const content = await fs.promises.readFile(target, 'utf8');
+        res.type('text/plain').send(content);
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.get('/agent/servers/:uuid/files/download', async (req: Request, res: Response) => {
+    try {
+        const root = getServerDir(req.params.uuid);
+        const target = resolveServerPath(root, String(req.query.file || ''), true);
+        const st = await fs.promises.stat(target);
+        if (!st.isFile()) {
+            res.status(400).json({ error: 'Cannot download a directory; compress it first.' });
+            return;
+        }
+        if (st.size > 40 * 1024 * 1024) {
+            res.status(413).json({ error: 'Remote download exceeds 40 MB tunnel cap.' });
+            return;
+        }
+        const buf = await fs.promises.readFile(target);
+        res.json({ filename: path.basename(target), size: buf.length, base64: buf.toString('base64') });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/upload', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const directory = normalizePosixPath(String(req.body?.directory || '/'));
+        const filename = path.posix.basename(String(req.body?.filename || ''));
+        const base64 = String(req.body?.base64 || '');
+        if (!filename || filename === '.' || filename === '..') {
+            res.status(400).json({ error: 'Invalid filename' });
+            return;
+        }
+        const dest = resolveServerPath(root, path.posix.join(directory, filename), false);
+        const buf = Buffer.from(base64, 'base64');
+        await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+        if (req.body?.append) {
+            await fs.promises.appendFile(dest, buf);
+        } else {
+            await fs.promises.writeFile(dest, buf);
+        }
+        invalidateDiskCache(uuid);
+        res.json({ ok: true, name: filename, size: buf.length });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/write', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const target = resolveServerPath(root, String(req.query.file || ''), false);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        const content = typeof req.body === 'string' ? req.body : JSON.stringify(req.body, null, 2);
+        await fs.promises.writeFile(target, content, 'utf8');
+        invalidateDiskCache(uuid);
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/create-folder', async (req: Request, res: Response) => {
+    try {
+        const root = getServerDir(req.params.uuid);
+        const base = normalizePosixPath(String(req.body?.root || '/'));
+        const name = String(req.body?.name || '').trim();
+        if (!name || name.includes('..')) {
+            res.status(400).json({ error: 'Invalid folder name' });
+            return;
+        }
+        const target = resolveServerPath(root, path.posix.join(base, name), false);
+        await fs.promises.mkdir(target, { recursive: true });
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.put('/agent/servers/:uuid/files/rename', async (req: Request, res: Response) => {
+    try {
+        const root = getServerDir(req.params.uuid);
+        const base = normalizePosixPath(String(req.body?.root || '/'));
+        const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        for (const item of files) {
+            const src = resolveServerPath(root, path.posix.join(base, String(item.from || '')), true);
+            const dst = resolveServerPath(root, path.posix.join(base, String(item.to || '')), false);
+            await fs.promises.mkdir(path.dirname(dst), { recursive: true });
+            await fs.promises.rename(src, dst);
+        }
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/copy', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const src = resolveServerPath(root, String(req.body?.location || ''), true);
+        const dir = path.dirname(src);
+        const ext = path.extname(src);
+        const base = path.basename(src, ext);
+        let candidate = path.join(dir, `${base} copy${ext}`);
+        let idx = 1;
+        while (fs.existsSync(candidate)) {
+            candidate = path.join(dir, `${base} copy ${idx}${ext}`);
+            idx += 1;
+        }
+        await fs.promises.cp(src, candidate, { recursive: true });
+        invalidateDiskCache(uuid);
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/chmod', async (req: Request, res: Response) => {
+    try {
+        const root = getServerDir(req.params.uuid);
+        const base = normalizePosixPath(String(req.body?.root || '/'));
+        const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        for (const item of files) {
+            const target = resolveServerPath(root, path.posix.join(base, String(item.file || '')), true);
+            const modeInt = parseInt(String(item.mode || ''), 8);
+            if (Number.isNaN(modeInt)) throw new Error(`Invalid file mode: ${item.mode}`);
+            await fs.promises.chmod(target, modeInt);
+        }
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/delete', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const rootReal = fs.realpathSync(root);
+        const base = normalizePosixPath(String(req.body?.root || '/'));
+        const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        for (const f of files) {
+            const target = resolveServerPath(root, path.posix.join(base, String(f || '')), false);
+            if (target === rootReal) throw new Error('Cannot delete server root directory');
+            await fs.promises.rm(target, { recursive: true, force: true });
+        }
+        invalidateDiskCache(uuid);
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/compress', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const base = normalizePosixPath(String(req.body?.root || '/'));
+        const baseReal = resolveServerPath(root, base, true);
+        const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        const rels = files.map((f: string) => {
+            const r = resolveServerPath(root, path.posix.join(base, String(f)), true);
+            return path.relative(baseReal, r);
+        });
+        const archiveName = `archive-${new Date().toISOString().replace(/[:.]/g, '-')}.tar.gz`;
+        const archivePath = resolveServerPath(root, path.posix.join(base, archiveName), false);
+        await tar.c({ gzip: true, file: archivePath, cwd: baseReal }, rels);
+        const st = await fs.promises.stat(archivePath);
+        invalidateDiskCache(uuid);
+        res.json({
+            name: archiveName,
+            size: st.size,
+            isFile: true,
+            isDirectory: false,
+            createdAt: st.birthtime.toISOString(),
+            modifiedAt: st.mtime.toISOString(),
+        });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/decompress', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const base = normalizePosixPath(String(req.body?.root || '/'));
+        const baseReal = resolveServerPath(root, base, true);
+        const file = String(req.body?.file || '');
+        const archivePath = resolveServerPath(root, path.posix.join(base, file), true);
+
+        if (file.toLowerCase().endsWith('.zip')) {
+            const zip = new AdmZip(archivePath);
+            const entries = zip.getEntries();
+            if (entries.length > MAX_DECOMPRESS_ENTRIES) throw new Error('Archive exceeds entry limit.');
+            let total = 0;
+            for (const entry of entries) {
+                const unixMode = (entry.header.attr >>> 16) & 0o170000;
+                if (unixMode === 0o120000) throw new Error(`Refusing symlink entry: ${entry.entryName}`);
+                total += Math.max(0, Number(entry.header.size || 0));
+                if (total > MAX_DECOMPRESS_BYTES) throw new Error('Archive exceeds 4 GB safety limit.');
+                resolveServerPath(root, path.posix.join(base, entry.entryName), false);
+            }
+            zip.extractAllTo(baseReal, true);
+        } else {
+            let total = 0;
+            let count = 0;
+            await tar.x({
+                file: archivePath,
+                cwd: baseReal,
+                preservePaths: false,
+                filter: (entryPath, entry) => {
+                    count += 1;
+                    if (count > MAX_DECOMPRESS_ENTRIES) throw new Error('Archive exceeds entry limit.');
+                    const t = (entry as { type?: string; size?: number })?.type;
+                    if (t === 'SymbolicLink' || t === 'Link') return false;
+                    total += Math.max(0, Number((entry as { size?: number })?.size || 0));
+                    if (total > MAX_DECOMPRESS_BYTES) throw new Error('Archive exceeds 4 GB safety limit.');
+                    return !entryPath.includes('..') && !path.isAbsolute(entryPath);
+                },
+            });
+        }
+        invalidateDiskCache(uuid);
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/files/pull', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const root = getServerDir(uuid);
+        const url = String(req.body?.url || '').trim();
+        const directory = normalizePosixPath(String(req.body?.directory || '/'));
+        const parsed = new URL(url);
+        const filename = path.posix.basename(String(req.body?.filename || path.posix.basename(parsed.pathname) || 'downloaded-file'));
+        const dest = resolveServerPath(root, path.posix.join(directory, filename), false);
+        const { buffer } = await safeFetchBuffer(url, { maxBytes: 512 * 1024 * 1024, timeoutMs: 120_000 });
+        await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+        await fs.promises.writeFile(dest, buffer);
+        invalidateDiskCache(uuid);
+        res.status(204).end();
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
+// ==================== REMOTE BACKUPS ====================
+
+app.post('/agent/servers/:uuid/backups', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const backupUuid = sanitizeUuid(req.body?.backupUuid || crypto.randomUUID());
+        const serverDir = getServerDir(uuid);
+        const archivePath = path.join(getBackupDir(uuid), `${backupUuid}.tar.gz`);
+        const ignored = String(req.body?.ignoredFiles || '')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l && !l.startsWith('#'));
+
+        const entries = (await fs.promises.readdir(serverDir)).filter((entry) => {
+            if (entry === '.astro.pid') return false;
+            return !ignored.some((p) => {
+                const c = p.replace(/^\/+|\/+$/g, '');
+                return entry === c || (c.endsWith('*') && entry.startsWith(c.slice(0, -1)));
+            });
+        });
+
+        await tar.c({ gzip: true, file: archivePath, cwd: serverDir }, entries.length > 0 ? entries : ['.']);
+        const st = await fs.promises.stat(archivePath);
+        const hash = crypto.createHash('sha1');
+        await new Promise<void>((resolve, reject) => {
+            const stream = fs.createReadStream(archivePath);
+            stream.on('data', (chunk) => hash.update(chunk));
+            stream.on('error', reject);
+            stream.on('end', resolve);
+        });
+        res.json({ ok: true, uuid: backupUuid, checksum: `sha1:${hash.digest('hex')}`, bytes: st.size });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.post('/agent/servers/:uuid/backups/:backupUuid/restore', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const backupUuid = sanitizeUuid(req.params.backupUuid);
+        const archivePath = path.join(getBackupDir(uuid), `${backupUuid}.tar.gz`);
+        if (!fs.existsSync(archivePath)) {
+            res.status(404).json({ error: 'Backup archive does not exist on remote node.' });
+            return;
+        }
+        await stopServerGracefully(uuid, true);
+        const serverDir = getServerDir(uuid);
+        if (req.body?.truncate) {
+            for (const entry of await fs.promises.readdir(serverDir)) {
+                await fs.promises.rm(path.join(serverDir, entry), { recursive: true, force: true });
+            }
+        }
+        await tar.x({
+            file: archivePath,
+            cwd: serverDir,
+            preservePaths: false,
+            filter: (entryPath, entry) => {
+                const t = (entry as { type?: string })?.type;
+                if (t === 'SymbolicLink' || t === 'Link') return false;
+                return !entryPath.includes('..') && !path.isAbsolute(entryPath);
+            },
+        });
+        invalidateDiskCache(uuid);
+        res.status(204).end();
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.get('/agent/servers/:uuid/backups/:backupUuid/download', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const backupUuid = sanitizeUuid(req.params.backupUuid);
+        const archivePath = path.join(getBackupDir(uuid), `${backupUuid}.tar.gz`);
+        if (!fs.existsSync(archivePath)) {
+            res.status(404).json({ error: 'Backup archive not found.' });
+            return;
+        }
+        const st = await fs.promises.stat(archivePath);
+        if (st.size > 45 * 1024 * 1024) {
+            res.status(413).json({ error: 'Backup exceeds 45 MB tunnel download limit; retrieve via SFTP/SCP from node.' });
+            return;
+        }
+        const buf = await fs.promises.readFile(archivePath);
+        res.json({ filename: `${backupUuid}.tar.gz`, size: buf.length, base64: buf.toString('base64') });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+app.delete('/agent/servers/:uuid/backups/:backupUuid', async (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(req.params.uuid);
+        const backupUuid = sanitizeUuid(req.params.backupUuid);
+        await fs.promises.rm(path.join(getBackupDir(uuid), `${backupUuid}.tar.gz`), { force: true });
+        res.status(204).end();
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+// ==================== HTTP & DIRECT WS SERVER ====================
+
+const httpServer = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+httpServer.on('upgrade', (req, socket, head) => {
+    try {
+        const url = new URL(req.url || '/', 'http://localhost');
+        const m = url.pathname.match(/^\/agent\/ws\/servers\/([a-zA-Z0-9-]+)\/?$/);
+        const authHeader = String(req.headers.authorization || '');
+        const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const queryToken = url.searchParams.get('token') || '';
+        const token = headerToken || queryToken;
+        if (!m || !token || !safeEqual(token, EXPECTED_AUTH)) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+            const uuid = m[1];
+            const managed = getManaged(uuid);
+            const send = (ev: string, data?: string) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ event: ev, args: data !== undefined ? [data] : [] }));
+                }
+            };
+            managed.subscribers.add(send);
+            send('status', managed.state);
+            for (const l of managed.logs.slice(-250)) send('console output', l);
+            ws.on('message', (raw) => {
+                try {
+                    const msg = JSON.parse(raw.toString());
+                    if (msg.event === 'send command' && managed.proc?.stdin?.writable) {
+                        managed.proc.stdin.write(String(msg.args?.[0] || '') + '\n');
+                    }
+                } catch {}
+            });
+            ws.on('close', () => managed.subscribers.delete(send));
+        });
+    } catch {
+        socket.destroy();
+    }
+});
+
+// ==================== SYSTEM HEARTBEAT & REVERSE WS TUNNEL ====================
+
+function collectSystemInfo() {
+    const load = os.loadavg();
+    return {
+        hostname: os.hostname(),
+        platform: `${os.platform()} ${os.arch()}`,
+        cpus: os.cpus().length,
+        loadAvg1m: Math.round((load[0] || 0) * 100) / 100,
+        totalMemMb: Math.round(os.totalmem() / 1024 / 1024),
+        freeMemMb: Math.round(os.freemem() / 1024 / 1024),
+        uptimeSec: Math.round(os.uptime()),
+        activeServers: Array.from(servers.values()).filter((s) => s.state === 'running' || s.state === 'starting').length,
+    };
+}
 
 async function sendHeartbeat(): Promise<void> {
     if (!PANEL_URL) return;
-    const base = PANEL_URL.replace(/\/+$/, '');
     try {
-        await fetch(`${base}/api/node-agent/heartbeat`, {
+        await fetch(`${PANEL_URL}/api/node-agent/heartbeat`, {
             method: 'POST',
             headers: {
+                Authorization: `Bearer ${EXPECTED_AUTH}`,
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${NODE_TOKEN_ID}.${NODE_TOKEN}`,
             },
             body: JSON.stringify({
                 version: AGENT_VERSION,
-                systemInfo: {
-                    hostname: os.hostname(),
-                    platform: `${os.platform()} ${os.arch()}`,
-                    cpus: os.cpus().length,
-                    totalMemMb: Math.round(os.totalmem() / 1024 / 1024),
-                    freeMemMb: Math.round(os.freemem() / 1024 / 1024),
-                },
+                systemInfo: collectSystemInfo(),
             }),
+            signal: AbortSignal.timeout(8000),
         });
     } catch {
-        // retry on next interval
+        // Tunnel handles connectivity even if HTTP heartbeat hits transient network blip
     }
 }
 
-function connectReverseTunnel(): void {
-    if (!PANEL_URL || !NODE_TOKEN_ID || !NODE_TOKEN) return;
-    const base = PANEL_URL.replace(/\/+$/, '').replace(/^http/i, 'ws');
-    const wsUrl = `${base}/ws/node-agent?tokenId=${encodeURIComponent(NODE_TOKEN_ID)}&token=${encodeURIComponent(NODE_TOKEN)}`;
-    const ws = new WebSocket(wsUrl);
-    const activeListeners = new Map<string, (event: string, data: string) => void>();
+let tunnelReconnectAttempt = 0;
+let activeTunnelWs: WebSocket | null = null;
+let shuttingDown = false;
+
+function startReverseTunnel(): void {
+    if (!PANEL_URL || shuttingDown) return;
+    const wsBase = PANEL_URL.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    const url = `${wsBase}/ws/node-agent`;
+
+    const ws = new WebSocket(url, {
+        maxPayload: 64 * 1024 * 1024,
+        handshakeTimeout: 10_000,
+        headers: {
+            Authorization: `Bearer ${EXPECTED_AUTH}`,
+        },
+    });
+    activeTunnelWs = ws;
+    const tunnelSubs = new Map<string, (ev: string, data?: string) => void>();
+
+    let hbTimer: NodeJS.Timeout | null = null;
 
     ws.on('open', () => {
-        console.log(`[astro-node] Reverse WebSocket tunnel connected to ${PANEL_URL}`);
+        tunnelReconnectAttempt = 0;
+        console.log(`[astro-node] Reverse WebSocket tunnel CONNECTED to ${PANEL_URL} (works behind NAT/firewalls!)`);
+        try {
+            ws.send(JSON.stringify({ type: 'heartbeat', agentVersion: AGENT_VERSION, system: collectSystemInfo() }));
+        } catch {}
+        hbTimer = setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify({ type: 'heartbeat', agentVersion: AGENT_VERSION, system: collectSystemInfo() }));
+                } catch {}
+            }
+        }, 20_000);
     });
 
     ws.on('message', async (raw) => {
         let msg: any;
-        try { msg = JSON.parse(raw.toString()); } catch { return; }
-        if (msg.type === 'rpc' && msg.id) {
+        try {
+            msg = JSON.parse(raw.toString());
+        } catch {
+            return;
+        }
+
+        if (msg.type === 'rpc' && msg.id && typeof msg.path === 'string') {
+            // Security: ONLY allow RPC dispatch to `/agent/` paths on local loopback
+            if (!msg.path.startsWith('/agent/')) {
+                ws.send(JSON.stringify({ type: 'rpc_res', id: msg.id, status: 403, body: { error: 'Forbidden RPC path' } }));
+                return;
+            }
             try {
-                const headers: Record<string, string> = { Authorization: `Bearer ${NODE_TOKEN_ID}.${NODE_TOKEN}` };
-                const init: RequestInit = { method: String(msg.method || 'GET'), headers };
-                if (msg.body !== undefined && init.method !== 'GET' && init.method !== 'HEAD') {
+                const headers: Record<string, string> = { Authorization: `Bearer ${EXPECTED_AUTH}` };
+                const method = String(msg.method || 'GET').toUpperCase();
+                const init: RequestInit = { method, headers, signal: AbortSignal.timeout(120_000) };
+                if (msg.body !== undefined && method !== 'GET' && method !== 'HEAD') {
                     if (typeof msg.body === 'string') {
                         headers['Content-Type'] = 'text/plain; charset=utf-8';
                         init.body = msg.body;
@@ -603,56 +1737,138 @@ function connectReverseTunnel(): void {
                 if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({ type: 'rpc_res', id: msg.id, status: r.status, body }));
                 }
-            } catch (err: any) {
+            } catch (err) {
                 if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: 'rpc_res', id: msg.id, status: 500, body: err?.message || 'RPC error' }));
+                    ws.send(JSON.stringify({ type: 'rpc_res', id: msg.id, status: 500, body: { error: (err as Error).message } }));
                 }
             }
         } else if (msg.type === 'ws_sub' && msg.uuid) {
-            const uuid = String(msg.uuid);
-            const p = getProc(uuid);
-            if (!activeListeners.has(uuid)) {
-                const listener = (event: string, data: string) => {
-                    if (ws.readyState === WebSocket.OPEN) {
-                        ws.send(JSON.stringify({ type: 'ws_event', uuid, event, data }));
-                    }
-                };
-                activeListeners.set(uuid, listener);
-                p.listeners.add(listener);
-            }
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'ws_event', uuid, event: 'status', data: p.state }));
-                for (const l of p.logs) {
-                    ws.send(JSON.stringify({ type: 'ws_event', uuid, event: 'console output', data: l }));
+            try {
+                const uuid = sanitizeUuid(msg.uuid);
+                const managed = getManaged(uuid);
+                if (!tunnelSubs.has(uuid)) {
+                    const fn = (ev: string, data?: string) => {
+                        if (ws.readyState === WebSocket.OPEN) {
+                            try {
+                                ws.send(JSON.stringify({ type: 'ws_event', uuid, event: ev, data }));
+                            } catch {}
+                        }
+                    };
+                    tunnelSubs.set(uuid, fn);
+                    managed.subscribers.add(fn);
                 }
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'ws_event', uuid, event: 'status', data: managed.state }));
+                    for (const l of managed.logs.slice(-250)) {
+                        ws.send(JSON.stringify({ type: 'ws_event', uuid, event: 'console output', data: l }));
+                    }
+                }
+            } catch {
+                // ignore invalid uuid
+            }
+        } else if (msg.type === 'ws_unsub' && msg.uuid) {
+            const uuid = String(msg.uuid);
+            const fn = tunnelSubs.get(uuid);
+            if (fn) {
+                servers.get(uuid)?.subscribers.delete(fn);
+                tunnelSubs.delete(uuid);
             }
         } else if (msg.type === 'ws_cmd' && msg.uuid) {
-            const p = getProc(String(msg.uuid));
-            if (p.process?.stdin?.writable) {
-                p.process.stdin.write(String(msg.command || '') + '\n');
+            const managed = servers.get(String(msg.uuid));
+            if (managed?.proc?.stdin?.writable) {
+                managed.proc.stdin.write(String(msg.command || '') + '\n');
             }
         }
     });
 
-    const cleanup = () => {
-        for (const [uuid, fn] of activeListeners) {
-            getProc(uuid).listeners.delete(fn);
+    let reconnecting = false;
+    const cleanupAndRetry = () => {
+        if (reconnecting) return;
+        reconnecting = true;
+        if (hbTimer) {
+            clearInterval(hbTimer);
+            hbTimer = null;
         }
-        activeListeners.clear();
-        setTimeout(connectReverseTunnel, 3000);
+        for (const [uuid, fn] of tunnelSubs.entries()) {
+            servers.get(uuid)?.subscribers.delete(fn);
+        }
+        tunnelSubs.clear();
+        if (activeTunnelWs === ws) activeTunnelWs = null;
+        if (shuttingDown) return;
+        tunnelReconnectAttempt += 1;
+        const delayMs = Math.min(15_000, 1000 * Math.pow(1.6, Math.min(tunnelReconnectAttempt, 6)));
+        console.log(`[astro-node] Reverse tunnel closed; reconnecting in ${Math.round(delayMs / 1000)}s...`);
+        setTimeout(startReverseTunnel, delayMs);
     };
 
-    ws.on('close', cleanup);
-    ws.on('error', () => {
-        try { ws.close(); } catch {}
+    ws.on('close', cleanupAndRetry);
+    ws.on('error', (err) => {
+        console.warn(`[astro-node] Reverse tunnel error: ${err.message}`);
+        cleanupAndRetry();
     });
 }
 
-server.listen(NODE_PORT, '0.0.0.0', () => {
-    console.log(`[astro-node] Astro Cloud Remote Node Agent listening on port ${NODE_PORT}`);
-    if (PANEL_URL) {
-        void sendHeartbeat();
-        setInterval(() => void sendHeartbeat(), 15_000);
-        connectReverseTunnel();
+// Re-hydrate any already-running Minecraft servers on startup (survives agent restarts!)
+try {
+    for (const entry of fs.readdirSync(SERVERS_DIR)) {
+        const pid = detectOrphanPid(entry);
+        if (pid) {
+            getManaged(entry);
+            console.log(`[astro-node] Re-attached status tracking for running server ${entry} (PID ${pid})`);
+        }
     }
+} catch {
+    // ignore
+}
+
+httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+        console.error(`[astro-node] ERROR: Port ${NODE_PORT} is already in use (another astro-node instance is already running!).`);
+        console.error(`[astro-node] Fix: Run "pm2 restart astro-node" OR "fuser -k ${NODE_PORT}/tcp" first.`);
+        process.exit(1);
+    }
+    console.error('[astro-node] HTTP server error:', err);
+});
+
+httpServer.listen(NODE_PORT, NODE_HOST, () => {
+    console.log(`[astro-node] Astro Cloud v${AGENT_VERSION} listening on http://${NODE_HOST}:${NODE_PORT}`);
+    console.log(`[astro-node] Servers directory: ${SERVERS_DIR}`);
+    console.log(`[astro-node] Backups directory: ${BACKUPS_DIR}`);
+    if (PANEL_URL) {
+        console.log(`[astro-node] Connecting to Panel: ${PANEL_URL}`);
+        void sendHeartbeat();
+        setInterval(() => void sendHeartbeat(), 20_000);
+        startReverseTunnel();
+    }
+});
+
+async function shutdown(signal: string): Promise<void> {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[astro-node] Received ${signal}, shutting down cleanly...`);
+    try { activeTunnelWs?.close(); } catch {}
+    stopAllTunnels();
+    if (!DETACH_ON_SHUTDOWN) {
+        const runningUuids = Array.from(servers.values())
+            .filter((s) => s.proc)
+            .map((s) => s.uuid);
+        if (runningUuids.length > 0) {
+            console.log(`[astro-node] Saving & stopping ${runningUuids.length} running server(s)...`);
+            await Promise.allSettled(runningUuids.map((u) => stopServerGracefully(u, false)));
+        }
+    } else {
+        console.log('[astro-node] DETACH_SERVERS_ON_SHUTDOWN=true — leaving running Minecraft servers alive.');
+    }
+    for (const m of servers.values()) flushLogBatch(m);
+    httpServer.close();
+    process.exit(0);
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+    console.error('[astro-node] Uncaught exception (kept alive):', err?.stack || err);
+});
+process.on('unhandledRejection', (reason) => {
+    console.error('[astro-node] Unhandled rejection (kept alive):', reason);
 });

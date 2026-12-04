@@ -1,28 +1,25 @@
 {
-  "name": "pterodactyl-panel-nodejs",
+  "name": "astro-cloud",
   "private": true,
-  "version": "1.15.2",
-  "description": "Pterodactyl Panel v1.15.2 Node.js + Java Edition by Jishnu (JTG Studio)",
+  "version": "4.0.0",
+  "description": "Astro Cloud v4.0 — High-Performance Multi-Node Minecraft & Game Hosting Panel (Zero Docker / Zero systemd)",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "node": "tsx astro-node.ts",
-    "build:ui": "esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --minify --sourcemap",
-    "build": "npm run build:ui && tsc --noEmit",
+    "build:ui": "esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --minify --target=es2020 --define:process.env.NODE_ENV='\"production\"'",
+    "build:ui:dev": "esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --sourcemap --target=es2020",
+    "build": "npm run build:ui && npm run lint",
+    "lint": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.frontend.json",
     "test": "tsx --test backend/src/utils/*.test.ts backend/src/files/*.test.ts backend/src/minecraft/*.test.ts backend/src/backups/*.test.ts backend/src/processes/*.test.ts",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist server.js frontend/public/astro/*.map"
   },
   "dependencies": {
-    "@types/adm-zip": "^0.5.8",
-    "@types/bcryptjs": "^2.4.6",
-    "@types/cookie-parser": "^1.4.10",
-    "@types/jsonwebtoken": "^9.0.10",
-    "@types/multer": "^2.3.0",
-    "@types/tar": "^6.1.13",
-    "@types/ws": "^8.18.2",
     "adm-zip": "^0.6.1",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
@@ -42,11 +39,18 @@
     "ws": "^8.23.0"
   },
   "devDependencies": {
+    "@types/adm-zip": "^0.5.8",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cookie-parser": "^1.4.10",
     "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.3.0",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@types/tar": "^6.1.13",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.25.0",
-    "typescript": "^7.0.2"
+    "typescript": "^5.8.2"
   }
 }

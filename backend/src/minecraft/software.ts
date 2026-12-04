@@ -5,6 +5,8 @@ import path from 'node:path';
 import { logger } from '../utils/logger';
 import { ensureJavaRuntime } from './java';
 
+import { sanitizeJarFilename } from '../utils/networkSafety';
+
 export type SupportedSoftware = 'paper' | 'purpur' | 'vanilla' | 'fabric' | 'forge' | 'neoforge' | 'spigot' | 'folia';
 
 export interface InstallOptions {
@@ -397,9 +399,14 @@ async function installSpigot(opts: InstallOptions): Promise<string> {
 }
 
 export async function installMinecraftServer(opts: InstallOptions): Promise<{ installedMcVersion: string }> {
-    fs.mkdirSync(opts.serverDir, { recursive: true });
-    const log = opts.onLog;
-    log?.(`Starting Minecraft (${opts.software}) installation in ${opts.serverDir}`);
+    const safeOpts: InstallOptions = {
+        ...opts,
+        jarFile: sanitizeJarFilename(opts.jarFile, 'server.jar'),
+    };
+    fs.mkdirSync(safeOpts.serverDir, { recursive: true });
+    const log = safeOpts.onLog;
+    log?.(`Starting Minecraft (${safeOpts.software}) installation in ${safeOpts.serverDir}`);
+    opts = safeOpts;
 
     let installedMcVersion = opts.mcVersion || 'latest';
 

@@ -312,27 +312,60 @@ router.get('/users/view/:id', async (req: Request, res: Response) => {
 });
 
 router.post('/users/view/:id', async (req: Request, res: Response) => {
+    const target = await db.queryOne<any>('SELECT id, root_admin, super_admin FROM users WHERE id = ?', [req.params.id]);
+    if (!target) {
+        res.redirect('/admin-classic/users');
+        return;
+    }
+    const actorIsSuper = Number(req.user?.super_admin || 0) === 1;
+    if (target.super_admin && target.id !== req.user!.id) {
+        setFlash(res, 'error', 'Protected Super Admin account cannot be modified by another user.');
+        res.redirect(`/admin-classic/users/view/${req.params.id}`);
+        return;
+    }
+    if (target.root_admin && target.id !== req.user!.id && !actorIsSuper) {
+        setFlash(res, 'error', 'Only the Protected Super Admin can modify another administrator.');
+        res.redirect(`/admin-classic/users/view/${req.params.id}`);
+        return;
+    }
     const { email, username, name_first, name_last, password, root_admin } = req.body || {};
+    const nextAdmin = target.super_admin ? 1 : root_admin === '1' ? 1 : 0;
     await db.execute('UPDATE users SET email = ?, username = ?, name_first = ?, name_last = ?, root_admin = ? WHERE id = ?', [
         String(email).trim(),
         String(username).trim().toLowerCase(),
         String(name_first).trim(),
         String(name_last).trim(),
-        root_admin === '1' ? 1 : 0,
+        nextAdmin,
         req.params.id,
     ]);
     if (password && String(password).length >= 8) {
         const hash = await bcrypt.hash(String(password), 10);
         await db.execute('UPDATE users SET password = ? WHERE id = ?', [hash, req.params.id]);
+        await db.execute('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
     }
     setFlash(res, 'success', 'User account updated.');
-    res.redirect(`/admin/users/view/${req.params.id}`);
+    res.redirect(`/admin-classic/users/view/${req.params.id}`);
 });
 
 router.post('/users/delete/:id', async (req: Request, res: Response) => {
     if (Number(req.params.id) === req.user!.id) {
         setFlash(res, 'error', 'You cannot delete your own account.');
-        res.redirect(`/admin/users/view/${req.params.id}`);
+        res.redirect(`/admin-classic/users/view/${req.params.id}`);
+        return;
+    }
+    const target = await db.queryOne<any>('SELECT id, root_admin, super_admin FROM users WHERE id = ?', [req.params.id]);
+    if (!target) {
+        res.redirect('/admin-classic/users');
+        return;
+    }
+    if (target.super_admin) {
+        setFlash(res, 'error', 'Protected Super Admin account cannot be deleted.');
+        res.redirect(`/admin-classic/users/view/${req.params.id}`);
+        return;
+    }
+    if (target.root_admin && Number(req.user?.super_admin || 0) !== 1) {
+        setFlash(res, 'error', 'Only the Protected Super Admin can delete another administrator.');
+        res.redirect(`/admin-classic/users/view/${req.params.id}`);
         return;
     }
     const owned = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM servers WHERE owner_id = ?', [
@@ -340,12 +373,13 @@ router.post('/users/delete/:id', async (req: Request, res: Response) => {
     ]);
     if ((owned?.cnt || 0) > 0) {
         setFlash(res, 'error', 'Cannot delete a user who owns active servers.');
-        res.redirect(`/admin/users/view/${req.params.id}`);
+        res.redirect(`/admin-classic/users/view/${req.params.id}`);
         return;
     }
+    await db.execute('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
     await db.execute('DELETE FROM users WHERE id = ?', [req.params.id]);
     setFlash(res, 'success', 'User deleted.');
-    res.redirect('/admin/users');
+    res.redirect('/admin-classic/users');
 });
 
 // Servers

@@ -232,12 +232,12 @@ class MinecraftPlayerManager {
                 return { command: 'tps', eventSummary: 'Requested server TPS' };
             case 'kick': {
                 const p = this.sanitizePlayerName(opts.player || '');
-                const r = this.sanitizeTextArg(opts.reason || '', 'Kicked by Astro Cloud Console');
+                const r = this.sanitizeTextArg(opts.reason || '', 'Kicked by Console');
                 return { command: `kick ${p} ${r}`, eventSummary: `Kicked ${p}` };
             }
             case 'ban': {
                 const p = this.sanitizePlayerName(opts.player || '');
-                const r = this.sanitizeTextArg(opts.reason || '', 'Banned by Astro Cloud Console');
+                const r = this.sanitizeTextArg(opts.reason || '', 'Banned by Console');
                 return { command: `ban ${p} ${r}`, eventSummary: `Banned ${p}` };
             }
             case 'pardon': {

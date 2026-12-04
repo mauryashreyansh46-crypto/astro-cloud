@@ -113,9 +113,40 @@ async function main() {
                 console.log(`Removed SUPER ADMIN privilege from ${identifier}`);
                 break;
             }
+            case 'repair-minekube': {
+                const fsMod = await import('node:fs');
+                const pathMod = await import('node:path');
+                const { config: cfg } = await import('../backend/src/config/index');
+                const { readServerOnlineMode, syncMinekubeOfflineMode } = await import('../backend/src/minecraft/minekub');
+                const dirs = [
+                    cfg.paths.serversDir,
+                    pathMod.resolve(process.cwd(), 'storage', 'node-servers'),
+                    pathMod.resolve(process.cwd(), 'volumes'),
+                ];
+                let scanned = 0;
+                let repaired = 0;
+                for (const root of dirs) {
+                    if (!fsMod.existsSync(root)) continue;
+                    for (const entry of fsMod.readdirSync(root, { withFileTypes: true })) {
+                        if (!entry.isDirectory()) continue;
+                        const sDir = pathMod.join(root, entry.name);
+                        const hasConnect =
+                            fsMod.existsSync(pathMod.join(sDir, 'plugins', 'connect-spigot.jar')) ||
+                            fsMod.existsSync(pathMod.join(sDir, 'plugins', 'connect', 'config.yml')) ||
+                            fsMod.existsSync(pathMod.join(sDir, 'mods', 'connect-fabric.jar'));
+                        if (!hasConnect) continue;
+                        scanned++;
+                        const onlineMode = readServerOnlineMode(sDir);
+                        syncMinekubeOfflineMode(sDir, onlineMode);
+                        repaired++;
+                    }
+                }
+                console.log(`Minekube auto-repair complete: ${repaired}/${scanned} server(s) verified & synced.`);
+                break;
+            }
             default:
                 console.error(
-                    'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin>'
+                    'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin|create-superadmin|remove-superadmin|repair-minekube>'
                 );
                 process.exitCode = 1;
         }

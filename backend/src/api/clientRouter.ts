@@ -11,21 +11,25 @@ import {
     restoreServerBackup,
     sanitizeBackupDownloadFilename,
 } from '../backups/backupManager';
-import { SYSTEM_PERMISSIONS } from '../auth/permissions';
+import { sanitizeSubuserPermissions, SYSTEM_PERMISSIONS } from '../auth/permissions';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import * as fileManager from '../files/fileManager';
 import { PathTraversalError } from '../files/pathSafety';
 import { formatApiError, getRequestHost, isHttpsRequest, requireAuth, requireServerAccess, sha256Hex } from '../middleware/auth';
 import {
+    getMinekubeDiagnostics,
     getMinekubeStatus,
     installMinekubeConnect,
+    readServerOnlineMode,
     removeMinekubeConnect,
     saveCustomDomain,
+    saveMinekubeToken,
     startCrackedBoreTunnel,
     startServerCfTunnel,
     stopCrackedBoreTunnel,
     stopServerCfTunnel,
+    syncMinekubeOfflineMode,
 } from '../minecraft/minekub';
 import { installModrinthProject, searchModrinthProjects } from '../minecraft/modrinth';
 import { playerManager } from '../minecraft/playerManager';
@@ -35,6 +39,7 @@ import { processManager } from '../processes/ServerProcessManager';
 import { executeSchedule } from '../scheduler/schedulerEngine';
 import { logActivity } from '../services/activityService';
 import { getNextCronDate, validateCron } from '../utils/cron';
+import { safeFetchBuffer, sanitizeJarFilename } from '../utils/networkSafety';
 import { validateEggVariableValue } from '../utils/startup';
 import { buildTotpUri, generateRecoveryTokens, generateTotpSecret, verifyTotpCode } from '../utils/totp';
 import {
@@ -335,6 +340,12 @@ router.put('/account/password', async (req: Request, res: Response) => {
 
     const hash = await bcrypt.hash(password, 10);
     await db.execute('UPDATE users SET password = ? WHERE id = ?', [hash, user.id]);
+    // Revoke all other active sessions on password change
+    if (req.sessionId) {
+        await db.execute('DELETE FROM sessions WHERE user_id = ? AND id != ?', [user.id, req.sessionId]).catch(() => {});
+    } else {
+        await db.execute('DELETE FROM sessions WHERE user_id = ?', [user.id]).catch(() => {});
+    }
     await db.execute('DELETE FROM sessions WHERE user_id = ? AND id != ?', [user.id, req.sessionId || '']);
     await logActivity({ event: 'user:account.password-changed', ip: req.ip, actorId: user.id });
     res.status(204).end();
@@ -687,9 +698,30 @@ router.get('/servers/:server/files/contents', requireServerAccess('file.read-con
     }
 });
 
-router.get('/servers/:server/files/download', requireServerAccess('file.read-content'), (req: Request, res: Response) => {
+router.get('/servers/:server/files/download', requireServerAccess('file.read-content'), async (req: Request, res: Response) => {
     try {
         const file = String(req.query.file || '');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            const remote = await callRemoteNode<{ filename: string; base64: string }>(
+                node!,
+                'GET',
+                `/agent/servers/${req.server!.uuid}/files/download?file=${encodeURIComponent(file)}`
+            );
+            if (req.query.direct === '1') {
+                const buf = Buffer.from(remote.base64 || '', 'base64');
+                res.setHeader('Content-Disposition', `attachment; filename="${path.basename(remote.filename || file).replace(/"/g, '')}"`);
+                res.type('application/octet-stream').send(buf);
+                return;
+            }
+            res.json({
+                object: 'signed_url',
+                attributes: {
+                    url: `${buildBaseUrl(req)}/api/client/servers/${req.server!.uuidShort}/files/download?file=${encodeURIComponent(file)}&direct=1`,
+                },
+            });
+            return;
+        }
         fileManager.resolveDownloadPath(req.server!.uuid, file);
         const token = jwt.sign(
             {
@@ -707,6 +739,43 @@ router.get('/servers/:server/files/download', requireServerAccess('file.read-con
                 url: `${buildBaseUrl(req)}/api/daemon/servers/${req.server!.uuid}/download?token=${encodeURIComponent(token)}`,
             },
         });
+    } catch (err) {
+        handleFileError(res, err);
+    }
+});
+
+// Direct base64/chunk upload endpoint for remote-node & lightweight browser uploads
+router.post('/servers/:server/files/upload-chunk-remote', requireServerAccess('file.create'), async (req: Request, res: Response) => {
+    try {
+        const directory = String(req.body?.directory || '/');
+        const filename = path.posix.basename(String(req.body?.filename || ''));
+        const base64 = String(req.body?.base64 || '');
+        const append = Boolean(req.body?.append);
+        if (!filename || filename === '.' || filename === '..') {
+            res.status(400).json(formatApiError(400, 'ValidationException', 'Valid filename is required.'));
+            return;
+        }
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            const out = await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/upload`, {
+                directory,
+                filename,
+                base64,
+                append,
+            });
+            res.json(out);
+            return;
+        }
+        const dest = fileManager.resolveUploadDestination(req.server!.uuid, directory, filename);
+        const buf = Buffer.from(base64, 'base64');
+        await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+        if (append) {
+            await fs.promises.appendFile(dest, buf);
+        } else {
+            await fs.promises.writeFile(dest, buf);
+        }
+        processManager.invalidateDiskCache(req.server!.uuid);
+        res.json({ ok: true, name: filename, size: buf.length });
     } catch (err) {
         handleFileError(res, err);
     }
@@ -798,10 +867,17 @@ router.put('/servers/:server/files/rename', requireServerAccess('file.update'), 
     }
 });
 
-router.post('/servers/:server/files/copy', requireServerAccess('file.create'), (req: Request, res: Response) => {
+router.post('/servers/:server/files/copy', requireServerAccess('file.create'), async (req: Request, res: Response) => {
     try {
         const location = String(req.body?.location || '');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/copy`, { location });
+            res.status(204).end();
+            return;
+        }
         fileManager.copyFile(req.server!.uuid, location);
+        processManager.invalidateDiskCache(req.server!.uuid);
         res.status(204).end();
     } catch (err) {
         handleFileError(res, err);
@@ -834,10 +910,16 @@ router.post('/servers/:server/files/delete', requireServerAccess('file.delete'),
     }
 });
 
-router.post('/servers/:server/files/chmod', requireServerAccess('file.update'), (req: Request, res: Response) => {
+router.post('/servers/:server/files/chmod', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     try {
         const rootDir = String(req.body?.root || '/');
         const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/chmod`, { root: rootDir, files });
+            res.status(204).end();
+            return;
+        }
         fileManager.chmodFiles(req.server!.uuid, rootDir, files);
         res.status(204).end();
     } catch (err) {
@@ -849,6 +931,28 @@ router.post('/servers/:server/files/compress', requireServerAccess('file.archive
     try {
         const rootDir = String(req.body?.root || '/');
         const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            const remote = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/compress`, {
+                root: rootDir,
+                files,
+            });
+            res.json({
+                object: 'file_object',
+                attributes: {
+                    name: remote.name,
+                    mode: '-rw-r--r--',
+                    mode_bits: '0644',
+                    size: Number(remote.size || 0),
+                    is_file: true,
+                    is_symlink: false,
+                    mimetype: 'application/gzip',
+                    created_at: remote.createdAt || new Date().toISOString(),
+                    modified_at: remote.modifiedAt || new Date().toISOString(),
+                },
+            });
+            return;
+        }
         const entry = await fileManager.compressFiles(req.server!.uuid, rootDir, files);
         processManager.invalidateDiskCache(req.server!.uuid);
         res.json(transformFileObject(entry));
@@ -861,6 +965,15 @@ router.post('/servers/:server/files/decompress', requireServerAccess('file.archi
     try {
         const rootDir = String(req.body?.root || '/');
         const file = String(req.body?.file || '');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/decompress`, {
+                root: rootDir,
+                file,
+            });
+            res.status(204).end();
+            return;
+        }
         await fileManager.decompressArchive(req.server!.uuid, rootDir, file);
         processManager.invalidateDiskCache(req.server!.uuid);
         res.status(204).end();
@@ -874,6 +987,16 @@ router.post('/servers/:server/files/pull', requireServerAccess('file.create'), a
         const url = String(req.body?.url || '');
         const directory = String(req.body?.directory || '/');
         const filename = req.body?.filename ? String(req.body.filename) : undefined;
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/pull`, {
+                url,
+                directory,
+                filename,
+            });
+            res.status(204).end();
+            return;
+        }
         await fileManager.pullRemoteFile(req.server!.uuid, directory, url, filename);
         processManager.invalidateDiskCache(req.server!.uuid);
         res.status(204).end();
@@ -914,14 +1037,43 @@ router.post('/servers/:server/backups', requireServerAccess('backup.create'), as
     const name = String(req.body?.name || `Backup at ${new Date().toISOString()}`).trim();
     const ignored = String(req.body?.ignored || '');
     const isLocked = Boolean(req.body?.is_locked);
+    const node = await getNodeForServer(server.node_id);
 
-    const backup = await createServerBackup({
-        serverId: server.id,
-        serverUuid: server.uuid,
-        name,
-        ignoredFiles: ignored,
-        isLocked,
-    });
+    let backup: any;
+    if (isRemoteNode(node)) {
+        const backupUuid = crypto.randomUUID();
+        await db.execute(
+            `INSERT INTO backups (server_id, uuid, is_successful, is_locked, name, ignored_files, disk, bytes)
+             VALUES (?, ?, 0, ?, ?, ?, 'remote', 0)`,
+            [server.id, backupUuid, isLocked ? 1 : 0, name, ignored]
+        );
+        try {
+            const remote = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/backups`, {
+                backupUuid,
+                name,
+                ignoredFiles: ignored,
+            });
+            await db.execute(
+                'UPDATE backups SET is_successful = 1, checksum = ?, bytes = ?, completed_at = CURRENT_TIMESTAMP WHERE uuid = ?',
+                [remote.checksum || null, Number(remote.bytes || 0), backupUuid]
+            );
+        } catch (err) {
+            await db.execute('UPDATE backups SET is_successful = 0, completed_at = CURRENT_TIMESTAMP WHERE uuid = ?', [
+                backupUuid,
+            ]);
+            res.status(502).json(formatApiError(502, 'RemoteBackupException', (err as Error).message));
+            return;
+        }
+        backup = await db.queryOne('SELECT * FROM backups WHERE uuid = ?', [backupUuid]);
+    } else {
+        backup = await createServerBackup({
+            serverId: server.id,
+            serverUuid: server.uuid,
+            name,
+            ignoredFiles: ignored,
+            isLocked,
+        });
+    }
     await logActivity({
         event: 'server:backup.start',
         ip: req.ip,
@@ -958,6 +1110,32 @@ router.get('/servers/:server/backups/:backup/download', requireServerAccess('bac
         res.status(400).json(formatApiError(400, 'BackupNotCompletedException', 'Backup has not completed successfully yet.'));
         return;
     }
+    const downloadFilename = sanitizeBackupDownloadFilename(row.name, row.uuid);
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        if (req.query.direct === '1') {
+            try {
+                const remote = await callRemoteNode<{ base64: string }>(
+                    node!,
+                    'GET',
+                    `/agent/servers/${req.server!.uuid}/backups/${row.uuid}/download`
+                );
+                const buf = Buffer.from(remote.base64 || '', 'base64');
+                res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename.replace(/"/g, '')}"`);
+                res.type('application/gzip').send(buf);
+            } catch (err) {
+                res.status(502).json(formatApiError(502, 'RemoteBackupException', (err as Error).message));
+            }
+            return;
+        }
+        res.json({
+            object: 'signed_url',
+            attributes: {
+                url: `${buildBaseUrl(req)}/api/client/servers/${req.server!.uuidShort}/backups/${row.uuid}/download?direct=1`,
+            },
+        });
+        return;
+    }
     let archivePath: string;
     try {
         archivePath = resolveBackupArchivePath(req.server!.uuid, row.uuid);
@@ -969,7 +1147,6 @@ router.get('/servers/:server/backups/:backup/download', requireServerAccess('bac
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Backup archive file not found on disk.'));
         return;
     }
-    const downloadFilename = sanitizeBackupDownloadFilename(row.name, row.uuid);
     const token = jwt.sign(
         {
             server_uuid: req.server!.uuid,
@@ -1014,12 +1191,19 @@ router.post('/servers/:server/backups/:backup/restore', requireServerAccess('bac
         return;
     }
     try {
-        await restoreServerBackup({
-            serverId: req.server!.id,
-            serverUuid: req.server!.uuid,
-            backupUuid: row.uuid,
-            truncate: Boolean(req.body?.truncate),
-        });
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/backups/${row.uuid}/restore`, {
+                truncate: Boolean(req.body?.truncate),
+            });
+        } else {
+            await restoreServerBackup({
+                serverId: req.server!.id,
+                serverUuid: req.server!.uuid,
+                backupUuid: row.uuid,
+                truncate: Boolean(req.body?.truncate),
+            });
+        }
         await logActivity({
             event: 'server:backup.restore-start',
             ip: req.ip,
@@ -1047,7 +1231,13 @@ router.delete('/servers/:server/backups/:backup', requireServerAccess('backup.de
         res.status(400).json(formatApiError(400, 'BackupLockedException', 'Cannot delete a locked backup.'));
         return;
     }
-    await deleteServerBackup(req.server!.uuid, row.uuid);
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node!, 'DELETE', `/agent/servers/${req.server!.uuid}/backups/${row.uuid}`).catch(() => {});
+        await db.execute('DELETE FROM backups WHERE uuid = ?', [row.uuid]);
+    } else {
+        await deleteServerBackup(req.server!.uuid, row.uuid);
+    }
     await logActivity({
         event: 'server:backup.delete',
         ip: req.ip,
@@ -1348,9 +1538,15 @@ router.get('/servers/:server/users', requireServerAccess('user.read'), async (re
 });
 
 router.post('/servers/:server/users', requireServerAccess('user.create'), async (req: Request, res: Response) => {
-    const email = String(req.body?.email || '').trim();
-    const permissions = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
-    const targetUser = await db.queryOne<any>('SELECT * FROM users WHERE email = ?', [email]);
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    let permissions: string[];
+    try {
+        permissions = sanitizeSubuserPermissions(req.body?.permissions, req.serverPermissions || []);
+    } catch (err) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', (err as Error).message));
+        return;
+    }
+    const targetUser = await db.queryOne<any>('SELECT * FROM users WHERE LOWER(email) = ?', [email]);
     if (!targetUser) {
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'No user with that email address was found.'));
         return;
@@ -1382,7 +1578,21 @@ router.post('/servers/:server/users/:user', requireServerAccess('user.update'), 
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'User not found.'));
         return;
     }
-    const permissions = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
+    const existingSub = await db.queryOne<any>('SELECT id FROM subusers WHERE server_id = ? AND user_id = ?', [
+        req.server!.id,
+        targetUser.id,
+    ]);
+    if (!existingSub) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Subuser record not found on this server.'));
+        return;
+    }
+    let permissions: string[];
+    try {
+        permissions = sanitizeSubuserPermissions(req.body?.permissions, req.serverPermissions || []);
+    } catch (err) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', (err as Error).message));
+        return;
+    }
     await db.execute('UPDATE subusers SET permissions = ? WHERE server_id = ? AND user_id = ?', [
         JSON.stringify(permissions),
         req.server!.id,
@@ -1451,15 +1661,23 @@ router.post('/servers/:server/databases', requireServerAccess('database.create')
 
 router.post('/servers/:server/databases/:database/rotate-password', requireServerAccess('database.update'), async (req: Request, res: Response) => {
     const newPwd = crypto.randomBytes(12).toString('base64url');
-    await db.execute('UPDATE databases SET password = ? WHERE id = ? AND server_id = ?', [
+    const upd = await db.execute('UPDATE databases SET password = ? WHERE id = ? AND server_id = ?', [
         newPwd,
         req.params.database,
         req.server!.id,
     ]);
+    if (upd.affectedRows === 0) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Database not found on this server.'));
+        return;
+    }
     const updated = await db.queryOne<any>(
-        'SELECT d.*, dh.host AS host_address, dh.port AS host_port FROM databases d JOIN database_hosts dh ON dh.id = d.database_host_id WHERE d.id = ?',
-        [req.params.database]
+        'SELECT d.*, dh.host AS host_address, dh.port AS host_port FROM databases d JOIN database_hosts dh ON dh.id = d.database_host_id WHERE d.id = ? AND d.server_id = ?',
+        [req.params.database, req.server!.id]
     );
+    if (!updated) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Database not found on this server.'));
+        return;
+    }
     res.json(transformDatabase(updated, true));
 });
 
@@ -1561,7 +1779,27 @@ router.post('/servers/:server/settings/rename', requireServerAccess('settings.re
 
 router.post('/servers/:server/settings/reinstall', requireServerAccess('settings.reinstall'), async (req: Request, res: Response) => {
     const server = req.server!;
-    processManager.installServer(server.id).catch(() => {});
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
+        const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+        const verVar = await db.queryOne<{ val: string }>(
+            `SELECT sv.variable_value AS val FROM server_variables sv
+             JOIN egg_variables ev ON ev.id = sv.variable_id
+             WHERE sv.server_id = ? AND ev.env_variable = 'MINECRAFT_VERSION'`,
+            [server.id]
+        );
+        callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/software`, {
+            software: egg?.software_type || 'paper',
+            mcVersion: verVar?.val || 'latest',
+            jarFile: 'server.jar',
+            port: alloc?.port || 25565,
+            name: server.name,
+            wipeOldJar: true,
+        }).catch(() => {});
+    } else {
+        processManager.installServer(server.id).catch(() => {});
+    }
     await logActivity({
         event: 'server:settings.reinstall',
         ip: req.ip,
@@ -1588,22 +1826,26 @@ router.put('/servers/:server/settings/docker-image', requireServerAccess('startu
 
 router.get('/preferences', async (req: Request, res: Response) => {
     const u = req.user!;
+    const theme = u.theme_preference || 'aurora-borealis';
     res.json({
-        theme: u.theme_preference || 'cosmic-nebula',
+        theme,
+        theme_preference: theme,
         sfxEnabled: u.sfx_enabled === undefined ? true : Boolean(u.sfx_enabled),
         sfxVolume: typeof u.sfx_volume === 'number' ? u.sfx_volume : 0.65,
     });
 });
 
 router.put('/preferences', async (req: Request, res: Response) => {
-    const theme = String(req.body?.theme || 'cosmic-nebula').slice(0, 64);
-    const sfxEnabled = req.body?.sfxEnabled !== false ? 1 : 0;
-    const sfxVolume = Math.min(1, Math.max(0, Number(req.body?.sfxVolume ?? 0.65)));
+    const u = req.user!;
+    const theme = String(req.body?.theme || req.body?.theme_preference || u.theme_preference || 'aurora-borealis').slice(0, 64);
+    const sfxEnabled = req.body?.sfxEnabled === undefined ? (u.sfx_enabled === undefined ? 1 : u.sfx_enabled ? 1 : 0) : req.body.sfxEnabled ? 1 : 0;
+    const rawVol = req.body?.sfxVolume === undefined ? (typeof u.sfx_volume === 'number' ? u.sfx_volume : 0.65) : Number(req.body.sfxVolume);
+    const sfxVolume = Number.isNaN(rawVol) ? 0.65 : Math.min(1, Math.max(0, rawVol));
     await db.execute(
         'UPDATE users SET theme_preference = ?, sfx_enabled = ?, sfx_volume = ? WHERE id = ?',
-        [theme, sfxEnabled, sfxVolume, req.user!.id]
+        [theme, sfxEnabled, sfxVolume, u.id]
     );
-    res.json({ ok: true, theme, sfxEnabled: Boolean(sfxEnabled), sfxVolume });
+    res.json({ ok: true, theme, theme_preference: theme, sfxEnabled: Boolean(sfxEnabled), sfxVolume });
 });
 
 router.get('/minecraft/catalog', async (_req: Request, res: Response) => {
@@ -1697,7 +1939,13 @@ router.post('/servers/:server/software', requireServerAccess('startup.update'), 
     const server = req.server!;
     const software = String(req.body?.software || 'paper').toLowerCase() as SupportedSoftware;
     const mcVersion = String(req.body?.mcVersion || 'latest').trim();
-    const jarFile = String(req.body?.jarFile || 'server.jar').trim();
+    let jarFile: string;
+    try {
+        jarFile = sanitizeJarFilename(req.body?.jarFile, 'server.jar');
+    } catch (err) {
+        res.status(400).json(formatApiError(400, 'ValidationException', (err as Error).message));
+        return;
+    }
     const wipeOldJar = req.body?.wipeOldJar !== false;
     const wipeWorld = Boolean(req.body?.wipeWorld);
 
@@ -1748,6 +1996,8 @@ router.post('/servers/:server/software', requireServerAccess('startup.update'), 
                 jarFile,
                 port: serverPort,
                 name: server.name,
+                wipeOldJar,
+                wipeWorld,
             });
             res.json({ ok: true, software, installedMcVersion: out.installedMcVersion });
             return;
@@ -1761,14 +2011,14 @@ router.post('/servers/:server/software', requireServerAccess('startup.update'), 
 
         const serverDir = processManager.getServerDir(server.uuid);
         if (wipeOldJar) {
-            const oldJar = `${serverDir}/${jarFile}`;
+            const oldJar = path.join(serverDir, jarFile);
             if (fs.existsSync(oldJar)) {
-                fs.rmSync(oldJar, { force: true });
+                await fs.promises.rm(oldJar, { force: true });
             }
         }
         if (wipeWorld) {
             for (const w of ['world', 'world_nether', 'world_the_end']) {
-                fs.rmSync(`${serverDir}/${w}`, { recursive: true, force: true });
+                await fs.promises.rm(path.join(serverDir, w), { recursive: true, force: true });
             }
         }
 
@@ -1839,13 +2089,34 @@ router.post('/servers/:server/minekube/custom-domain', requireServerAccess('file
 });
 
 router.post('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const token = String(req.body?.token || '').trim();
+    const rawToken = String(req.body?.token || '').trim();
+    // Auto-extract token if user pastes full `cloudflared service install <token>` or `--token <token>` command
+    const tokMatch = rawToken.match(/(?:install|--token)\s+([A-Za-z0-9._-]{40,})/i) || rawToken.match(/([A-Za-z0-9_-]{40,}=*)/);
+    const token = tokMatch ? tokMatch[1].trim() : rawToken;
     const hostname = String(req.body?.hostname || '').trim();
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        const cleanHost = hostname.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        await db.execute('UPDATE servers SET cf_tunnel_hostname = ? WHERE uuid = ?', [cleanHost || null, req.server!.uuid]);
+        const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${req.server!.uuid}/minekube/cf-tunnel`, {
+            token,
+            hostname: cleanHost,
+        });
+        res.json({ ok: true, ...out });
+        return;
+    }
     const out = await startServerCfTunnel(req.server!.uuid, token, hostname);
     res.json({ ok: true, ...out });
 });
 
 router.delete('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node!, 'DELETE', `/agent/servers/${req.server!.uuid}/minekube/cf-tunnel`).catch(() => {});
+        await db.execute('UPDATE servers SET cf_tunnel_token = NULL WHERE uuid = ?', [req.server!.uuid]);
+        res.status(204).end();
+        return;
+    }
     await stopServerCfTunnel(req.server!.uuid);
     res.status(204).end();
 });
@@ -1886,19 +2157,27 @@ router.post('/servers/:server/minekube', requireServerAccess('file.create'), asy
     const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
     const sw = egg?.software_type || 'paper';
     const customEndpoint = String(req.body?.customEndpoint || '').trim();
+    const token = req.body?.token !== undefined ? String(req.body.token) : undefined;
+    const onlineMode = typeof req.body?.onlineMode === 'boolean' ? req.body.onlineMode : undefined;
     const node = await getNodeForServer(server.node_id);
 
     try {
         if (isRemoteNode(node)) {
-            const out = await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/minekube`, {
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube`, {
                 software: sw,
                 customEndpoint,
+                token,
+                onlineMode,
             });
+            await db.execute(
+                'UPDATE servers SET minekub_enabled = 1, minekub_endpoint = COALESCE(?, minekub_endpoint) WHERE uuid = ?',
+                [out?.endpointHint || null, server.uuid]
+            );
             res.json({ ok: true, ...out });
             return;
         }
         const serverDir = processManager.getServerDir(server.uuid);
-        const out = await installMinekubeConnect(server.uuid, serverDir, sw, customEndpoint);
+        const out = await installMinekubeConnect(server.uuid, serverDir, sw, customEndpoint, { token, onlineMode });
         processManager.invalidateDiskCache(server.uuid);
         res.json({ ok: true, ...out });
     } catch (err) {
@@ -1906,11 +2185,81 @@ router.post('/servers/:server/minekube', requireServerAccess('file.create'), asy
     }
 });
 
+// Save or clear official Minekube Connect `plugins/connect/token.json` + optional endpoint name
+router.post('/servers/:server/minekube/token', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const token = String(req.body?.token ?? '');
+    const customEndpoint = String(req.body?.customEndpoint || '').trim();
+    const cleanName = customEndpoint
+        .toLowerCase()
+        .replace(/\.play\.minekube\.net$/i, '')
+        .replace(/[^a-z0-9-]/g, '')
+        .slice(0, 32);
+    const node = await getNodeForServer(server.node_id);
+
+    try {
+        if (isRemoteNode(node)) {
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/token`, {
+                token,
+                customEndpoint: cleanName || undefined,
+            });
+            if (cleanName) {
+                await db.execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
+                    `${cleanName}.play.minekube.net`,
+                    server.uuid,
+                ]);
+            }
+            res.json({ ok: true, ...out, endpointHint: cleanName ? `${cleanName}.play.minekube.net` : null });
+            return;
+        }
+        const serverDir = processManager.getServerDir(server.uuid);
+        const result = saveMinekubeToken(serverDir, token);
+        const currentOnline = readServerOnlineMode(serverDir);
+        const diagnostics = syncMinekubeOfflineMode(serverDir, currentOnline, cleanName || undefined);
+        if (cleanName) {
+            await db.execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
+                `${cleanName}.play.minekube.net`,
+                server.uuid,
+            ]);
+        }
+        res.json({
+            ok: true,
+            ...result,
+            diagnostics,
+            endpointHint: cleanName ? `${cleanName}.play.minekube.net` : null,
+            restartRequired: processManager.getState(server.uuid) !== 'offline',
+        });
+    } catch (err) {
+        res.status(400).json(formatApiError(400, 'MinekubeTokenException', (err as Error).message));
+    }
+});
+
+// 1-click config repair for Minekube Connect (fixes allow-offline-mode-players, enforce-secure-profile=false, connection-throttle: -1)
+router.post('/servers/:server/minekube/repair', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const onlineMode = typeof req.body?.onlineMode === 'boolean' ? req.body.onlineMode : undefined;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/repair`, { onlineMode });
+        res.json({ ok: true, ...out });
+        return;
+    }
+    const serverDir = processManager.getServerDir(server.uuid);
+    const effectiveOnline = onlineMode !== undefined ? onlineMode : readServerOnlineMode(serverDir);
+    const diagnostics = syncMinekubeOfflineMode(serverDir, effectiveOnline);
+    res.json({
+        ok: true,
+        diagnostics,
+        restartRequired: processManager.getState(server.uuid) !== 'offline',
+    });
+});
+
 router.delete('/servers/:server/minekube', requireServerAccess('file.delete'), async (req: Request, res: Response) => {
     const server = req.server!;
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
         await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube`);
+        await db.execute('UPDATE servers SET minekub_enabled = 0, minekub_endpoint = NULL WHERE uuid = ?', [server.uuid]);
         res.status(204).end();
         return;
     }
@@ -1980,16 +2329,8 @@ router.get('/servers/:server/online-mode', requireServerAccess(), async (req: Re
         return;
     }
     const serverDir = processManager.getServerDir(req.server!.uuid);
-    const propsPath = path.join(serverDir, 'server.properties');
-    let onlineMode = true;
-    try {
-        if (fs.existsSync(propsPath)) {
-            const raw = fs.readFileSync(propsPath, 'utf8');
-            const m = raw.match(/^online-mode=(true|false)/m);
-            if (m) onlineMode = m[1] === 'true';
-        }
-    } catch {}
-    res.json({ onlineMode });
+    const diagnostics = getMinekubeDiagnostics(serverDir);
+    res.json({ onlineMode: diagnostics.onlineMode, diagnostics });
 });
 
 router.post('/servers/:server/online-mode', requireServerAccess('file.update'), async (req: Request, res: Response) => {
@@ -1997,57 +2338,60 @@ router.post('/servers/:server/online-mode', requireServerAccess('file.update'), 
     const node = await getNodeForServer(req.server!.node_id);
     if (isRemoteNode(node)) {
         try {
-            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/online-mode`, { onlineMode }));
+            const remote = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${req.server!.uuid}/online-mode`, {
+                onlineMode,
+            });
+            res.json(remote);
         } catch (err) {
             res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
         }
         return;
     }
     const serverDir = processManager.getServerDir(req.server!.uuid);
-    const propsPath = path.join(serverDir, 'server.properties');
-    const setProp = (raw: string, key: string, val: string) =>
-        new RegExp(`^${key}=`, 'm').test(raw)
-            ? raw.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${val}`)
-            : `${raw.trimEnd()}\n${key}=${val}\n`;
-
     try {
-        let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
-        raw = setProp(raw, 'online-mode', onlineMode ? 'true' : 'false');
-        raw = setProp(raw, 'enforce-secure-profile', onlineMode ? 'true' : 'false');
-        fs.writeFileSync(propsPath, raw);
-
-        // Also update Minekube / Connect / Gate plugin configs if present
-        for (const rel of ['plugins/connect/config.yml', 'plugins/MinekubeConnect/config.yml', 'plugins/minekube-connect/config.yml', 'plugins/Gate/config.yml']) {
-            const p = path.join(serverDir, rel);
-            if (!fs.existsSync(p)) continue;
-            let cfg = fs.readFileSync(p, 'utf8');
-            if (/allowOfflineModePlayers\s*:/i.test(cfg)) {
-                cfg = cfg.replace(/allowOfflineModePlayers\s*:\s*(true|false)/gi, `allowOfflineModePlayers: ${!onlineMode}`);
-            } else if (rel.includes('plugins/connect/')) {
-                if (/^connect:\s*$/m.test(cfg)) {
-                    cfg = cfg.replace(/^connect:\s*$/m, `connect:\n  allowOfflineModePlayers: ${!onlineMode}`);
-                } else {
-                    cfg += `\nallowOfflineModePlayers: ${!onlineMode}\n`;
-                }
-            }
-            if (/offlineMode\s*:/i.test(cfg)) {
-                cfg = cfg.replace(/offlineMode\s*:\s*(true|false)/gi, `offlineMode: ${!onlineMode}`);
-            } else if (!rel.includes('plugins/connect/')) {
-                cfg += `\nofflineMode: ${!onlineMode}\n`;
-            }
-            if (/onlineMode\s*:/i.test(cfg)) {
-                cfg = cfg.replace(/onlineMode\s*:\s*(true|false)/gi, `onlineMode: ${onlineMode}`);
-            }
-            fs.writeFileSync(p, cfg);
-        }
-        res.json({ ok: true, onlineMode });
+        // Uses official Minekube Connect `allow-offline-mode-players` top-level kebab-case key,
+        // keeps `enforce-secure-profile=false` even in Online Mode, and sets `bukkit.yml` `connection-throttle: -1`!
+        const diagnostics = syncMinekubeOfflineMode(serverDir, onlineMode);
+        const state = processManager.getState(req.server!.uuid);
+        res.json({
+            ok: true,
+            onlineMode,
+            restartRequired: state === 'running' || state === 'starting',
+            diagnostics,
+        });
     } catch (err) {
         res.status(500).json(formatApiError(500, 'OnlineModeException', (err as Error).message));
     }
 });
 
+router.get('/servers/:server/motd', requireServerAccess(), async (req: Request, res: Response) => {
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'GET', `/agent/servers/${req.server!.uuid}/motd`));
+        } catch {
+            res.json({ motd: req.server!.name || 'A Minecraft Server', hasIcon: false });
+        }
+        return;
+    }
+    const serverDir = processManager.getServerDir(req.server!.uuid);
+    const propsPath = path.join(serverDir, 'server.properties');
+    let motd = req.server!.name || 'A Minecraft Server';
+    try {
+        if (fs.existsSync(propsPath)) {
+            const m = fs.readFileSync(propsPath, 'utf8').match(/^motd=(.*)$/m);
+            if (m) motd = m[1];
+        }
+    } catch {}
+    res.json({ motd, hasIcon: fs.existsSync(path.join(serverDir, 'server-icon.png')) });
+});
+
 router.post('/servers/:server/motd', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const motd = String(req.body?.motd || '').trim();
+    // Strip CR/LF to prevent server.properties newline injection (escape literal \n for 2-line MOTD)
+    const motd = String(req.body?.motd ?? '')
+        .replace(/\r?\n/g, '\\n')
+        .trim()
+        .slice(0, 512);
     const node = await getNodeForServer(req.server!.node_id);
     if (isRemoteNode(node)) {
         try {
@@ -2069,9 +2413,29 @@ router.post('/servers/:server/motd', requireServerAccess('file.update'), async (
     }
 });
 
+router.get('/servers/:server/icon', requireServerAccess(), async (req: Request, res: Response) => {
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            const r = await callRemoteNode<{ dataUrl: string }>(node!, 'GET', `/agent/servers/${req.server!.uuid}/icon`);
+            res.json(r);
+        } catch {
+            res.status(404).json({ error: 'No server icon' });
+        }
+        return;
+    }
+    const iconPath = path.join(processManager.getServerDir(req.server!.uuid), 'server-icon.png');
+    if (!fs.existsSync(iconPath)) {
+        res.status(404).json({ error: 'No server icon' });
+        return;
+    }
+    const buf = fs.readFileSync(iconPath);
+    res.json({ dataUrl: `data:image/png;base64,${buf.toString('base64')}` });
+});
+
 router.post('/servers/:server/icon', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const iconUrl = String(req.body?.iconUrl || '').trim();
-    const iconBase64 = String(req.body?.iconBase64 || '').trim();
+    const iconUrl = String(req.body?.iconUrl || req.body?.imageUrl || '').trim();
+    const iconBase64 = String(req.body?.iconBase64 || req.body?.imageData || '').trim();
     if (!iconUrl && !iconBase64) {
         res.status(400).json(formatApiError(400, 'ValidationException', 'iconUrl or iconBase64 is required'));
         return;
@@ -2079,7 +2443,14 @@ router.post('/servers/:server/icon', requireServerAccess('file.update'), async (
     const node = await getNodeForServer(req.server!.node_id);
     if (isRemoteNode(node)) {
         try {
-            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/icon`, { iconUrl, iconBase64 }));
+            res.json(
+                await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/icon`, {
+                    iconUrl,
+                    iconBase64,
+                    imageUrl: iconUrl,
+                    imageData: iconBase64,
+                })
+            );
         } catch (err) {
             res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
         }
@@ -2090,17 +2461,25 @@ router.post('/servers/:server/icon', requireServerAccess('file.update'), async (
     try {
         let buf: Buffer;
         if (iconBase64) {
-            const clean = iconBase64.replace(/^data:image\/\w+;base64,/, '');
+            const clean = iconBase64.includes(',') ? iconBase64.split(',')[1] : iconBase64;
             buf = Buffer.from(clean, 'base64');
+            if (buf.length > 5 * 1024 * 1024) {
+                res.status(400).json(formatApiError(400, 'ValidationException', 'Icon image exceeds 5 MB limit.'));
+                return;
+            }
         } else {
-            const r = await fetch(iconUrl);
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            buf = Buffer.from(await r.arrayBuffer());
+            // SSRF-safe + 5 MB streaming cap!
+            const fetched = await safeFetchBuffer(iconUrl, {
+                maxBytes: 5 * 1024 * 1024,
+                timeoutMs: 15_000,
+                allowedContentTypes: ['image/'],
+            });
+            buf = fetched.buffer;
         }
-        fs.writeFileSync(iconPath, buf);
-        res.json({ ok: true });
+        await fs.promises.writeFile(iconPath, buf);
+        res.json({ ok: true, size: buf.length });
     } catch (err) {
-        res.status(500).json(formatApiError(500, 'IconException', (err as Error).message));
+        res.status(400).json(formatApiError(400, 'IconException', (err as Error).message));
     }
 });
 

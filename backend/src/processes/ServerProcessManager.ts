@@ -6,6 +6,7 @@ import { config } from '../config/index';
 import { db } from '../database/connection';
 import { ensureJavaRuntime } from '../minecraft/java';
 import {
+    bootSavedCfTunnel,
     ensureMinekubeAutoInstalled,
     ingestMinekubeLogLine,
     startCrackedBoreTunnel,
@@ -13,6 +14,7 @@ import {
 } from '../minecraft/minekub';
 import { playerManager } from '../minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
+import { getPanelBrand } from '../utils/branding';
 import { logger } from '../utils/logger';
 import { buildSafeServerJavaArgs } from '../utils/startup';
 
@@ -54,7 +56,25 @@ const DISK_CACHE_TTL_MS = 20_000;
 const LOG_FLUSH_INTERVAL_MS = 100;
 const LOG_FLUSH_BATCH_SIZE = 64;
 
-export const JTG_TERMINAL_PRELUDE = '\u001b[1m\u001b[33mcontainer@JTG STUDIO~ \u001b[0m';
+export const ASTRO_TERMINAL_PRELUDE = '\u001b[1m\u001b[32mcontainer@astro-cloud~ \u001b[0m';
+export const JTG_TERMINAL_PRELUDE = ASTRO_TERMINAL_PRELUDE;
+
+function readLogTailLines(logFile: string, maxBytes = 64 * 1024, maxLines = 400): string[] {
+    try {
+        if (!fs.existsSync(logFile)) return [];
+        const st = fs.statSync(logFile);
+        if (st.size === 0) return [];
+        const start = Math.max(0, st.size - maxBytes);
+        const len = st.size - start;
+        const fd = fs.openSync(logFile, 'r');
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, start);
+        fs.closeSync(fd);
+        return buf.toString('utf8').split(/\r?\n/).filter(Boolean).slice(-maxLines);
+    } catch {
+        return [];
+    }
+}
 
 export function formatJtgConsoleLine(message: string): string {
     return `${JTG_TERMINAL_PRELUDE}${message}\u001b[0m`;
@@ -202,14 +222,7 @@ class ServerProcessManager {
         let managed = this.servers.get(uuid);
         if (!managed) {
             const logFile = path.join(config.paths.logsDir, `server-${uuid}.log`);
-            let initialLogs: string[] = [];
-            if (fs.existsSync(logFile)) {
-                try {
-                    initialLogs = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).slice(-MAX_LOG_BUFFER);
-                } catch {
-                    initialLogs = [];
-                }
-            }
+            const initialLogs = readLogTailLines(logFile, 64 * 1024, MAX_LOG_BUFFER);
             managed = {
                 uuid,
                 serverId,
@@ -278,7 +291,14 @@ class ServerProcessManager {
         const payload = managed.pendingFileLogs.join('');
         managed.pendingFileLogs.length = 0;
         try {
-            await fs.promises.appendFile(path.join(config.paths.logsDir, `server-${managed.uuid}.log`), payload);
+            const logPath = path.join(config.paths.logsDir, `server-${managed.uuid}.log`);
+            const st = await fs.promises.stat(logPath).catch(() => null);
+            if (st && st.size > 10 * 1024 * 1024) {
+                const rotated = `${logPath}.1`;
+                await fs.promises.rm(rotated, { force: true }).catch(() => {});
+                await fs.promises.rename(logPath, rotated).catch(() => {});
+            }
+            await fs.promises.appendFile(logPath, payload);
         } catch {
             // ignore
         }
@@ -318,18 +338,39 @@ class ServerProcessManager {
         return { ...managed.stats };
     }
 
-    private isExternalServerRunning(uuid: string): boolean {
-        if (process.platform === 'win32') return false;
+    private getExternalServerPid(uuid: string): number | null {
+        if (process.platform === 'win32') return null;
+        const pidFile = path.join(config.paths.serversDir, uuid, '.astro.pid');
         try {
-            const pidFile = path.join(config.paths.serversDir, uuid, '.astro.pid');
-            if (!fs.existsSync(pidFile)) return false;
+            if (!fs.existsSync(pidFile)) return null;
             const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-            if (!pid || !Number.isFinite(pid)) return false;
+            if (!pid || !Number.isInteger(pid) || pid <= 1) return null;
             process.kill(pid, 0);
-            return true;
+            // Verify PID belongs to this server (guards against Linux PID reuse)
+            if (process.platform === 'linux') {
+                try {
+                    const cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+                    if (cwd.includes(uuid)) return pid;
+                } catch {}
+                try {
+                    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+                    if (!/java|minecraft|paper|purpur|fabric|forge|velocity|bungee/i.test(cmdline)) {
+                        fs.rmSync(pidFile, { force: true });
+                        return null;
+                    }
+                } catch {
+                    return null;
+                }
+            }
+            return pid;
         } catch {
-            return false;
+            try { fs.rmSync(pidFile, { force: true }); } catch {}
+            return null;
         }
+    }
+
+    private isExternalServerRunning(uuid: string): boolean {
+        return this.getExternalServerPid(uuid) !== null;
     }
 
     getState(uuid: string): ServerPowerState {
@@ -457,7 +498,21 @@ class ServerProcessManager {
         );
     }
 
+    private startingLocks = new Set<number>();
+
     async startServer(serverId: number): Promise<void> {
+        if (this.startingLocks.has(serverId)) {
+            return;
+        }
+        this.startingLocks.add(serverId);
+        try {
+            await this.doStartServer(serverId);
+        } finally {
+            this.startingLocks.delete(serverId);
+        }
+    }
+
+    private async doStartServer(serverId: number): Promise<void> {
         const [{ server, envMap }, defaultJavaSetting] = await Promise.all([
             this.loadServerContext(serverId),
             db.queryOne<{ value: string }>(
@@ -465,7 +520,8 @@ class ServerProcessManager {
             ),
         ]);
         const managed = this.getOrCreateManaged(server.id, server.uuid, server.memory);
-        if (managed.process && managed.state !== 'offline') {
+        if ((managed.process && managed.state !== 'offline') || this.isExternalServerRunning(server.uuid)) {
+            this.emit(server.uuid, 'status', this.getState(server.uuid));
             return;
         }
 
@@ -533,17 +589,21 @@ class ServerProcessManager {
             this.appendLog(server.uuid, managed, line, 'daemon message');
         });
 
+        // Auto-boot any saved Cloudflare Zero Trust tunnel for this server
+        void bootSavedCfTunnel(server.uuid).catch(() => {});
+
         // If Offline/Cracked mode is enabled in server.properties, auto-start Direct TCP Tunnel (bore.pub)
         try {
             const propsPath = path.join(serverDir, 'server.properties');
             if (fs.existsSync(propsPath) && /^online-mode\s*=\s*false/mi.test(fs.readFileSync(propsPath, 'utf8'))) {
+                const brand = await getPanelBrand();
                 void startCrackedBoreTunnel(server.uuid, Number(server.primary_port || 25565))
                     .then((b) => {
                         if (b.endpoint) {
                             this.appendLog(
                                 server.uuid,
                                 managed,
-                                `[Astro Cloud] Cracked + Premium Direct IP ready: ${b.endpoint}`,
+                                `[${brand.name}] Cracked + Premium Direct IP ready: ${b.endpoint}`,
                                 'daemon message'
                             );
                         }
@@ -583,8 +643,10 @@ class ServerProcessManager {
             'console output'
         );
 
+        const detachOnShutdown = Boolean((config as any).detachServersOnShutdown || process.env.DETACH_SERVERS_ON_SHUTDOWN === 'true');
         const child = spawn(javaCheck.runtime.path, jvmArgs, {
             cwd: serverDir,
+            detached: detachOnShutdown,
             stdio: ['pipe', 'pipe', 'pipe'],
             env: {
                 PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
@@ -636,12 +698,12 @@ class ServerProcessManager {
         child.stdout?.on('data', createChunkHandler(false));
         child.stderr?.on('data', createChunkHandler(true));
 
-        // Fallback: transition starting -> running if process stays alive > 5s and emits logs
+        // Smart 60s fallback if JVM stays alive without emitting the standard Done token
         setTimeout(() => {
             if (managed.process === child && managed.state === 'starting') {
                 this.markServerRunning(server.uuid, managed);
             }
-        }, 5000);
+        }, 60_000);
 
         child.on('error', (err) => {
             this.appendLog(server.uuid, managed, `Process error: ${err.message}`, 'daemon error');
@@ -715,10 +777,24 @@ class ServerProcessManager {
         const { server } = await this.loadServerContext(serverId);
         const managed = this.servers.get(server.uuid);
         if (!managed || !managed.process) {
+            // Also terminate orphaned detached server process tracked via .astro.pid!
+            const extPid = this.getExternalServerPid(server.uuid);
+            if (extPid) {
+                this.emit(server.uuid, 'status', 'stopping');
+                try { process.kill(extPid, forceKill ? 'SIGKILL' : 'SIGTERM'); } catch {}
+                const deadline = Date.now() + (forceKill ? 3000 : 12_000);
+                while (Date.now() < deadline && this.getExternalServerPid(server.uuid) === extPid) {
+                    await new Promise((r) => setTimeout(r, 250));
+                }
+                if (this.getExternalServerPid(server.uuid) === extPid) {
+                    try { process.kill(extPid, 'SIGKILL'); } catch {}
+                }
+                try { fs.rmSync(path.join(config.paths.serversDir, server.uuid, '.astro.pid'), { force: true }); } catch {}
+            }
             if (managed) {
                 managed.state = 'offline';
-                this.emit(server.uuid, 'status', 'offline');
             }
+            this.emit(server.uuid, 'status', 'offline');
             return;
         }
 
@@ -770,6 +846,13 @@ class ServerProcessManager {
             }
         }
         await Promise.allSettled(promises);
+        // Wait up to 18s for running Java servers to flush worlds and exit cleanly
+        const deadline = Date.now() + 18_000;
+        while (Date.now() < deadline) {
+            const anyAlive = Array.from(this.servers.values()).some((m) => m.process !== null);
+            if (!anyAlive) break;
+            await new Promise((r) => setTimeout(r, 300));
+        }
         await Promise.allSettled(Array.from(this.servers.values()).map((m) => this.flushLogFile(m)));
     }
 

@@ -20,9 +20,9 @@ test('computeDirectorySizeAsync sums nested files cleanly and handles missing di
     }
 });
 
-test('formatJtgConsoleLine outputs bold yellow container@JTG STUDIO~ prefix matching terminal prelude', () => {
+test('formatJtgConsoleLine outputs bold green container@astro-cloud~ prefix matching terminal prelude', () => {
     const line = formatJtgConsoleLine('Server marked as running!');
     assert.ok(line.startsWith(JTG_TERMINAL_PRELUDE));
-    assert.ok(line.includes('container@JTG STUDIO~ '));
+    assert.ok(line.includes('container@astro-cloud~ '));
     assert.ok(line.endsWith('Server marked as running!\u001b[0m'));
 });

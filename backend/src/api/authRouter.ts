@@ -6,6 +6,7 @@ import { config } from '../config/index';
 import { db } from '../database/connection';
 import { ensureCsrfCookie, formatApiError, getCookieOptions, sha256Hex } from '../middleware/auth';
 import { logActivity } from '../services/activityService';
+import { safeEqual } from '../utils/crypto';
 import { verifyTotpCode } from '../utils/totp';
 
 const router = Router();
@@ -49,8 +50,28 @@ async function createSessionForUser(req: Request, res: Response, userId: number)
     res.cookie(config.sessionCookieName, sid, getCookieOptions(req, true, config.sessionTtlHours * 3600 * 1000));
 }
 
-// In-memory short-lived 2FA checkpoint tokens (5 minute TTL)
+// In-memory short-lived 2FA checkpoint tokens (5 minute TTL) with automatic expiry purge
 const checkpointTokens = new Map<string, { userId: number; expiresAt: number }>();
+const checkpointPurge = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of checkpointTokens.entries()) {
+        if (v.expiresAt <= now) checkpointTokens.delete(k);
+    }
+}, 60_000);
+checkpointPurge.unref?.();
+
+async function getAuthSettings() {
+    const rows = await db.query<{ key: string; value: string }>(
+        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:logo', 'settings:auth:registration_enabled', 'settings:auth:approval_required')"
+    );
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    return {
+        siteName: map.get('settings:app:name') || config.appName,
+        siteLogo: map.get('settings:app:logo') || '',
+        registrationEnabled: map.get('settings:auth:registration_enabled') !== 'false',
+        approvalRequired: map.get('settings:auth:approval_required') === 'true',
+    };
+}
 
 router.get('/sanctum/csrf-cookie', (req: Request, res: Response) => {
     ensureCsrfCookie(req, res, true);
@@ -58,29 +79,34 @@ router.get('/sanctum/csrf-cookie', (req: Request, res: Response) => {
 });
 
 router.get('/auth/status', async (_req: Request, res: Response) => {
-    const rows = await db.query<{ key: string; value: string }>(
-        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:logo')"
-    );
-    const map = new Map(rows.map((r) => [r.key, r.value]));
+    const st = await getAuthSettings();
     const totalUsers = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
     res.json({
-        siteName: map.get('settings:app:name') || config.appName,
-        siteLogo: map.get('settings:app:logo') || '',
+        siteName: st.siteName,
+        siteLogo: st.siteLogo,
         appVersion: config.appVersion,
-        registrationEnabled: true,
-        approvalRequired: false,
+        registrationEnabled: st.registrationEnabled,
+        approvalRequired: st.approvalRequired,
         hasUsers: Number(totalUsers?.cnt || 0) > 0,
     });
 });
 
 router.post('/auth/register', authLimiter, async (req: Request, res: Response) => {
+    const authSettings = await getAuthSettings();
+    if (!authSettings.registrationEnabled) {
+        res.status(403).json(
+            formatApiError(403, 'RegistrationDisabledException', 'Public account registration is disabled by the administrator.')
+        );
+        return;
+    }
+
     const username = String(req.body?.username || '').trim().toLowerCase();
     const email = String(req.body?.email || '').trim().toLowerCase();
     const firstName = String(req.body?.first_name || req.body?.name_first || '').trim();
     const lastName = String(req.body?.last_name || req.body?.name_last || '').trim();
     const password = String(req.body?.password || '');
     const passwordConfirmation = String(req.body?.password_confirmation ?? password);
-    const themePreference = String(req.body?.theme_preference || 'cosmic-nebula').trim();
+    const themePreference = String(req.body?.theme_preference || 'aurora-borealis').trim();
 
     if (!username || !/^[a-z0-9][a-z0-9_-]{2,31}$/.test(username)) {
         res.status(422).json(
@@ -117,15 +143,18 @@ router.post('/auth/register', authLimiter, async (req: Request, res: Response) =
     }
 
     const hash = await bcrypt.hash(password, 10);
+    const status = authSettings.approvalRequired ? 'pending' : 'approved';
     const result = await db.execute(
         `INSERT INTO users (
             uuid, username, email, name_first, name_last, password, language,
             root_admin, gravatar, account_status, approved_at, theme_preference, sfx_enabled, sfx_volume
-        ) VALUES (?, ?, ?, ?, ?, ?, 'en', 0, 1, 'approved', CURRENT_TIMESTAMP, ?, 1, 0.65)`,
-        [crypto.randomUUID(), username, email, firstName, lastName, hash, themePreference]
+        ) VALUES (?, ?, ?, ?, ?, ?, 'en', 0, 1, ?, ${status === 'approved' ? 'CURRENT_TIMESTAMP' : 'NULL'}, ?, 1, 0.65)`,
+        [crypto.randomUUID(), username, email, firstName, lastName, hash, status, themePreference]
     );
 
-    await createSessionForUser(req, res, result.insertId);
+    if (status === 'approved') {
+        await createSessionForUser(req, res, result.insertId);
+    }
 
     await logActivity({
         event: 'auth:register',
@@ -133,16 +162,20 @@ router.post('/auth/register', authLimiter, async (req: Request, res: Response) =
         actorId: result.insertId,
         subjectType: 'user',
         subjectId: result.insertId,
-        properties: { username, email, account_status: 'approved' },
+        properties: { username, email, account_status: status },
     });
 
     res.status(201).json({
         data: {
-            complete: true,
+            complete: status === 'approved',
+            pendingApproval: status === 'pending',
             intended: '/',
             username,
             email,
-            message: 'Account created! Signing you in...',
+            message:
+                status === 'pending'
+                    ? 'Account submitted! Waiting for administrator approval before sign-in.'
+                    : 'Account created! Signing you in...',
         },
     });
 });
@@ -178,7 +211,7 @@ router.post('/auth/login', authLimiter, async (req: Request, res: Response) => {
             formatApiError(
                 403,
                 'AccountPendingApproval',
-                'Your Astro Cloud account is pending Admin approval. Please wait for the host administrator to approve your access.'
+                'Your account is pending Admin approval. Please wait for the host administrator to approve your access.'
             )
         );
         return;
@@ -317,12 +350,13 @@ router.post('/auth/password', authLimiter, async (req: Request, res: Response) =
     }
 
     res.json({
-        status: 'We have e-mailed your password reset link!',
+        smtpConfigured: false,
+        status: 'Email delivery (SMTP) is not configured on this panel. Ask your Administrator to reset your password in the Admin panel, or run the reset CLI on the VPS.',
     });
 });
 
 router.post('/auth/password/reset', authLimiter, async (req: Request, res: Response) => {
-    const email = String(req.body?.email || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
     const token = String(req.body?.token || '').trim();
     const password = String(req.body?.password || '');
     const passwordConfirmation = String(req.body?.password_confirmation || '');
@@ -334,16 +368,26 @@ router.post('/auth/password/reset', authLimiter, async (req: Request, res: Respo
         return;
     }
 
-    const resetRow = await db.queryOne<{ id: number; token: string }>(
-        'SELECT id, token FROM password_resets WHERE email = ?',
+    const resetRow = await db.queryOne<{ id: number; token: string; created_at?: string }>(
+        'SELECT id, token, created_at FROM password_resets WHERE LOWER(email) = ?',
         [email]
     );
-    if (!resetRow || resetRow.token !== sha256Hex(token)) {
+    if (!resetRow || !safeEqual(resetRow.token, sha256Hex(token))) {
         res.status(400).json(formatApiError(400, 'InvalidTokenException', 'This password reset token is invalid.'));
         return;
     }
+    if (resetRow.created_at) {
+        const createdStr = resetRow.created_at.includes('T')
+            ? resetRow.created_at
+            : resetRow.created_at.replace(' ', 'T') + 'Z';
+        if (Date.now() - new Date(createdStr).getTime() > 60 * 60 * 1000) {
+            await db.execute('DELETE FROM password_resets WHERE id = ?', [resetRow.id]);
+            res.status(400).json(formatApiError(400, 'ExpiredTokenException', 'This password reset token has expired (1h limit).'));
+            return;
+        }
+    }
 
-    const user = await db.queryOne<any>('SELECT id FROM users WHERE email = ?', [email]);
+    const user = await db.queryOne<any>('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
     if (!user) {
         res.status(400).json(formatApiError(400, 'NotFoundHttpException', 'User account not found.'));
         return;
@@ -351,7 +395,9 @@ router.post('/auth/password/reset', authLimiter, async (req: Request, res: Respo
 
     const hash = await bcrypt.hash(password, 10);
     await db.execute('UPDATE users SET password = ? WHERE id = ?', [hash, user.id]);
-    await db.execute('DELETE FROM password_resets WHERE email = ?', [email]);
+    await db.execute('DELETE FROM password_resets WHERE LOWER(email) = ?', [email]);
+    // Revoke all old sessions after password reset
+    await db.execute('DELETE FROM sessions WHERE user_id = ?', [user.id]);
     await createSessionForUser(req, res, user.id);
 
     res.json({

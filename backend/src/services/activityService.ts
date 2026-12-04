@@ -5,7 +5,7 @@ export async function logActivity(opts: {
     event: string;
     ip?: string | null;
     actorId?: number | null;
-    subjectType?: 'server' | 'user' | null;
+    subjectType?: 'server' | 'user' | 'node' | null;
     subjectId?: number | null;
     apiKeyId?: number | null;
     properties?: Record<string, unknown>;

@@ -1,0 +1,27 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Source maps (never expose in production repo)
+frontend/public/astro/*.map
+
+# Studio & test artifacts
+.aistudio/
+.playwright-cli/
+
+# Runtime binaries, secrets & user server data
+runtime/
+storage/.panel-secrets.json
+storage/.upload-tmp/
+storage/servers/*
+storage/node-servers/*
+storage/node-logs/*
+storage/backups/*
+storage/logs/*
+storage/*.sqlite*
+!storage/.gitkeep

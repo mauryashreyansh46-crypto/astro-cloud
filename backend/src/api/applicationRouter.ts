@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { Request, Response, Router } from 'express';
 import { db } from '../database/connection';
 import { formatApiError, requireAdmin } from '../middleware/auth';
+import { callRemoteNode, getNodeForServer, isRemoteNode } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { paginateList, toIso } from './transformers';
 
@@ -101,7 +102,9 @@ router.get('/api/application/servers', async (req: Request, res: Response) => {
 });
 
 router.get('/api/application/nodes', async (_req: Request, res: Response) => {
-    const nodes = await db.query<any>('SELECT * FROM nodes WHERE id = 1');
+    const nodes = await db.query<any>(
+        'SELECT id, uuid, public, name, description, location_id, fqdn, scheme, memory, disk, node_type, daemonListen, maintenance_mode FROM nodes ORDER BY id ASC'
+    );
     const items = nodes.map((n) => ({
         object: 'node',
         attributes: {
@@ -113,18 +116,57 @@ router.get('/api/application/nodes', async (_req: Request, res: Response) => {
             location_id: n.location_id,
             fqdn: n.fqdn,
             scheme: n.scheme,
+            daemon_listen: n.daemonListen,
             memory: n.memory,
             disk: n.disk,
-            single_node_mode: true,
+            node_type: n.node_type || (n.id === 1 ? 'local' : 'remote'),
+            maintenance_mode: Boolean(n.maintenance_mode),
+            single_node_mode: false,
         },
     }));
     res.json(paginateList(items, items.length, 1, 50));
 });
 
-router.post('/api/application/nodes', (_req: Request, res: Response) => {
-    res.status(403).json(
-        formatApiError(403, 'SingleNodeModeException', 'Multiple nodes are disabled in Single-Node Mode.')
+router.post('/api/application/nodes', async (req: Request, res: Response) => {
+    const { name, description, fqdn, scheme, daemon_listen, memory, disk, location_id } = req.body || {};
+    if (!name || !fqdn) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'name and fqdn are required.'));
+        return;
+    }
+    const uuid = crypto.randomUUID();
+    const tokenId = crypto.randomBytes(8).toString('hex');
+    const token = crypto.randomBytes(32).toString('hex');
+    const ins = await db.execute(
+        `INSERT INTO nodes (
+            uuid, public, name, description, location_id, fqdn, scheme, behind_proxy, maintenance_mode,
+            memory, memory_overallocate, disk, disk_overallocate, upload_size,
+            daemon_token_id, daemon_token, daemonListen, daemonSFTP, daemonBase, node_type
+        ) VALUES (?, 1, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, 0, 100, ?, ?, ?, 2022, './storage/node-servers', 'remote')`,
+        [
+            uuid,
+            String(name).trim(),
+            String(description || 'Remote Node').trim(),
+            Number(location_id || 1),
+            String(fqdn).trim(),
+            scheme === 'https' ? 'https' : 'http',
+            Math.max(512, Number(memory || 8192)),
+            Math.max(1024, Number(disk || 51200)),
+            tokenId,
+            token,
+            Number(daemon_listen || 8080),
+        ]
     );
+    res.status(201).json({
+        object: 'node',
+        attributes: {
+            id: ins.insertId,
+            uuid,
+            name: String(name).trim(),
+            fqdn: String(fqdn).trim(),
+            daemon_token_id: tokenId,
+            daemon_token: token,
+        },
+    });
 });
 
 router.post('/api/application/servers/:id/suspend', async (req: Request, res: Response) => {
@@ -133,7 +175,12 @@ router.post('/api/application/servers/:id/suspend', async (req: Request, res: Re
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Server not found.'));
         return;
     }
-    await processManager.stopServer(server.id, true);
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/power`, { signal: 'kill' }).catch(() => {});
+    } else {
+        await processManager.stopServer(server.id, true);
+    }
     await db.execute("UPDATE servers SET status = 'suspended' WHERE id = ?", [server.id]);
     res.status(204).end();
 });

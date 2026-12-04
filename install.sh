@@ -10,7 +10,7 @@ GITHUB_REPO_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud"
 GITHUB_GIT_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud.git"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/mauryashreyansh46-crypto/astro-cloud"
 
-PANEL_VERSION="1.15.2"
+PANEL_VERSION="4.0.0-astro"
 PINNED_NODE_VERSION="22.20.0"
 PM2_APP_NAME="ptero-js"
 CF_PM2_APP_NAME="ptero-js-cloudflared"
@@ -632,7 +632,29 @@ prompt_admin_credentials() {
 # ------------------------------------------------------------------------------
 action_install() {
     clear_screen_safe
-    print_section_header "1) PANEL INSTALL — ptero-js Setup Wizard"
+    print_section_header "1) PANEL INSTALL — Astro Cloud v4.0 Setup Wizard"
+
+    # Zero-data-loss safety check: detect an existing panel installation before installing!
+    local existing_dir=""
+    for cand in "$APP_DIR" "/opt/ptero-js" "/opt/astro-cloud" "/root/astro-cloud" "${HOME}/astro-cloud"; do
+        if [[ -d "$cand" ]] && { [[ -f "${cand}/storage/database.sqlite" ]] || [[ -d "${cand}/storage/servers" && -n "$(ls -A "${cand}/storage/servers" 2>/dev/null)" ]] || [[ -f "${cand}/.env" && -f "${cand}/package.json" ]]; }; then
+            existing_dir="$cand"
+            break
+        fi
+    done
+    if [[ -n "$existing_dir" ]]; then
+        warn "Existing panel installation detected at: ${existing_dir}"
+        echo "  Found existing database / Minecraft servers / .env configuration!"
+        echo "  To replace the OLD panel with v4.0 while KEEPING 100% of users, servers,"
+        echo "  worlds, plugins, ports, allocations, and domains, use Safe Upgrade:"
+        echo ""
+        if confirm_yes_no "Upgrade existing panel at '${existing_dir}' in-place (ZERO data loss)?" "y"; then
+            APP_DIR="$existing_dir"
+            action_update
+            return $?
+        fi
+        warn "Continuing with fresh install ONLY inside '${APP_DIR}' (existing files in storage/ will NOT be deleted)."
+    fi
 
     local panel_port=""
     prompt_port panel_port 80
@@ -758,21 +780,24 @@ action_update() {
         fi
     fi
 
-    step "[1/5] Backing Up Database & .env Configuration"
+    step "[1/6] Backing Up Database, Secrets & .env Configuration"
     mkdir -p "$BACKUP_ROOT"
     local stamp dest tsx_bin
     stamp="$(date +%Y%m%d-%H%M%S)"
     dest="${BACKUP_ROOT}/backup-${stamp}"
     mkdir -p "$dest"
+    chmod 700 "$dest" 2>/dev/null || true
     tsx_bin="$(find_tsx_bin 2>/dev/null || true)"
     if [[ -n "$tsx_bin" ]]; then
-        "$tsx_bin" scripts/cli.ts db-backup "$dest" || warn "Database backup skipped."
+        "$tsx_bin" scripts/cli.ts db-backup "$dest" || warn "Database CLI backup skipped; copying raw sqlite files."
     fi
-    [[ -f "${APP_DIR}/.env" ]] && cp "${APP_DIR}/.env" "${dest}/.env.bak"
-    [[ -f "${APP_DIR}/storage/.panel-secrets.json" ]] && cp "${APP_DIR}/storage/.panel-secrets.json" "${dest}/panel-secrets.json.bak"
-    ok "Backup saved to ${dest}"
+    [[ -f "${APP_DIR}/.env" ]] && cp -a "${APP_DIR}/.env" "${dest}/.env.bak"
+    [[ -f "${APP_DIR}/.astro-node.env" ]] && cp -a "${APP_DIR}/.astro-node.env" "${dest}/.astro-node.env.bak"
+    [[ -f "${APP_DIR}/storage/.panel-secrets.json" ]] && cp -a "${APP_DIR}/storage/.panel-secrets.json" "${dest}/panel-secrets.json.bak"
+    [[ -f "${APP_DIR}/storage/database.sqlite" ]] && cp -a "${APP_DIR}/storage/database.sqlite"* "${dest}/" 2>/dev/null || true
+    ok "Full safety backup saved to ${dest} (all servers in storage/servers/ & volumes/ untouched)."
 
-    step "[2/5] Stopping PM2 & Pulling Latest Code from GitHub"
+    step "[2/6] Stopping Panel PM2 (Keeping Cloudflare Tunnel Alive) & Replacing Old Code"
     local pm2_bin=""
     pm2_bin="$(find_pm2_bin 2>/dev/null || true)"
     [[ -n "$pm2_bin" ]] && "$pm2_bin" stop "$PM2_APP_NAME" >/dev/null 2>&1 || true
@@ -780,36 +805,59 @@ action_update() {
     if [[ -d "${APP_DIR}/.git" ]]; then
         git fetch "$GITHUB_GIT_URL" "$branch"
         if ! git pull --ff-only "$GITHUB_GIT_URL" "$branch"; then
-            warn "Local tracked modifications detected; resetting tracked files to origin/${branch} (preserving .env, storage, runtime)..."
+            warn "Local tracked modifications detected; resetting tracked code files to origin/${branch} (preserving .env, storage, volumes, runtime)..."
             git reset --hard FETCH_HEAD
         fi
     else
-        local tmp_tgz="/tmp/ptero-js-update.tar.gz"
+        local tmp_tgz="/tmp/ptero-js-update-${stamp}.tar.gz"
         local tmp_dir="/tmp/ptero-js-extract-${stamp}"
         curl -fsSL "${GITHUB_REPO_URL}/archive/refs/heads/${branch}.tar.gz" -o "$tmp_tgz"
         mkdir -p "$tmp_dir"
         tar -xzf "$tmp_tgz" -C "$tmp_dir" --strip-components=1
-        tar -cf - --exclude=.env --exclude=storage --exclude=runtime --exclude=node_modules -C "$tmp_dir" . | tar -xf - -C "$APP_DIR"
+        # Remove obsolete legacy UI folders safely before copying v4.0 code
+        rm -rf "${APP_DIR}/frontend/public/assets" "${APP_DIR}/frontend/original-pterodactyl-ui" "${APP_DIR}/frontend/public/astro"/*.map
+        tar -cf - --exclude=.env --exclude=.astro-node.env --exclude=storage --exclude=volumes --exclude=runtime --exclude=node_modules -C "$tmp_dir" . | tar -xf - -C "$APP_DIR"
         rm -rf "$tmp_tgz" "$tmp_dir"
     fi
-    ok "Latest code pulled from GitHub."
 
-    step "[3/5] Auto-Checking VPS Requirements (Node.js, Java, PM2)"
+    # CRITICAL: Restore storage/.panel-secrets.json if git removed it when dropping it from Git tracking!
+    mkdir -p "${APP_DIR}/storage"
+    if [[ ! -f "${APP_DIR}/storage/.panel-secrets.json" && -f "${dest}/panel-secrets.json.bak" ]]; then
+        cp -a "${dest}/panel-secrets.json.bak" "${APP_DIR}/storage/.panel-secrets.json"
+        chmod 600 "${APP_DIR}/storage/.panel-secrets.json"
+        ok "Restored existing storage/.panel-secrets.json (chmod 600) — sessions & encryption keys preserved!"
+    fi
+    if [[ ! -f "${APP_DIR}/.env" && -f "${dest}/.env.bak" ]]; then
+        cp -a "${dest}/.env.bak" "${APP_DIR}/.env"
+        chmod 600 "${APP_DIR}/.env"
+    fi
+    ok "Old panel code replaced cleanly with v4.0. All user servers, DB, ports & domains preserved."
+
+    step "[3/6] Auto-Checking VPS Requirements (Node.js >=22, Java 21, PM2)"
     ensure_node_runtime
     ensure_java_runtime
     ensure_pm2
 
-    step "[4/5] Updating Dependencies & Running Database Migrations"
+    step "[4/6] Installing Dependencies & Building v4.0 Obsidian Craft UI"
     install_npm_deps
+    npm run build:ui || warn "UI rebuild skipped (using bundled production assets)."
+
+    step "[5/6] Running Database Migrations (v3 -> v4) & Repairing Minekube Configs"
     tsx_bin="$(find_tsx_bin)"
     "$tsx_bin" scripts/cli.ts migrate
+    "$tsx_bin" scripts/cli.ts repair-minekube || true
 
-    step "[5/5] Restarting PM2 & Verifying Health"
+    step "[6/6] Restarting PM2 & Verifying Health"
     local port
     port="$(get_env_port)"
     start_panel_pm2 "$port"
+    # Also restart astro-node agent if running on this VPS (preserving .astro-node.env)
+    if [[ -n "$pm2_bin" ]] && "$pm2_bin" describe "astro-node" >/dev/null 2>&1; then
+        "$pm2_bin" restart "astro-node" --update-env >/dev/null 2>&1 || true
+        ok "Restarted astro-node agent under PM2."
+    fi
     verify_panel "$port" || true
-    ok "Panel updated successfully to $(get_local_version)!"
+    ok "Panel upgraded cleanly to $(get_local_version) with ZERO data loss!"
 }
 
 # ------------------------------------------------------------------------------
@@ -1085,10 +1133,11 @@ start_cloudflare_pm2_token() {
     "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
     rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
 
-    "$pm2_bin" start "$cf_bin" \
+    TUNNEL_TOKEN="$parsed_token" "$pm2_bin" start "$cf_bin" \
         --interpreter none \
         --name "$CF_PM2_APP_NAME" \
-        -- tunnel --no-autoupdate run --token "$parsed_token"
+        --update-env \
+        -- tunnel --no-autoupdate run
     "$pm2_bin" save >/dev/null 2>&1 || true
 
     if is_systemd_active; then
@@ -1274,8 +1323,8 @@ render_main_menu() {
     fi
 
     printf "%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_CYAN}" "${C_RESET}"
-    print_ansi_box_line "    ${C_WHITE}ASTRO CLOUD${C_RESET}  ${C_DIM}•  Multi-Node Panel v2.0.0-astro${C_RESET}"
-    print_ansi_box_line "    ${C_DIM}Zero Docker / Zero systemd • Any Free or Paid VPS${C_RESET}"
+    print_ansi_box_line "    ${C_WHITE}ASTRO CLOUD${C_RESET}  ${C_DIM}•  Multi-Node Panel v4.0.0-astro${C_RESET}"
+    print_ansi_box_line "    ${C_DIM}Zero Docker / Zero systemd • White-Label Ready${C_RESET}"
     printf "%s╠══════════════════════════════════════════════════════════════╣%s\n" "${C_CYAN}" "${C_RESET}"
     print_ansi_box_line "  ${C_BOLD}Panel :${C_RESET} ${panel_badge}"
     print_ansi_box_line "  ${C_BOLD}Node  :${C_RESET} ${node_badge}  ${C_BOLD}Java:${C_RESET} ${java_badge}  ${C_BOLD}PM2:${C_RESET} ${pm2_badge}"
@@ -1305,6 +1354,9 @@ render_main_menu() {
     print_ansi_box_line ""
     print_ansi_box_line "   ${C_CYAN}[8]${C_RESET}  ${C_WHITE}Backup & Restore (GitHub)${C_RESET}"
     print_ansi_box_line "        ${C_DIM}Create, Delete & Load full panel + MC servers on GitHub${C_RESET}"
+    print_ansi_box_line ""
+    print_ansi_box_line "   ${C_GREEN}[9]${C_RESET}  ${C_WHITE}Migrate Old Panel -> v4.0 (Zero Data Loss)${C_RESET}"
+    print_ansi_box_line "        ${C_DIM}Import users/servers/worlds/ports from another folder${C_RESET}"
     print_ansi_box_line ""
     print_ansi_box_line "   ${C_DIM}[0]${C_RESET}  Exit"
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n\n" "${C_CYAN}" "${C_RESET}"
@@ -1339,25 +1391,44 @@ action_node_connect() {
     pm2_bin="$(find_pm2_bin)"
 
     "$pm2_bin" delete "astro-node" >/dev/null 2>&1 || true
+    # Free port if an old manual nohup astro-node is still listening (prevents EADDRINUSE)
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -f "astro-node\.ts" >/dev/null 2>&1 || true
+    fi
+    sleep 1
+
+    # Save persistent node env file (chmod 600) so `pm2 restart astro-node` keeps tokens
+    local node_env_file="${APP_DIR}/.astro-node.env"
+    umask 077
+    {
+        printf "PANEL_URL=%s\n" "$panel_url"
+        printf "NODE_PORT=%s\n" "$node_port"
+        printf "NODE_TOKEN_ID=%s\n" "$token_id"
+        printf "NODE_TOKEN=%s\n" "$token_secret"
+    } > "$node_env_file"
+    chmod 600 "$node_env_file"
+
     PANEL_URL="$panel_url" NODE_PORT="$node_port" NODE_TOKEN_ID="$token_id" NODE_TOKEN="$token_secret" \
-        "$pm2_bin" start "$tsx_bin" --name "astro-node" --cwd "${APP_DIR}" -- "${APP_DIR}/astro-node.ts"
+        "$pm2_bin" start "$tsx_bin" --name "astro-node" --cwd "${APP_DIR}" --update-env -- "${APP_DIR}/astro-node.ts"
     "$pm2_bin" save >/dev/null 2>&1 || true
 
     local priv_ip
     priv_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
-    pub_ip="$(curl -fsSL https://api.ipify.org 2>/dev/null || echo "$priv_ip")"
+    pub_ip="$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || curl -4 -fsSL --max-time 5 https://ifconfig.me 2>/dev/null || echo "$priv_ip")"
 
     echo ""
-    ok "Astro-Node Agent is ONLINE under PM2 (astro-node)!"
+    ok "Astro-Node Agent v4.0 is ONLINE under PM2 (astro-node)!"
     printf "%s--------------------------------------------------------------%s\n" "${C_CYAN}" "${C_RESET}"
     printf "  Private/LAN IP : %s%s%s\n" "${C_GREEN}" "${priv_ip}" "${C_RESET}"
-    printf "  Public IP      : %s%s%s\n" "${C_GREEN}" "${pub_ip}" "${C_RESET}"
+    printf "  Public IPv4    : %s%s%s\n" "${C_GREEN}" "${pub_ip}" "${C_RESET}"
     printf "  Agent Port     : %s%s%s\n" "${C_GREEN}" "${node_port}" "${C_RESET}"
+    printf "  Panel URL      : %s%s%s\n" "${C_CYAN}" "${panel_url:-(not set — set it for NAT reverse tunnel!)}" "${C_RESET}"
     printf "  Token ID       : %s%s%s\n" "${C_YELLOW}" "${token_id}" "${C_RESET}"
     printf "  Token Secret   : %s%s%s\n" "${C_YELLOW}" "${token_secret}" "${C_RESET}"
     printf "%s--------------------------------------------------------------%s\n" "${C_CYAN}" "${C_RESET}"
-    echo "Reverse WebSocket Tunnel (/ws/node-agent) auto-connects to your Panel URL even behind NAT!"
-    echo "Paste these into Astro Cloud -> Admin -> Nodes & Allocations!"
+    echo "NOTE: Keep Token Secret private! Never paste it in public chat."
+    echo "Reverse WebSocket Tunnel (/ws/node-agent) auto-connects to your Panel URL even behind NAT/firewalls!"
+    echo "Check status anytime with: pm2 logs astro-node --lines 30"
 }
 
 action_super_admin() {
@@ -1406,28 +1477,32 @@ action_backup_github() {
     local cfg_file="${APP_DIR}/.astro-backup.env"
     local gh_repo="" gh_token=""
     if [[ -f "$cfg_file" ]]; then
-        # shellcheck disable=SC1090
-        source "$cfg_file" || true
-        gh_repo="${GH_BACKUP_REPO:-}"
-        gh_token="${GH_BACKUP_TOKEN:-}"
+        # Safe key=value parser (never executes arbitrary shell code via `source`)
+        gh_repo="$(grep -E '^GH_BACKUP_REPO=' "$cfg_file" | head -n1 | cut -d= -f2- | sed "s/^['\"]//;s/['\"]$//" || true)"
+        gh_token="$(grep -E '^GH_BACKUP_TOKEN=' "$cfg_file" | head -n1 | cut -d= -f2- | sed "s/^['\"]//;s/['\"]$//" || true)"
     fi
 
     if [[ -z "$gh_repo" || -z "$gh_token" ]]; then
-        read -r -p "${C_YELLOW}GitHub Repo (owner/repo, e.g. user/astro-backups): ${C_RESET}" gh_repo
+        read -r -p "${C_YELLOW}GitHub Repo (MUST be PRIVATE! owner/repo): ${C_RESET}" gh_repo
         read -r -s -p "${C_YELLOW}GitHub Personal Access Token (repo scope): ${C_RESET}" gh_token
         echo ""
         if [[ -z "$gh_repo" || -z "$gh_token" ]]; then
             err "GitHub Repo and Token are required."
             return 1
         fi
-        printf "GH_BACKUP_REPO='%s'\nGH_BACKUP_TOKEN='%s'\n" "$gh_repo" "$gh_token" > "$cfg_file"
+        if [[ ! "$gh_repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            err "Invalid repo format. Expected owner/repo."
+            return 1
+        fi
+        umask 077
+        printf "GH_BACKUP_REPO=%s\nGH_BACKUP_TOKEN=%s\n" "$gh_repo" "$gh_token" > "$cfg_file"
         chmod 600 "$cfg_file"
-        ok "Saved GitHub backup config to ${cfg_file}"
+        ok "Saved GitHub backup config to ${cfg_file} (chmod 600)"
     else
         info "Using GitHub Repo: ${gh_repo} (edit ${cfg_file} to change)"
     fi
 
-    printf "\n   %s[1]%s Create Backup & Upload to GitHub\n" "${C_GREEN}" "${C_RESET}"
+    printf "\n   %s[1]%s Create Backup & Upload to GitHub (Encrypted optional)\n" "${C_GREEN}" "${C_RESET}"
     printf "   %s[2]%s Delete Backup from GitHub\n" "${C_RED}" "${C_RESET}"
     printf "   %s[3]%s Load / Restore Backup from GitHub (New/Current VPS)\n" "${C_CYAN}" "${C_RESET}"
     printf "   %s[0]%s Back to Main Menu\n\n" "${C_DIM}" "${C_RESET}"
@@ -1436,12 +1511,34 @@ action_backup_github() {
     read -r -p "${C_YELLOW}Choose Backup action [0-3]: ${C_RESET}" bchoice
 
     if [[ "$bchoice" == "1" ]]; then
-        local bname=""
+        # Verify repo privacy before uploading sensitive secrets/DB!
+        local repo_meta is_priv
+        repo_meta="$(curl -fsSL -H "Authorization: Bearer ${gh_token}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${gh_repo}" 2>/dev/null || echo '{}')"
+        is_priv="$("$node_bin" -e "try{console.log(Boolean(JSON.parse(process.argv[1]).private))}catch{console.log('unknown')}" "$repo_meta")"
+        if [[ "$is_priv" == "false" ]]; then
+            err "WARNING: '${gh_repo}' is a PUBLIC repository! Uploading panel backups would leak secrets & passwords!"
+            local force_pub=""
+            read -r -p "${C_RED}Type I_UNDERSTAND to continue ONLY with encryption, or press Enter to cancel: ${C_RESET}" force_pub
+            if [[ "$force_pub" != "I_UNDERSTAND" ]]; then
+                info "Cancelled. Switch '${gh_repo}' to Private first."
+                return 1
+            fi
+        fi
+
+        local bname="" enc_pass=""
         read -r -p "${C_YELLOW}Enter Backup Name (e.g. my-panel-v1): ${C_RESET}" bname
         bname="${bname:-backup-$(date +%Y%m%d-%H%M%S)}"
+        read -r -s -p "${C_YELLOW}Encryption passphrase (recommended; leave blank for unencrypted on PRIVATE repo): ${C_RESET}" enc_pass
+        echo ""
+        if [[ "$is_priv" == "false" && -z "$enc_pass" ]]; then
+            err "Refusing unencrypted upload to a public repository."
+            return 1
+        fi
         local safe_tag
         safe_tag="backup-$(echo "$bname" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9_-')-$(date +%s)"
         local tmp_tar="/tmp/${safe_tag}.tar.gz"
+        local upload_file="$tmp_tar"
+        local upload_name="${safe_tag}.tar.gz"
 
         step "Packaging Panel data (storage/, volumes/, .env without domain)..."
         cd "${APP_DIR}" || return 1
@@ -1455,30 +1552,43 @@ action_backup_github() {
             -C /tmp "$(basename "$env_backup")" 2>/dev/null || tar -czf "$tmp_tar" storage volumes 2>/dev/null || true
         rm -f "$env_backup"
 
+        if [[ -n "$enc_pass" ]]; then
+            step "Encrypting archive with AES-256-CBC (PBKDF2)..."
+            ASTRO_ENC_PASS="$enc_pass" openssl enc -aes-256-cbc -pbkdf2 -salt -in "$tmp_tar" -out "${tmp_tar}.enc" -pass env:ASTRO_ENC_PASS || {
+                rm -f "$tmp_tar" "${tmp_tar}.enc"
+                err "Encryption failed (install openssl)."
+                return 1
+            }
+            rm -f "$tmp_tar"
+            upload_file="${tmp_tar}.enc"
+            upload_name="${safe_tag}.tar.gz.enc"
+        fi
+
         step "Creating GitHub Release '${bname}' (${safe_tag})..."
-        local rel_json upload_url
+        local payload_json rel_json upload_url
+        payload_json="$("$node_bin" -e "console.log(JSON.stringify({tag_name:process.argv[1],name:process.argv[2],body:'Astro Cloud v4 Backup: '+process.argv[2]+(process.argv[3]==='1'?' (AES-256 Encrypted)':'')}))" "$safe_tag" "$bname" "$( [[ -n "$enc_pass" ]] && echo 1 || echo 0 )")"
         rel_json="$(curl -fsSL -X POST \
             -H "Authorization: Bearer ${gh_token}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${gh_repo}/releases" \
-            -d "{\"tag_name\":\"${safe_tag}\",\"name\":\"${bname}\",\"body\":\"Astro Cloud Full Backup: ${bname}\"}")" || {
-            rm -f "$tmp_tar"
+            -d "$payload_json")" || {
+            rm -f "$upload_file"
             err "Failed to create GitHub Release. Check repo & token."
             return 1
         }
         upload_url="$("$node_bin" -e "const d=JSON.parse(process.argv[1]); console.log((d.upload_url||'').split('{')[0]);" "$rel_json")"
-        step "Uploading $(du -h "$tmp_tar" | awk '{print $1}') archive to GitHub..."
+        step "Uploading $(du -h "$upload_file" | awk '{print $1}') archive to GitHub..."
         curl -fsSL -X POST \
             -H "Authorization: Bearer ${gh_token}" \
-            -H "Content-Type: application/gzip" \
-            --data-binary "@${tmp_tar}" \
-            "${upload_url}?name=${safe_tag}.tar.gz" >/dev/null || {
-            rm -f "$tmp_tar"
+            -H "Content-Type: application/octet-stream" \
+            --data-binary "@${upload_file}" \
+            "${upload_url}?name=${upload_name}" >/dev/null || {
+            rm -f "$upload_file"
             err "Failed to upload backup asset to GitHub."
             return 1
         }
-        rm -f "$tmp_tar"
-        ok "Backup '${bname}' uploaded to GitHub (${gh_repo})!"
+        rm -f "$upload_file"
+        ok "Backup '${bname}' (${upload_name}) uploaded safely to GitHub (${gh_repo})!"
 
     elif [[ "$bchoice" == "2" || "$bchoice" == "3" ]]; then
         step "Fetching backups from GitHub (${gh_repo})..."
@@ -1520,16 +1630,29 @@ action_backup_github() {
                 return 1
             fi
             local dl_tar="/tmp/astro-restore-${rel_id}.tar.gz"
+            local dl_raw="$dl_tar"
+            [[ "$asset_name" == *.enc ]] && dl_raw="${dl_tar}.enc"
             step "Downloading '${rel_name}' (${asset_name})..."
             curl -fsSL -L -H "Authorization: Bearer ${gh_token}" -H "Accept: application/octet-stream" \
-                "https://api.github.com/repos/${gh_repo}/releases/assets/${asset_id}" -o "$dl_tar" || {
+                "https://api.github.com/repos/${gh_repo}/releases/assets/${asset_id}" -o "$dl_raw" || {
                 err "Download failed."
                 return 1
             }
+            if [[ "$asset_name" == *.enc ]]; then
+                local dec_pass=""
+                read -r -s -p "${C_YELLOW}Enter backup decryption passphrase: ${C_RESET}" dec_pass
+                echo ""
+                ASTRO_ENC_PASS="$dec_pass" openssl enc -d -aes-256-cbc -pbkdf2 -in "$dl_raw" -out "$dl_tar" -pass env:ASTRO_ENC_PASS || {
+                    rm -f "$dl_raw" "$dl_tar"
+                    err "Decryption failed (wrong passphrase or corrupted file)."
+                    return 1
+                }
+                rm -f "$dl_raw"
+            fi
             step "Restoring Panel & Minecraft servers (keeping current VPS domain/APP_URL)..."
             local cur_app_url=""
             [[ -f "${APP_DIR}/.env" ]] && cur_app_url="$(grep '^APP_URL=' "${APP_DIR}/.env" | head -n1 || true)"
-            tar -xzf "$dl_tar" -C "${APP_DIR}"
+            tar --no-same-owner --no-same-permissions -xzf "$dl_tar" -C "${APP_DIR}"
             if [[ -n "$cur_app_url" && -f "${APP_DIR}/.env" ]]; then
                 grep -v '^APP_URL=' "${APP_DIR}/.env" > "${APP_DIR}/.env.tmp" || true
                 echo "$cur_app_url" >> "${APP_DIR}/.env.tmp"
@@ -1543,11 +1666,106 @@ action_backup_github() {
     fi
 }
 
+action_migrate_old() {
+    clear_screen_safe
+    print_section_header "9) MIGRATE OLD PANEL -> v4.0 (Zero Data Loss)"
+    local old_dir="${1:-}"
+    if [[ -z "$old_dir" ]]; then
+        echo "  Enter the folder path of your OLD panel installation"
+        echo "  (Examples: /opt/ptero-js , /root/astro-cloud , /opt/astro-cloud)"
+        read -r -p "${C_YELLOW}Old panel folder path: ${C_RESET}" old_dir
+    fi
+    old_dir="${old_dir%/}"
+    if [[ -z "$old_dir" || ! -d "$old_dir" ]]; then
+        err "Old panel directory '${old_dir}' not found."
+        return 1
+    fi
+    local real_old real_app
+    real_old="$(cd "$old_dir" && pwd)"
+    real_app="$(mkdir -p "$APP_DIR" && cd "$APP_DIR" && pwd)"
+    if [[ "$real_old" == "$real_app" ]]; then
+        log "Old panel is already inside APP_DIR (${APP_DIR}) — running safe in-place upgrade..."
+        action_update
+        return $?
+    fi
+
+    step "[1/6] Stopping Old Panel PM2 (Keeping Cloudflare Tunnel '${CF_PM2_APP_NAME}' Alive)"
+    export_runtime_path
+    local pm2_bin=""
+    pm2_bin="$(find_pm2_bin 2>/dev/null || true)"
+    [[ -n "$pm2_bin" ]] && "$pm2_bin" stop "$PM2_APP_NAME" >/dev/null 2>&1 || true
+
+    step "[2/6] Safety Backup of Old DB, Secrets & .env"
+    local stamp dest
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    dest="${BACKUP_ROOT}/pre-migrate-${stamp}"
+    mkdir -p "$dest"
+    chmod 700 "$dest" 2>/dev/null || true
+    [[ -f "${real_old}/.env" ]] && cp -a "${real_old}/.env" "${dest}/.env.bak"
+    [[ -f "${real_old}/storage/.panel-secrets.json" ]] && cp -a "${real_old}/storage/.panel-secrets.json" "${dest}/panel-secrets.json.bak"
+    [[ -f "${real_old}/storage/database.sqlite" ]] && cp -a "${real_old}/storage/database.sqlite"* "${dest}/" 2>/dev/null || true
+    ok "Backup saved to ${dest}"
+
+    step "[3/6] Installing v4.0 Code into ${real_app}"
+    ensure_node_runtime
+    ensure_java_runtime
+    ensure_pm2
+    if [[ ! -f "${real_app}/package.json" ]]; then
+        clone_or_download_repo "$GITHUB_BRANCH"
+    fi
+
+    step "[4/6] Importing ALL Existing Data (Users, Servers, Worlds, Backups, Ports, Domains, Secrets)"
+    mkdir -p "${real_app}/storage"
+    for f in .env .astro-node.env .gh-backup.conf; do
+        if [[ -f "${real_old}/${f}" ]]; then
+            cp -a "${real_old}/${f}" "${real_app}/${f}"
+            chmod 600 "${real_app}/${f}" 2>/dev/null || true
+        fi
+    done
+    if [[ -d "${real_old}/storage" ]]; then
+        cp -a "${real_old}/storage/." "${real_app}/storage/"
+    fi
+    if [[ -d "${real_old}/volumes" ]]; then
+        mkdir -p "${real_app}/volumes"
+        cp -a "${real_old}/volumes/." "${real_app}/volumes/"
+    fi
+    [[ -f "${real_app}/storage/.panel-secrets.json" ]] && chmod 600 "${real_app}/storage/.panel-secrets.json"
+    ok "Copied database, server files, worlds, backups, secrets & .env safely."
+
+    step "[5/6] Installing Dependencies, Building UI, Running Migrations & Repairing Minekube"
+    cd "$real_app"
+    install_npm_deps
+    npm run build:ui || warn "UI rebuild skipped (using bundled production assets)."
+    local tsx_bin
+    tsx_bin="$(find_tsx_bin)"
+    "$tsx_bin" scripts/cli.ts migrate
+    "$tsx_bin" scripts/cli.ts repair-minekube || true
+
+    step "[6/6] Starting v4.0 Panel Under PM2 (Same Port & Cloudflare Domain)"
+    local port
+    port="$(get_env_port)"
+    [[ -n "$pm2_bin" ]] && "$pm2_bin" delete "$PM2_APP_NAME" >/dev/null 2>&1 || true
+    start_panel_pm2 "$port"
+    if verify_panel "$port"; then
+        ok "Migration complete! v4.0 is live on port ${port} with ALL existing accounts, servers, ports & domains."
+        echo ""
+        warn "Old panel folder still exists at: ${real_old}"
+        if [[ -t 0 ]] && confirm_yes_no "Delete old panel code folder '${real_old}' now (backup stays in ${dest})?" "n"; then
+            rm -rf "$real_old"
+            ok "Removed old panel folder '${real_old}'."
+        else
+            log "Kept '${real_old}' untouched. After verifying your servers in browser, delete it with: rm -rf '${real_old}'"
+        fi
+    else
+        warn "Panel health check did not return 200 yet — old folder '${real_old}' was NOT deleted. Check: pm2 logs ${PM2_APP_NAME}"
+    fi
+}
+
 main_menu_loop() {
     local choice=""
     while true; do
         render_main_menu
-        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-8]: ${C_RESET}" choice
+        read -r -p "${C_BOLD}${C_YELLOW}Select an option [0-9]: ${C_RESET}" choice
         case "$choice" in
             1) action_install || true; pause_prompt ;;
             2) action_update || true; pause_prompt ;;
@@ -1557,12 +1775,13 @@ main_menu_loop() {
             6) action_node_connect || true; pause_prompt ;;
             7) action_super_admin || true; pause_prompt ;;
             8) action_backup_github || true; pause_prompt ;;
+            9) action_migrate_old || true; pause_prompt ;;
             0|q|Q|exit)
                 printf "%sGoodbye!%s\n" "${C_CYAN}" "${C_RESET}"
                 exit 0
                 ;;
             *)
-                err "Invalid choice '${choice}'. Enter 1-7, or 0."
+                err "Invalid choice '${choice}'. Enter 0-9."
                 sleep 1
                 ;;
         esac
@@ -1580,6 +1799,7 @@ case "${1:-}" in
     menu)       main_menu_loop ;;
     install)    action_install ;;
     update)     action_update ;;
+    migrate)    action_migrate_old "${2:-}" ;;
     admin)      action_create_admin ;;
     cloudflare) action_cloudflare_pm2 "${2:-}" "${3:-}" ;;
     uninstall)
@@ -1591,7 +1811,7 @@ case "${1:-}" in
         ;;
     status)
         export_runtime_path
-        echo "=== ptero-js Panel Status ==="
+        echo "=== Astro Cloud v4.0 Panel Status ==="
         echo "Version : $(get_local_version)"
         echo "App Dir : ${APP_DIR}"
         echo "Port    : $(get_env_port)"

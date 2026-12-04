@@ -3,6 +3,7 @@ import { NextFunction, Request, Response } from 'express';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { getUserServerPermissions, hasPermission } from '../auth/permissions';
+import { safeEqual } from '../utils/crypto';
 
 export interface AuthUser {
     id: number;
@@ -29,6 +30,7 @@ declare global {
         interface Request {
             user?: AuthUser;
             apiKeyId?: number;
+            apiKeyType?: number; // 1 = Client (ptlc_), 2 = Application/Admin (ptla_)
             sessionId?: string;
             server?: any;
             serverPermissions?: string[];
@@ -52,11 +54,49 @@ export function formatApiError(status: number, code: string, detail: string) {
     };
 }
 
+export function getClientIp(req: Request): string {
+    const raw = String(req.ip || req.socket?.remoteAddress || '127.0.0.1').trim();
+    return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+}
+
+function ipMatchesAllowedList(clientIp: string, allowedRaw: unknown): boolean {
+    if (!allowedRaw) return true;
+    let list: string[] = [];
+    if (Array.isArray(allowedRaw)) {
+        list = allowedRaw.map((x) => String(x || '').trim()).filter(Boolean);
+    } else if (typeof allowedRaw === 'string') {
+        const trimmed = allowedRaw.trim();
+        if (!trimmed || trimmed === '[]') return true;
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+                list = parsed.map((x) => String(x || '').trim()).filter(Boolean);
+            }
+        } catch {
+            list = trimmed.split(/[\s,]+/).filter(Boolean);
+        }
+    }
+    if (list.length === 0) return true;
+    const normClient = clientIp.startsWith('::ffff:') ? clientIp.slice(7) : clientIp;
+    return list.some((entry) => {
+        if (entry === '*' || entry === '0.0.0.0/0') return true;
+        const normEntry = entry.startsWith('::ffff:') ? entry.slice(7) : entry;
+        if (normEntry === normClient) return true;
+        // Support simple prefix wildcard like 192.168.1.*
+        if (normEntry.endsWith('*')) {
+            return normClient.startsWith(normEntry.slice(0, -1));
+        }
+        return false;
+    });
+}
+
 export function getRequestHost(req: Request, fallbackPort = config.port): string {
-    const xfHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    if (xfHost) return xfHost;
-    const host = String(req.headers.host || '').split(',')[0].trim();
-    return host || `localhost:${fallbackPort}`;
+    const raw =
+        String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() ||
+        String(req.headers.host || '').split(',')[0].trim();
+    // Sanitize Host header to prevent injection into generated bash/URL snippets
+    if (raw && /^[a-zA-Z0-9._:-]+$/.test(raw)) return raw;
+    return `localhost:${fallbackPort}`;
 }
 
 export function isHttpsRequest(req: Request): boolean {
@@ -68,18 +108,21 @@ export function isHttpsRequest(req: Request): boolean {
     const referer = String(req.headers.referer || '').toLowerCase();
     if (origin.startsWith('https://') || referer.startsWith('https://')) return true;
     const rawHost = getRequestHost(req).toLowerCase().split(':')[0];
-    if (rawHost.endsWith('.run.app') || rawHost.endsWith('.aistudio.google.com')) return true;
+    if (rawHost.endsWith('.run.app') || rawHost.endsWith('.aistudio.google.com') || rawHost.endsWith('.e2b.app')) {
+        return true;
+    }
     return false;
 }
 
 export function getCookieOptions(req: Request, httpOnly: boolean, maxAge?: number) {
     const https = isHttpsRequest(req);
+    const crossSiteIframe = config.allowIframeEmbed && https;
     return {
         httpOnly,
-        sameSite: (https ? 'none' : 'lax') as 'none' | 'lax',
+        sameSite: (crossSiteIframe ? 'none' : 'lax') as 'none' | 'lax',
         secure: https,
         path: '/',
-        ...(https ? ({ partitioned: true } as Record<string, unknown>) : {}),
+        ...(crossSiteIframe ? ({ partitioned: true } as Record<string, unknown>) : {}),
         ...(maxAge !== undefined ? { maxAge } : {}),
     };
 }
@@ -90,7 +133,7 @@ export function ensureCsrfCookie(req: Request, res: Response, forceSet = false):
         token = crypto.randomBytes(24).toString('hex');
         forceSet = true;
     }
-    if (forceSet || isHttpsRequest(req)) {
+    if (forceSet) {
         res.cookie('XSRF-TOKEN', token, getCookieOptions(req, false));
     }
     return token;
@@ -114,22 +157,33 @@ function shouldRecordActivityWrite(key: string): boolean {
 
 export async function attachSessionUser(req: Request, _res: Response, next: NextFunction): Promise<void> {
     try {
-        // 1. Check Bearer API Key first (Client or Application API)
+        // 1. Check Bearer API Key first (Client ptlc_ or Application ptla_)
         const authHeader = req.headers.authorization;
         if (authHeader && authHeader.startsWith('Bearer ')) {
             const rawToken = authHeader.slice(7).trim();
-            if (rawToken.startsWith('ptlc_') || rawToken.startsWith('ptla_')) {
+            const isClient = rawToken.startsWith('ptlc_');
+            const isApp = rawToken.startsWith('ptla_');
+            if (isClient || isApp) {
                 const body = rawToken.slice(5);
                 const identifier = body.slice(0, 16);
                 const secret = body.slice(16);
                 if (identifier && secret) {
                     const keyRow = await db.queryOne<any>('SELECT * FROM api_keys WHERE identifier = ?', [identifier]);
-                    if (keyRow && keyRow.token === sha256Hex(secret)) {
-                        if (!keyRow.expires_at || new Date(keyRow.expires_at) > new Date()) {
+                    const expectedType = isApp ? 2 : 1;
+                    const rowType = Number(keyRow?.key_type || 1);
+                    if (
+                        keyRow &&
+                        rowType === expectedType &&
+                        safeEqual(String(keyRow.token || ''), sha256Hex(secret))
+                    ) {
+                        const notExpired = !keyRow.expires_at || new Date(keyRow.expires_at) > new Date();
+                        const ipAllowed = ipMatchesAllowedList(getClientIp(req), keyRow.allowed_ips);
+                        if (notExpired && ipAllowed) {
                             const user = await db.queryOne<AuthUser>('SELECT * FROM users WHERE id = ?', [keyRow.user_id]);
-                            if (user) {
+                            if (user && (user.root_admin || !user.account_status || user.account_status === 'approved')) {
                                 req.user = user;
                                 req.apiKeyId = keyRow.id;
+                                req.apiKeyType = rowType;
                                 if (shouldRecordActivityWrite(`key:${keyRow.id}`)) {
                                     await db.execute('UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?', [
                                         keyRow.id,
@@ -187,7 +241,7 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
         next();
         return;
     }
-    // Signed daemon upload endpoints and remote astro-node heartbeats use token auth
+    // Signed daemon upload endpoints and remote astro-node heartbeats use dedicated token auth
     if (req.path.startsWith('/api/daemon/') || req.path.startsWith('/api/node-agent/')) {
         next();
         return;
@@ -201,16 +255,15 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
 
     if (!cookieToken || !headerToken) {
         const msg = !cookieToken
-            ? 'Session/CSRF cookie was not sent by your browser. Reload the page or open the app URL in a new tab if cookies are blocked in the preview iframe.'
+            ? 'Session/CSRF cookie was not sent by your browser. Reload the page or open the app URL in a new tab if cookies are blocked in the iframe.'
             : 'CSRF token mismatch. Please refresh the page and try again.';
         res.status(419).json(formatApiError(419, 'TokenMismatchException', msg));
         return;
     }
 
     try {
-        const a = Buffer.from(cookieToken);
-        const b = Buffer.from(decodeURIComponent(headerToken));
-        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        const decoded = decodeURIComponent(headerToken);
+        if (!safeEqual(cookieToken, decoded)) {
             res.status(419).json(formatApiError(419, 'TokenMismatchException', 'CSRF token mismatch.'));
             return;
         }
@@ -251,7 +304,35 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
         }
         return;
     }
+    // Block Client API keys (ptlc_) from calling Admin/Application API routes
+    if (req.apiKeyId && req.apiKeyType !== 2) {
+        res.status(403).json(
+            formatApiError(403, 'AccessDeniedHttpException', 'An Application API key (ptla_) or admin session is required.')
+        );
+        return;
+    }
     next();
+}
+
+export function isSuperAdminUser(user?: AuthUser | null): boolean {
+    if (!user) return false;
+    return Number(user.super_admin || 0) === 1;
+}
+
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+    requireAdmin(req, res, () => {
+        if (!isSuperAdminUser(req.user)) {
+            if (req.originalUrl.startsWith('/api/')) {
+                res.status(403).json(
+                    formatApiError(403, 'SuperAdminRequiredException', 'Only the Protected Super Admin can perform this action.')
+                );
+            } else {
+                res.status(403).send('Forbidden: Super Admin privileges required.');
+            }
+            return;
+        }
+        next();
+    });
 }
 
 export function requireServerAccess(requiredPermission?: string) {

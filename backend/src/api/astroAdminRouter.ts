@@ -5,13 +5,15 @@ import bcrypt from 'bcryptjs';
 import { Request, Response, Router } from 'express';
 import { config } from '../config/index';
 import { db } from '../database/connection';
-import { hasActiveAgentTunnel } from '../nodes/nodeBridge';
 import { discoverJavaRuntimes } from '../minecraft/java';
-import { formatApiError, getRequestHost, isHttpsRequest, requireAdmin } from '../middleware/auth';
-import { buildNodeBaseUrl, callRemoteNode, isRemoteNode } from '../nodes/nodeBridge';
+import { formatApiError, getRequestHost, isHttpsRequest, isSuperAdminUser, requireAdmin, requireSuperAdmin } from '../middleware/auth';
+import { buildNodeBaseUrl, callRemoteNode, disconnectAgentTunnel, hasActiveAgentTunnel, isRemoteNode } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { logActivity } from '../services/activityService';
 import { botManager } from '../services/botManager';
+import { invalidateBrandCache } from '../utils/branding';
+import { encryptSecret, maskToken, safeEqual } from '../utils/crypto';
+import { invalidateSiteSettingsCache } from './spaRouter';
 
 export const nodeAgentRouter = Router();
 
@@ -30,12 +32,12 @@ nodeAgentRouter.post('/heartbeat', async (req: Request, res: Response) => {
     const tokenId = raw.slice(0, dotIdx);
     const tokenSecret = raw.slice(dotIdx + 1);
     const node = await db.queryOne<any>('SELECT * FROM nodes WHERE daemon_token_id = ?', [tokenId]);
-    if (!node || node.daemon_token !== tokenSecret) {
+    if (!node || !safeEqual(String(node.daemon_token || ''), tokenSecret)) {
         res.status(401).json(formatApiError(401, 'Unauthorized', 'Invalid node credentials.'));
         return;
     }
 
-    const version = String(req.body?.version || '2.0.0-astro-node').slice(0, 64);
+    const version = String(req.body?.version || '4.0.0-astro-node').slice(0, 64);
     const systemInfo = req.body?.systemInfo ? JSON.stringify(req.body.systemInfo) : null;
     await db.execute(
         'UPDATE nodes SET last_heartbeat_at = CURRENT_TIMESTAMP, agent_version = ?, system_info = ? WHERE id = ?',
@@ -53,7 +55,9 @@ function buildPanelOrigin(req: Request): string {
 }
 
 function buildJoinCommand(panelUrl: string, node: any): string {
-    return `PANEL_URL="${panelUrl}" NODE_TOKEN_ID="${node.daemon_token_id}" NODE_TOKEN="${node.daemon_token}" NODE_PORT="${node.daemonListen}" npx tsx astro-node.ts`;
+    // Sanitize values to single-quote safe shell arguments (prevents command injection)
+    const sq = (s: string) => `'${String(s).replace(/'/g, "'\\''")}'`;
+    return `PANEL_URL=${sq(panelUrl)} NODE_TOKEN_ID=${sq(node.daemon_token_id)} NODE_TOKEN=${sq(node.daemon_token)} NODE_PORT=${sq(String(node.daemonListen || 8080))} pm2 start "npx tsx astro-node.ts" --name astro-node && pm2 save`;
 }
 
 router.get('/overview', async (_req: Request, res: Response) => {
@@ -117,6 +121,22 @@ router.post('/users/:id/reject', async (req: Request, res: Response) => {
         res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot reject your own admin account.'));
         return;
     }
+    const target = await db.queryOne<{ super_admin?: number; root_admin?: number }>(
+        'SELECT super_admin, root_admin FROM users WHERE id = ?',
+        [req.params.id]
+    );
+    if (!target) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'User not found.'));
+        return;
+    }
+    if (target.super_admin) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Protected Super Admin cannot be rejected or suspended.'));
+        return;
+    }
+    if (target.root_admin && !isSuperAdminUser(req.user)) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only the Super Admin can reject another administrator.'));
+        return;
+    }
     await db.execute("UPDATE users SET account_status = 'rejected' WHERE id = ?", [req.params.id]);
     await db.execute('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
     await logActivity({
@@ -141,6 +161,10 @@ router.post('/users/:id/toggle-admin', async (req: Request, res: Response) => {
     }
     if (u.super_admin) {
         res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Super Admin can only be removed via the VPS installer.'));
+        return;
+    }
+    if (u.root_admin && !isSuperAdminUser(req.user)) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only the Super Admin can demote another administrator.'));
         return;
     }
     const nextAdmin = u.root_admin ? 0 : 1;
@@ -185,12 +209,57 @@ router.delete('/users/:id', async (req: Request, res: Response) => {
         res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Cannot delete your own account.'));
         return;
     }
+    const target = await db.queryOne<{ super_admin?: number; root_admin?: number }>(
+        'SELECT super_admin, root_admin FROM users WHERE id = ?',
+        [req.params.id]
+    );
+    if (!target) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'User not found.'));
+        return;
+    }
+    if (target.super_admin) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Protected Super Admin account cannot be deleted.'));
+        return;
+    }
+    if (target.root_admin && !isSuperAdminUser(req.user)) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only the Super Admin can delete another administrator.'));
+        return;
+    }
     const owned = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM servers WHERE owner_id = ?', [req.params.id]);
     if (Number(owned?.cnt || 0) > 0) {
         res.status(400).json(formatApiError(400, 'BadRequestHttpException', 'Delete or reassign user servers first.'));
         return;
     }
+    await db.execute('DELETE FROM sessions WHERE user_id = ?', [req.params.id]);
     await db.execute('DELETE FROM users WHERE id = ?', [req.params.id]);
+    res.json({ ok: true });
+});
+
+router.post('/users/:id/reset-password', async (req: Request, res: Response) => {
+    const target = await db.queryOne<{ id: number; super_admin?: number; root_admin?: number }>(
+        'SELECT id, super_admin, root_admin FROM users WHERE id = ?',
+        [req.params.id]
+    );
+    if (!target) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'User not found.'));
+        return;
+    }
+    if (target.super_admin && target.id !== req.user!.id) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Protected Super Admin password cannot be changed by another user.'));
+        return;
+    }
+    if (target.root_admin && target.id !== req.user!.id && !isSuperAdminUser(req.user)) {
+        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only the Super Admin can reset another admin password.'));
+        return;
+    }
+    const newPassword = String(req.body?.password || '');
+    if (newPassword.length < 8) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Password must be at least 8 characters.'));
+        return;
+    }
+    const hash = await bcrypt.hash(newPassword, 10);
+    await db.execute('UPDATE users SET password = ? WHERE id = ?', [hash, target.id]);
+    await db.execute('DELETE FROM sessions WHERE user_id = ?', [target.id]);
     res.json({ ok: true });
 });
 
@@ -199,9 +268,12 @@ router.delete('/users/:id', async (req: Request, res: Response) => {
 // =========================================================================
 
 router.get('/nodes', async (req: Request, res: Response) => {
-    const panelOrigin = buildPanelOrigin(req);
     const nodes = await db.query<any>(
-        `SELECT n.*, l.short AS location_short,
+        `SELECT n.id, n.uuid, n.public, n.name, n.description, n.location_id, n.fqdn, n.scheme,
+                n.behind_proxy, n.maintenance_mode, n.memory, n.memory_overallocate, n.disk, n.disk_overallocate,
+                n.upload_size, n.daemon_token_id, n.daemon_token, n.daemonListen, n.daemonSFTP, n.daemonBase,
+                n.node_type, n.last_heartbeat_at, n.agent_version, n.system_info, n.created_at,
+                l.short AS location_short,
                 (SELECT COUNT(*) FROM servers s WHERE s.node_id = n.id) AS servers_count,
                 (SELECT COUNT(*) FROM allocations a WHERE a.node_id = n.id) AS allocations_count
          FROM nodes n
@@ -215,17 +287,71 @@ router.get('/nodes', async (req: Request, res: Response) => {
         } catch {
             sysInfo = null;
         }
-        const hbMs = n.last_heartbeat_at ? new Date(n.last_heartbeat_at.includes('T') ? n.last_heartbeat_at : n.last_heartbeat_at.replace(' ', 'T') + 'Z').getTime() : 0;
-        const online = n.id === 1 || hasActiveAgentTunnel(n.id) || (hbMs > 0 && Date.now() - hbMs < 45_000);
+        const hbMs = n.last_heartbeat_at
+            ? new Date(n.last_heartbeat_at.includes('T') ? n.last_heartbeat_at : n.last_heartbeat_at.replace(' ', 'T') + 'Z').getTime()
+            : 0;
+        const tunnelConnected = hasActiveAgentTunnel(n.id);
+        const online = n.id === 1 || tunnelConnected || (hbMs > 0 && Date.now() - hbMs < 45_000);
+        // Never leak raw daemon_token in GET /nodes list responses; use explicit POST /nodes/:id/reveal-token
+        const { daemon_token, ...safeNode } = n;
         return {
-            ...n,
+            ...safeNode,
+            daemon_token_masked: maskToken(daemon_token),
+            tunnelConnected,
             online,
             system_info: sysInfo,
-            joinCommand: n.id === 1 ? null : buildJoinCommand(panelOrigin, n),
         };
     });
     const locations = await db.query<any>('SELECT * FROM locations ORDER BY id ASC');
     res.json({ nodes: enriched, locations });
+});
+
+router.post('/nodes/:id/reveal-token', async (req: Request, res: Response) => {
+    const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [req.params.id]);
+    if (!node) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Node not found.'));
+        return;
+    }
+    await logActivity({
+        event: 'admin:node.reveal-token',
+        ip: req.ip,
+        actorId: req.user!.id,
+        subjectType: 'node',
+        subjectId: node.id,
+    });
+    res.json({
+        ok: true,
+        daemon_token_id: node.daemon_token_id,
+        daemon_token: node.daemon_token,
+        joinCommand: node.id === 1 ? null : buildJoinCommand(buildPanelOrigin(req), node),
+    });
+});
+
+router.post('/nodes/:id/rotate-token', async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [id]);
+    if (!node) {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Node not found.'));
+        return;
+    }
+    const newTokenId = crypto.randomBytes(8).toString('hex');
+    const newToken = crypto.randomBytes(32).toString('hex');
+    await db.execute('UPDATE nodes SET daemon_token_id = ?, daemon_token = ? WHERE id = ?', [newTokenId, newToken, id]);
+    disconnectAgentTunnel(id);
+    const updated = { ...node, daemon_token_id: newTokenId, daemon_token: newToken };
+    await logActivity({
+        event: 'admin:node.rotate-token',
+        ip: req.ip,
+        actorId: req.user!.id,
+        subjectType: 'node',
+        subjectId: id,
+    });
+    res.json({
+        ok: true,
+        daemon_token_id: newTokenId,
+        daemon_token: newToken,
+        joinCommand: id === 1 ? null : buildJoinCommand(buildPanelOrigin(req), updated),
+    });
 });
 
 router.post('/nodes', async (req: Request, res: Response) => {
@@ -483,7 +609,17 @@ router.post('/servers', async (req: Request, res: Response) => {
         ]
     );
     const serverId = resIns.insertId;
-    await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [serverId, alloc.id]);
+    const claim = await db.execute('UPDATE allocations SET server_id = ? WHERE id = ? AND server_id IS NULL', [
+        serverId,
+        alloc.id,
+    ]);
+    if (claim.affectedRows === 0) {
+        await db.execute('DELETE FROM servers WHERE id = ?', [serverId]);
+        res.status(409).json(
+            formatApiError(409, 'AllocationConflictException', 'Selected port allocation was just claimed by another server. Please retry.')
+        );
+        return;
+    }
 
     const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);
     for (const ev of eggVars) {
@@ -506,7 +642,24 @@ router.post('/servers', async (req: Request, res: Response) => {
                 jarFile: 'server.jar',
                 port: alloc.port,
                 name: String(name).trim(),
-            }).catch(() => {});
+            })
+                .then(async () => {
+                    if (start_on_completion) {
+                        await callRemoteNode(node, 'POST', `/agent/servers/${uuid}/power`, {
+                            action: 'start',
+                            serverMeta: {
+                                software: egg.software_type || 'paper',
+                                mcVersion: minecraft_version || 'latest',
+                                jarFile: 'server.jar',
+                                port: alloc.port,
+                                name: String(name).trim(),
+                                memory: Math.max(0, Number(memory ?? 2048)),
+                                startup: String(startup || egg.startup),
+                            },
+                        }).catch(() => {});
+                    }
+                })
+                .catch(() => {});
         }
     } else {
         fs.mkdirSync(path.join(config.paths.serversDir, uuid), { recursive: true });
@@ -554,14 +707,18 @@ router.delete('/servers/:id', async (req: Request, res: Response) => {
     }
     const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [server.node_id]);
     if (isRemoteNode(node)) {
-        await callRemoteNode(node, 'POST', `/agent/servers/${server.uuid}/power`, { action: 'kill' }).catch(() => {});
+        await callRemoteNode(node, 'DELETE', `/agent/servers/${server.uuid}`).catch(async () => {
+            await callRemoteNode(node, 'POST', `/agent/servers/${server.uuid}/power`, { action: 'kill' }).catch(() => {});
+        });
     } else {
         await processManager.stopServer(server.id, true);
     }
     await db.execute('UPDATE allocations SET server_id = NULL WHERE server_id = ?', [server.id]);
     await db.execute('DELETE FROM servers WHERE id = ?', [server.id]);
-    fs.rmSync(path.join(config.paths.serversDir, server.uuid), { recursive: true, force: true });
-    fs.rmSync(path.join(config.paths.backupsDir, server.uuid), { recursive: true, force: true });
+    await Promise.allSettled([
+        fs.promises.rm(path.join(config.paths.serversDir, server.uuid), { recursive: true, force: true }),
+        fs.promises.rm(path.join(config.paths.backupsDir, server.uuid), { recursive: true, force: true }),
+    ]);
     res.json({ ok: true });
 });
 
@@ -573,9 +730,31 @@ router.get('/settings', async (_req: Request, res: Response) => {
 });
 
 router.put('/settings', async (req: Request, res: Response) => {
+    const cleanName = String(req.body?.appName || config.appName).trim().slice(0, 80) || config.appName;
     const updates: Record<string, string> = {
-        'settings:app:name': String(req.body?.appName || config.appName).trim(),
-        ...(req.body?.appLogo !== undefined ? { 'settings:app:logo': String(req.body.appLogo || '').trim() } : {}),
+        'settings:app:name': cleanName,
+        ...(req.body?.appLogo !== undefined ? { 'settings:app:logo': String(req.body.appLogo || '').trim().slice(0, 500) } : {}),
+        ...(req.body?.appTagline !== undefined ? { 'settings:app:tagline': String(req.body.appTagline || '').trim().slice(0, 120) } : {}),
+        ...(req.body?.consolePrefix !== undefined
+            ? {
+                  'settings:app:console_prefix': String(req.body.consolePrefix || '')
+                      .trim()
+                      .toLowerCase()
+                      .replace(/[^a-z0-9-]+/g, '-')
+                      .replace(/^-+|-+$/g, '')
+                      .slice(0, 32),
+              }
+            : {}),
+        ...(req.body?.supportUrl !== undefined ? { 'settings:app:support_url': String(req.body.supportUrl || '').trim().slice(0, 300) } : {}),
+        ...(req.body?.botPanelUrl !== undefined ? { 'settings:bot:panel_url': String(req.body.botPanelUrl || '').trim().slice(0, 300) } : {}),
+        ...(req.body?.botPanelMessage !== undefined ? { 'settings:bot:panel_message': String(req.body.botPanelMessage || '').trim().slice(0, 1000) } : {}),
+        ...(req.body?.defaultTheme !== undefined ? { 'settings:app:default_theme': String(req.body.defaultTheme || 'aurora-borealis').trim().slice(0, 48) } : {}),
+        ...(req.body?.registrationEnabled !== undefined
+            ? { 'settings:auth:registration_enabled': req.body.registrationEnabled ? 'true' : 'false' }
+            : {}),
+        ...(req.body?.approvalRequired !== undefined
+            ? { 'settings:auth:approval_required': req.body.approvalRequired ? 'true' : 'false' }
+            : {}),
     };
     for (const [k, v] of Object.entries(updates)) {
         const exists = await db.queryOne('SELECT id FROM settings WHERE `key` = ?', [k]);
@@ -585,7 +764,10 @@ router.put('/settings', async (req: Request, res: Response) => {
             await db.execute('INSERT INTO settings (`key`, value) VALUES (?, ?)', [k, v]);
         }
     }
-    res.json({ ok: true });
+    invalidateSiteSettingsCache();
+    invalidateBrandCache();
+    botManager.invalidateAllBotCaches();
+    res.json({ ok: true, appName: cleanName });
 });
 
 router.delete('/allocations/:id', async (req: Request, res: Response) => {
@@ -640,7 +822,11 @@ router.post('/api-keys', async (req: Request, res: Response) => {
 });
 
 router.delete('/api-keys/:id', async (req: Request, res: Response) => {
-    await db.execute('DELETE FROM api_keys WHERE id = ? AND key_type = 2', [req.params.id]);
+    if (isSuperAdminUser(req.user)) {
+        await db.execute('DELETE FROM api_keys WHERE id = ? AND key_type = 2', [req.params.id]);
+    } else {
+        await db.execute('DELETE FROM api_keys WHERE id = ? AND key_type = 2 AND user_id = ?', [req.params.id, req.user!.id]);
+    }
     res.json({ ok: true });
 });
 
@@ -650,7 +836,7 @@ router.delete('/api-keys/:id', async (req: Request, res: Response) => {
 
 router.get('/bots', async (_req: Request, res: Response) => {
     const rows = await db.query<any>(
-        'SELECT id, name, guild_id, prefix, permissions, primary_admin_id, admin_ids, custom_commands, status, created_at FROM discord_bots ORDER BY id DESC'
+        'SELECT id, name, brand_name, panel_url, embed_color, embed_footer, guild_id, prefix, permissions, primary_admin_id, admin_ids, custom_commands, status, created_at FROM discord_bots ORDER BY id DESC'
     );
     const bots = rows.map((r) => {
         let perms: string[] = [];
@@ -673,32 +859,41 @@ router.get('/bots', async (_req: Request, res: Response) => {
     res.json({ bots, maxBots: 10 });
 });
 
-router.post('/bots', async (req: Request, res: Response) => {
-    if (!req.user?.super_admin) {
-        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only a Super Admin can create Discord bots.'));
-        return;
-    }
+router.post('/bots', requireSuperAdmin, async (req: Request, res: Response) => {
     const cnt = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM discord_bots');
     if (Number(cnt?.cnt || 0) >= 10) {
         res.status(400).json(formatApiError(400, 'LimitExceeded', 'Maximum 10 Discord bots allowed per panel.'));
         return;
     }
-    const { name, token, guild_id, prefix, permissions, primary_admin_id, custom_commands } = req.body || {};
+    const { name, token, brand_name, panel_url, embed_color, embed_footer, guild_id, prefix, permissions, primary_admin_id, custom_commands } = req.body || {};
     if (!name || !token) {
         res.status(422).json(formatApiError(422, 'ValidationException', 'Bot name and Discord Bot Token are required.'));
         return;
     }
-    const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : ['list_servers', 'server_info']);
+    const cleanPrimary = primary_admin_id ? String(primary_admin_id).trim() : '';
+    if (cleanPrimary && !/^\d{15,25}$/.test(cleanPrimary)) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Primary Admin Discord ID must be a valid numeric snowflake ID.'));
+        return;
+    }
+    const cleanColor = embed_color && /^#?[0-9a-fA-F]{6}$/.test(String(embed_color).trim())
+        ? `#${String(embed_color).trim().replace(/^#/, '').toLowerCase()}`
+        : null;
+    const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : ['list_servers', 'server_info', 'power', 'create_server']);
     const cmdsJson = JSON.stringify(custom_commands && typeof custom_commands === 'object' ? custom_commands : {});
+    const encryptedToken = encryptSecret(String(token).trim());
     const ins = await db.execute(
-        'INSERT INTO discord_bots (name, token, guild_id, prefix, permissions, primary_admin_id, admin_ids, custom_commands, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO discord_bots (name, brand_name, panel_url, embed_color, embed_footer, token, guild_id, prefix, permissions, primary_admin_id, admin_ids, custom_commands, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [
-            String(name).trim(),
-            String(token).trim(),
+            String(name).trim().slice(0, 80),
+            brand_name ? String(brand_name).trim().slice(0, 80) : null,
+            panel_url ? String(panel_url).trim().slice(0, 255) : null,
+            cleanColor,
+            embed_footer ? String(embed_footer).trim().slice(0, 160) : null,
+            encryptedToken,
             guild_id ? String(guild_id).trim() : null,
-            String(prefix || '!').trim(),
+            String(prefix || '!').trim().slice(0, 8),
             permsJson,
-            primary_admin_id ? String(primary_admin_id).trim() : null,
+            cleanPrimary || null,
             '[]',
             cmdsJson,
             'offline',
@@ -709,48 +904,67 @@ router.post('/bots', async (req: Request, res: Response) => {
     res.status(201).json({ ok: true, id: ins.insertId });
 });
 
-router.put('/bots/:id/config', async (req: Request, res: Response) => {
-    if (!req.user?.super_admin) {
-        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only a Super Admin can edit bot configuration.'));
-        return;
-    }
-    const existing = await db.queryOne<any>('SELECT primary_admin_id FROM discord_bots WHERE id = ?', [req.params.id]);
+router.put('/bots/:id/config', requireSuperAdmin, async (req: Request, res: Response) => {
+    const existing = await db.queryOne<any>('SELECT * FROM discord_bots WHERE id = ?', [req.params.id]);
     if (!existing) {
         res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'Bot not found.'));
         return;
     }
-    const prefix = req.body?.prefix ? String(req.body.prefix).trim() : undefined;
-    const cmds = req.body?.custom_commands ? JSON.stringify(req.body.custom_commands) : undefined;
-    // Primary admin is locked once set
-    const primaryAdmin = !existing.primary_admin_id && req.body?.primary_admin_id ? String(req.body.primary_admin_id).trim() : existing.primary_admin_id;
+    const name = req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 80) || existing.name : existing.name;
+    const brandName = req.body?.brand_name !== undefined ? (String(req.body.brand_name).trim().slice(0, 80) || null) : existing.brand_name;
+    const panelUrl = req.body?.panel_url !== undefined ? (String(req.body.panel_url).trim().slice(0, 255) || null) : existing.panel_url;
+    const rawColor = req.body?.embed_color !== undefined ? String(req.body.embed_color).trim() : undefined;
+    const embedColor =
+        rawColor === undefined
+            ? existing.embed_color
+            : rawColor === ''
+            ? null
+            : /^#?[0-9a-fA-F]{6}$/.test(rawColor)
+            ? `#${rawColor.replace(/^#/, '').toLowerCase()}`
+            : existing.embed_color;
+    const embedFooter = req.body?.embed_footer !== undefined ? (String(req.body.embed_footer).trim().slice(0, 160) || null) : existing.embed_footer;
+    const guildId = req.body?.guild_id !== undefined ? (String(req.body.guild_id).trim() || null) : existing.guild_id;
+    const prefix = req.body?.prefix ? String(req.body.prefix).trim().slice(0, 8) : existing.prefix;
+    const cmds = req.body?.custom_commands !== undefined ? JSON.stringify(req.body.custom_commands || {}) : existing.custom_commands;
+    const perms = Array.isArray(req.body?.permissions) ? JSON.stringify(req.body.permissions) : existing.permissions;
+    const rawPrimary = req.body?.primary_admin_id !== undefined ? String(req.body.primary_admin_id || '').trim() : '';
+    if (rawPrimary && !/^\d{15,25}$/.test(rawPrimary)) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Invalid Primary Admin Discord ID.'));
+        return;
+    }
+    const primaryAdmin = !existing.primary_admin_id && rawPrimary ? rawPrimary : existing.primary_admin_id;
+    const newTokenRaw = req.body?.token ? String(req.body.token).trim() : '';
+    const tokenValue = newTokenRaw ? encryptSecret(newTokenRaw) : existing.token;
+
     await db.execute(
-        'UPDATE discord_bots SET prefix = COALESCE(?, prefix), custom_commands = COALESCE(?, custom_commands), primary_admin_id = ? WHERE id = ?',
-        [prefix ?? null, cmds ?? null, primaryAdmin ?? null, req.params.id]
+        'UPDATE discord_bots SET name = ?, brand_name = ?, panel_url = ?, embed_color = ?, embed_footer = ?, guild_id = ?, prefix = ?, permissions = ?, custom_commands = ?, primary_admin_id = ?, token = ? WHERE id = ?',
+        [name, brandName, panelUrl, embedColor, embedFooter, guildId, prefix, perms, cmds, primaryAdmin ?? null, tokenValue, req.params.id]
     );
+    botManager.invalidateBotCache(Number(req.params.id));
+    if (newTokenRaw && botManager.getLiveStatus(Number(req.params.id)).status !== 'offline') {
+        void botManager.startBot(Number(req.params.id)).catch(() => {});
+    }
     res.json({ ok: true });
 });
 
-router.put('/bots/:id/permissions', async (req: Request, res: Response) => {
+router.put('/bots/:id/permissions', requireSuperAdmin, async (req: Request, res: Response) => {
     const perms = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
     await db.execute('UPDATE discord_bots SET permissions = ? WHERE id = ?', [JSON.stringify(perms), req.params.id]);
+    botManager.invalidateBotCache?.(Number(req.params.id));
     res.json({ ok: true });
 });
 
-router.post('/bots/:id/start', async (req: Request, res: Response) => {
+router.post('/bots/:id/start', requireSuperAdmin, async (req: Request, res: Response) => {
     await botManager.startBot(Number(req.params.id));
     res.json({ ok: true });
 });
 
-router.post('/bots/:id/stop', async (req: Request, res: Response) => {
+router.post('/bots/:id/stop', requireSuperAdmin, async (req: Request, res: Response) => {
     await botManager.stopBot(Number(req.params.id));
     res.json({ ok: true });
 });
 
-router.delete('/bots/:id', async (req: Request, res: Response) => {
-    if (!req.user?.super_admin) {
-        res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Only a Super Admin can delete Discord bots.'));
-        return;
-    }
+router.delete('/bots/:id', requireSuperAdmin, async (req: Request, res: Response) => {
     await botManager.stopBot(Number(req.params.id));
     await db.execute('DELETE FROM discord_bots WHERE id = ?', [req.params.id]);
     res.json({ ok: true });

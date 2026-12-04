@@ -2,13 +2,13 @@ import { db } from '../database/connection';
 
 export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Record<string, string> }> = {
     websocket: {
-        description: 'Allows the user to connect to the server websocket, giving them access to view console output and realtime server stats.',
+        description: 'Allows the user to connect to the server websocket to view live console output and stats.',
         keys: {
             connect: 'Allows a user to connect to the websocket instance for a server to stream the console.',
         },
     },
     control: {
-        description: 'Permissions that control a user\'s ability to control the power state of a server, or send commands.',
+        description: "Permissions that control a user's ability to control the power state of a server, or send commands.",
         keys: {
             console: 'Allows a user to send commands to the server instance via the console.',
             start: 'Allows a user to start the server if it is stopped.',
@@ -26,7 +26,7 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     file: {
-        description: 'Permissions that control a user\'s ability to modify the filesystem for this server.',
+        description: "Permissions that control a user's ability to modify the filesystem for this server.",
         keys: {
             create: 'Allows a user to create additional files and folders via the Panel or direct upload.',
             read: 'Allows a user to view the contents of a directory, but not view the contents of or download files.',
@@ -38,7 +38,7 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     backup: {
-        description: 'Permissions that control a user\'s ability to generate and manage server backups.',
+        description: "Permissions that control a user's ability to generate and manage server backups.",
         keys: {
             create: 'Allows a user to create new backups for this server.',
             read: 'Allows a user to view all backups that exist for this server.',
@@ -48,7 +48,7 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     allocation: {
-        description: 'Permissions that control a user\'s ability to modify the port allocations for this server.',
+        description: "Permissions that control a user's ability to modify the port allocations for this server.",
         keys: {
             read: 'Allows a user to view all allocations currently assigned to this server.',
             create: 'Allows a user to assign additional allocations to the server.',
@@ -57,7 +57,7 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     startup: {
-        description: 'Permissions that control a user\'s ability to view this server\'s startup parameters.',
+        description: "Permissions that control a user's ability to view this server's startup parameters.",
         keys: {
             read: 'Allows a user to view the startup variables for a server.',
             update: 'Allows a user to modify the startup variables for the server.',
@@ -65,7 +65,7 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     database: {
-        description: 'Permissions that control a user\'s access to the database management for this server.',
+        description: "Permissions that control a user's access to the database management for this server.",
         keys: {
             create: 'Allows a user to create a new database for this server.',
             read: 'Allows a user to view the database associated with this server.',
@@ -75,7 +75,7 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     schedule: {
-        description: 'Permissions that control a user\'s access to the schedule management for this server.',
+        description: "Permissions that control a user's access to the schedule management for this server.",
         keys: {
             create: 'Allows a user to create new schedules for this server.',
             read: 'Allows a user to view schedules and the tasks associated with them for this server.',
@@ -84,19 +84,47 @@ export const SYSTEM_PERMISSIONS: Record<string, { description: string; keys: Rec
         },
     },
     settings: {
-        description: 'Permissions that control a user\'s access to the settings for this server.',
+        description: "Permissions that control a user's access to the settings for this server.",
         keys: {
             rename: 'Allows a user to rename this server and change the description of it.',
             reinstall: 'Allows a user to trigger a reinstall of this server.',
         },
     },
     activity: {
-        description: 'Permissions that control a user\'s access to the server activity logs.',
+        description: "Permissions that control a user's access to the server activity logs.",
         keys: {
             read: 'Allows a user to view the activity logs for the server.',
         },
     },
 };
+
+export const ALL_VALID_PERMISSIONS = new Set<string>(
+    Object.entries(SYSTEM_PERMISSIONS).flatMap(([group, def]) =>
+        Object.keys(def.keys).map((k) => `${group}.${k}`)
+    )
+);
+
+/**
+ * Validates and sanitizes a subuser permission list:
+ * - Strips unknown permissions and wildcard `*` (prevents privilege escalation).
+ * - When caller is not an owner/admin (`callerPerms` lacks `*`), rejects any permission the caller does not hold.
+ */
+export function sanitizeSubuserPermissions(raw: unknown, callerPerms: string[]): string[] {
+    if (!Array.isArray(raw)) return [];
+    const callerIsSuper = callerPerms.includes('*');
+    const callerSet = new Set(callerPerms);
+    const result = new Set<string>();
+    for (const item of raw) {
+        const perm = String(item || '').trim();
+        if (!perm || perm === '*') continue;
+        if (!ALL_VALID_PERMISSIONS.has(perm)) continue;
+        if (!callerIsSuper && !callerSet.has(perm)) {
+            throw new Error(`Cannot grant permission "${perm}" that you do not possess.`);
+        }
+        result.add(perm);
+    }
+    return Array.from(result);
+}
 
 export async function getUserServerPermissions(
     user: { id: number; root_admin: number | boolean },
@@ -111,13 +139,17 @@ export async function getUserServerPermissions(
     );
     if (!sub) return null;
     try {
-        const list = JSON.parse(sub.permissions) as string[];
-        if (!list.includes('websocket.connect')) {
+        const parsed = JSON.parse(sub.permissions);
+        if (!Array.isArray(parsed)) return [];
+        // Never honor wildcard `*` inside a subuser row even from legacy DB records
+        const list = parsed.filter((p): p is string => typeof p === 'string' && ALL_VALID_PERMISSIONS.has(p));
+        // Only auto-include websocket.connect when the subuser has a console/power permission
+        if (!list.includes('websocket.connect') && list.some((p) => p.startsWith('control.'))) {
             list.push('websocket.connect');
         }
         return list;
     } catch {
-        return ['websocket.connect'];
+        return [];
     }
 }
 

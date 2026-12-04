@@ -1,58 +1,57 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Request, Response, Router } from 'express';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { ensureCsrfCookie } from '../middleware/auth';
+import { safeJsonForHtml } from '../utils/crypto';
 import { toIso } from './transformers';
 
 const router = Router();
 
-let cachedMainBundle = '/assets/bundle.52ba5fa3.js';
-try {
-    const manifestPath = path.join(config.paths.frontendPublicDir, 'assets/manifest.json');
-    if (fs.existsSync(manifestPath)) {
-        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        if (manifest['main.js']?.src) {
-            cachedMainBundle = manifest['main.js'].src;
-        }
-    }
-} catch {
-    // use default
-}
-
-let assetVersion = 'v5';
-try {
-    const h = crypto.createHash('sha1');
-    for (const rel of [cachedMainBundle.replace(/^\//, ''), 'assets/552.2e37f7cd.js']) {
-        const p = path.join(config.paths.frontendPublicDir, rel);
-        if (fs.existsSync(p)) h.update(fs.readFileSync(p));
-    }
-    assetVersion = h.digest('hex').slice(0, 10);
-} catch {
-    // fallback
-}
-const versionedMainBundle = `${cachedMainBundle}?v=${assetVersion}`;
-
+const MAX_LOCALE_CACHE = 200;
 const localeCache = new Map<string, unknown>();
 const SETTINGS_CACHE_TTL_MS = 3_000;
-let settingsCache: { at: number; name: string; locale: string; logo: string } | null = null;
+let settingsCache: {
+    at: number;
+    name: string;
+    locale: string;
+    logo: string;
+    tagline: string;
+    consolePrefix: string;
+    supportUrl: string;
+    defaultTheme: string;
+    registrationEnabled: boolean;
+    approvalRequired: boolean;
+} | null = null;
 
-async function getSiteSettings(): Promise<{ name: string; locale: string; logo: string }> {
+export function invalidateSiteSettingsCache(): void {
+    settingsCache = null;
+}
+
+async function getSiteSettings() {
     const now = Date.now();
     if (settingsCache && now - settingsCache.at < SETTINGS_CACHE_TTL_MS) {
         return settingsCache;
     }
     const rows = await db.query<{ key: string; value: string }>(
-        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:locale', 'settings:app:logo')"
+        "SELECT `key`, value FROM settings WHERE `key` IN ('settings:app:name', 'settings:app:locale', 'settings:app:logo', 'settings:app:tagline', 'settings:app:console_prefix', 'settings:app:support_url', 'settings:app:default_theme', 'settings:auth:registration_enabled', 'settings:auth:approval_required')"
     );
     const map = new Map(rows.map((r) => [r.key, r.value]));
+    const name = (map.get('settings:app:name') || '').trim() || config.appName;
+    const rawPrefix = (map.get('settings:app:console_prefix') || '').trim();
+    const consolePrefix = (rawPrefix || name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'panel';
     settingsCache = {
         at: now,
-        name: map.get('settings:app:name') || config.appName,
+        name,
         locale: map.get('settings:app:locale') || 'en',
         logo: map.get('settings:app:logo') || '',
+        tagline: (map.get('settings:app:tagline') || '').trim() || 'Minecraft Control Panel',
+        consolePrefix,
+        supportUrl: (map.get('settings:app:support_url') || '').trim(),
+        defaultTheme: (map.get('settings:app:default_theme') || '').trim() || 'aurora-borealis',
+        registrationEnabled: map.get('settings:auth:registration_enabled') !== 'false',
+        approvalRequired: map.get('settings:auth:approval_required') === 'true',
     };
     return settingsCache;
 }
@@ -60,30 +59,44 @@ async function getSiteSettings(): Promise<{ name: string; locale: string; logo: 
 router.get('/locales/locale.json', (req: Request, res: Response) => {
     const locales = String(req.query.locale || 'en')
         .split(/[\s,+]+/)
-        .filter(Boolean);
+        .filter(Boolean)
+        .slice(0, 5);
     const namespaces = String(req.query.namespace || 'strings')
         .split(/[\s,+]+/)
-        .filter(Boolean);
+        .filter(Boolean)
+        .slice(0, 12);
 
-    const response: Record<string, Record<string, unknown>> = {};
+    const localesRoot = path.resolve(config.paths.frontendLocalesDir);
+    const response: Record<string, Record<string, unknown>> = Object.create(null);
+
     for (const loc of locales) {
-        const safeLoc = path.basename(loc);
-        response[loc] = {};
+        if (!/^[a-zA-Z0-9_-]{1,16}$/.test(loc)) continue;
+        response[loc] = Object.create(null);
         for (const ns of namespaces) {
-            const safeNs = ns.replace(/\.\./g, '').replace(/^\/+/, '');
-            const cacheKey = `${safeLoc}:${safeNs}`;
+            if (!/^[a-zA-Z0-9_/-]{1,64}$/.test(ns) || ns.includes('..')) {
+                response[loc][ns] = {};
+                continue;
+            }
+            const cacheKey = `${loc}:${ns}`;
             if (localeCache.has(cacheKey)) {
                 response[loc][ns] = localeCache.get(cacheKey);
                 continue;
             }
-            const filePath = path.join(config.paths.frontendLocalesDir, safeLoc, `${safeNs}.json`);
+            const filePath = path.resolve(localesRoot, loc, `${ns}.json`);
+            if (!filePath.startsWith(localesRoot + path.sep) || !fs.existsSync(filePath)) {
+                // Do not cache misses so attackers cannot fill memory with random query strings
+                response[loc][ns] = {};
+                continue;
+            }
             let parsed: unknown = {};
-            if (fs.existsSync(filePath)) {
-                try {
-                    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-                } catch {
-                    parsed = {};
-                }
+            try {
+                parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            } catch {
+                parsed = {};
+            }
+            if (localeCache.size >= MAX_LOCALE_CACHE) {
+                const oldestKey = localeCache.keys().next().value;
+                if (oldestKey) localeCache.delete(oldestKey);
             }
             localeCache.set(cacheKey, parsed);
             response[loc][ns] = parsed;
@@ -110,7 +123,7 @@ async function renderSpa(req: Request, res: Response) {
 
     const siteSettings = await getSiteSettings();
 
-    const pterodactylUser = req.user
+    const userData = req.user
         ? {
               uuid: req.user.uuid,
               identifier: req.user.uuid,
@@ -122,6 +135,7 @@ async function renderSpa(req: Request, res: Response) {
               root_admin: Boolean(req.user.root_admin),
               super_admin: Boolean(req.user.super_admin),
               use_totp: Boolean(req.user.use_totp),
+              theme_preference: req.user.theme_preference || 'aurora-borealis',
               created_at: toIso(req.user.created_at),
               updated_at: toIso(req.user.updated_at),
           }
@@ -130,7 +144,14 @@ async function renderSpa(req: Request, res: Response) {
     const siteConfiguration = {
         name: siteSettings.name,
         logo: siteSettings.logo,
+        tagline: siteSettings.tagline,
+        consolePrefix: siteSettings.consolePrefix,
+        supportUrl: siteSettings.supportUrl,
+        defaultTheme: siteSettings.defaultTheme,
         locale: siteSettings.locale,
+        version: config.appVersion,
+        registration_enabled: siteSettings.registrationEnabled,
+        approval_required: siteSettings.approvalRequired,
         recaptcha: {
             enabled: false,
             siteKey: '',
@@ -139,11 +160,12 @@ async function renderSpa(req: Request, res: Response) {
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.render('wrapper', {
+        appName: siteSettings.name,
         csrfToken,
-        pterodactylUser,
+        userData,
         siteConfiguration,
+        safeJson: safeJsonForHtml,
         isAuthRoute,
-        bodyClass: isAuthRoute ? 'bg-neutral-900' : 'bg-neutral-800',
         mainBundleSrc: '/astro/astro-cloud.js',
     });
 }

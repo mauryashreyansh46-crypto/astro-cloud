@@ -131,6 +131,11 @@ export async function restoreServerBackup(opts: {
     const state = processManager.getState(opts.serverUuid);
     if (state !== 'offline') {
         await processManager.stopServer(opts.serverId, true);
+        // Wait for the JVM to actually release file locks before wiping/extracting
+        const deadline = Date.now() + 10_000;
+        while (processManager.getState(opts.serverUuid) !== 'offline' && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 250));
+        }
     }
 
     await db.execute("UPDATE servers SET status = 'restoring_backup' WHERE id = ?", [opts.serverId]);
@@ -138,8 +143,9 @@ export async function restoreServerBackup(opts: {
 
     try {
         if (opts.truncate) {
-            for (const entry of fs.readdirSync(serverDir)) {
-                fs.rmSync(path.join(serverDir, entry), { recursive: true, force: true });
+            const entries = await fs.promises.readdir(serverDir);
+            for (const entry of entries) {
+                await fs.promises.rm(path.join(serverDir, entry), { recursive: true, force: true });
             }
         }
 
@@ -147,6 +153,11 @@ export async function restoreServerBackup(opts: {
             file: archivePath,
             cwd: serverDir,
             preservePaths: false,
+            filter: (entryPath, entry) => {
+                const t = (entry as { type?: string })?.type;
+                if (t === 'SymbolicLink' || t === 'Link') return false;
+                return !entryPath.includes('..') && !path.isAbsolute(entryPath);
+            },
         });
 
         await db.execute('UPDATE servers SET status = NULL WHERE id = ?', [opts.serverId]);

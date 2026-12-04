@@ -37,6 +37,11 @@ function loadOrGenerateSecrets(): PersistedSecrets {
         try {
             const parsed = JSON.parse(fs.readFileSync(secretsFile, 'utf8')) as PersistedSecrets;
             if (parsed.appKey && parsed.jwtSecret) {
+                try {
+                    fs.chmodSync(secretsFile, 0o600);
+                } catch {
+                    // ignore on filesystems without chmod
+                }
                 return {
                     appKey: isPlaceholder(envAppKey) ? parsed.appKey : envAppKey!,
                     jwtSecret: isPlaceholder(envJwtSecret) ? parsed.jwtSecret : envJwtSecret!,
@@ -60,14 +65,17 @@ const secrets = loadOrGenerateSecrets();
 export const config = {
     rootDir: ROOT_DIR,
     appName: process.env.APP_NAME || 'Astro Cloud',
-    appVersion: process.env.APP_VERSION || '2.0.0-astro',
+    appVersion: process.env.APP_VERSION || '4.0.0-astro',
     appUrl: (process.env.APP_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, ''),
     port: Number(process.env.PORT || 3000),
+    host: process.env.HOST || '0.0.0.0',
     nodeEnv: process.env.NODE_ENV || 'development',
     appKey: secrets.appKey,
     jwtSecret: secrets.jwtSecret,
     sessionCookieName: process.env.SESSION_COOKIE_NAME || 'astro_cloud_session',
-    sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 72)),
+    sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168)),
+    allowIframeEmbed: process.env.ALLOW_IFRAME_EMBED === 'true',
+    detachServersOnShutdown: process.env.DETACH_SERVERS_ON_SHUTDOWN === 'true',
     singleNodeMode: false as const,
 
     db: {
@@ -77,7 +85,7 @@ export const config = {
         database: process.env.DB_DATABASE || 'pterodactyl',
         username: process.env.DB_USERNAME || 'pterodactyl',
         password: process.env.DB_PASSWORD || '',
-        poolLimit: Number(process.env.DB_POOL_LIMIT || 10),
+        poolLimit: Number(process.env.DB_POOL_LIMIT || 15),
         allowSqliteDevFallback: process.env.ALLOW_SQLITE_DEV_FALLBACK !== 'false',
         sqlitePath: path.resolve(ROOT_DIR, process.env.SQLITE_PATH || 'storage/database.sqlite'),
     },
@@ -98,8 +106,8 @@ export const config = {
     defaultJavaPath: process.env.DEFAULT_JAVA_PATH || '',
 
     localNode: {
-        name: process.env.LOCAL_NODE_NAME || 'Local Node',
-        fqdn: process.env.LOCAL_NODE_FQDN || '127.0.0.1',
+        name: process.env.LOCAL_NODE_NAME || process.env.NODE_NAME || 'Local Node',
+        fqdn: process.env.LOCAL_NODE_FQDN || process.env.NODE_FQDN || '127.0.0.1',
         memoryMb: Number(process.env.LOCAL_NODE_MEMORY_MB || 8192),
         diskMb: Number(process.env.LOCAL_NODE_DISK_MB || 51200),
     },

@@ -3,6 +3,7 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import * as tar from 'tar';
 import { config } from '../config/index';
+import { safeFetchBuffer } from '../utils/networkSafety';
 import { cleanupUploadMetaForPart } from './chunkUpload';
 import { formatModeString, normalizePosixPath, resolveServerPath } from './pathSafety';
 
@@ -281,46 +282,81 @@ export async function compressFiles(uuid: string, rootDir: string, files: string
     };
 }
 
+const MAX_DECOMPRESS_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB zip-bomb protection cap
+const MAX_DECOMPRESS_ENTRIES = 50_000;
+const MAX_REMOTE_PULL_BYTES = 512 * 1024 * 1024; // 512 MB cap on pullRemoteFile
+
 export async function decompressArchive(uuid: string, rootDir: string, file: string): Promise<void> {
     const root = getServerRoot(uuid);
     const base = normalizePosixPath(rootDir);
     const baseReal = resolveServerPath(root, base, true);
     const archivePath = resolveServerPath(root, path.posix.join(base, file), true);
 
-    if (file.endsWith('.zip')) {
+    if (file.toLowerCase().endsWith('.zip')) {
         const zip = new AdmZip(archivePath);
-        for (const entry of zip.getEntries()) {
-            // Protect against zip-slip
+        const entries = zip.getEntries();
+        if (entries.length > MAX_DECOMPRESS_ENTRIES) {
+            throw new Error(`Archive contains too many entries (limit ${MAX_DECOMPRESS_ENTRIES}).`);
+        }
+        let totalUncompressed = 0;
+        for (const entry of entries) {
+            // Reject symlinks & zip-slip traversal
+            const unixMode = (entry.header.attr >>> 16) & 0o170000;
+            if (unixMode === 0o120000) {
+                throw new Error(`Refusing to extract symlink entry: ${entry.entryName}`);
+            }
+            totalUncompressed += Math.max(0, Number(entry.header.size || 0));
+            if (totalUncompressed > MAX_DECOMPRESS_BYTES) {
+                throw new Error('Archive uncompressed size exceeds the 4 GB safety limit.');
+            }
             resolveServerPath(root, path.posix.join(base, entry.entryName), false);
         }
         zip.extractAllTo(baseReal, true);
         return;
     }
 
+    let extractedBytes = 0;
+    let entryCount = 0;
     await tar.x({
         file: archivePath,
         cwd: baseReal,
         preservePaths: false,
+        filter: (entryPath, entry) => {
+            entryCount += 1;
+            if (entryCount > MAX_DECOMPRESS_ENTRIES) {
+                throw new Error(`Archive contains too many entries (limit ${MAX_DECOMPRESS_ENTRIES}).`);
+            }
+            const t = (entry as { type?: string; size?: number })?.type;
+            if (t === 'SymbolicLink' || t === 'Link') {
+                return false; // Skip symlinks / hardlinks inside uploaded archives
+            }
+            extractedBytes += Math.max(0, Number((entry as { size?: number })?.size || 0));
+            if (extractedBytes > MAX_DECOMPRESS_BYTES) {
+                throw new Error('Archive uncompressed size exceeds the 4 GB safety limit.');
+            }
+            if (entryPath.includes('..') || path.isAbsolute(entryPath)) return false;
+            return true;
+        },
     });
 }
 
 export async function pullRemoteFile(uuid: string, rootDir: string, url: string, filename?: string): Promise<void> {
     const parsed = new URL(url);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error('Only HTTP/HTTPS URLs are supported');
-    }
     const root = getServerRoot(uuid);
     const base = normalizePosixPath(rootDir);
     const resolvedName = path.posix.basename(filename || path.posix.basename(parsed.pathname) || 'downloaded-file');
+    if (!resolvedName || resolvedName === '.' || resolvedName === '..') {
+        throw new Error('Invalid destination filename.');
+    }
     const dest = resolveServerPath(root, path.posix.join(base, resolvedName), false);
 
-    const res = await fetch(url, { redirect: 'follow' });
-    if (!res.ok) {
-        throw new Error(`Failed to download remote file: HTTP ${res.status}`);
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
+    // SSRF-safe + streaming byte cap download
+    const { buffer } = await safeFetchBuffer(url, {
+        maxBytes: MAX_REMOTE_PULL_BYTES,
+        timeoutMs: 120_000,
+    });
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, buf);
+    await fs.promises.writeFile(dest, buffer);
 }
 
 export function resolveDownloadPath(uuid: string, filePath: string): string {
