@@ -211,6 +211,10 @@ export const ServerWorkspace: React.FC<Props> = ({ identifier, onBack }) => {
                                     const detected = mkMatch[1].toLowerCase();
                                     setMinekube((prev: any) => ({ ...(prev || {}), installed: true, enabled: true, endpoint: detected }));
                                 }
+                                const boreMatch = line.match(/(bore\.pub:\d+)/i);
+                                if (boreMatch) {
+                                    setMinekube((prev: any) => ({ ...(prev || {}), boreActive: true, boreEndpoint: boreMatch[1].toLowerCase() }));
+                                }
                             }
                         } else if (msg.event === 'status') {
                             setPowerState(String(msg.args?.[0] || 'offline'));

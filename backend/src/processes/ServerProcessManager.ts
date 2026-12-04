@@ -5,7 +5,12 @@ import path from 'node:path';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { ensureJavaRuntime } from '../minecraft/java';
-import { ensureMinekubeAutoInstalled, ingestMinekubeLogLine } from '../minecraft/minekub';
+import {
+    ensureMinekubeAutoInstalled,
+    ingestMinekubeLogLine,
+    startCrackedBoreTunnel,
+    stopCrackedBoreTunnel,
+} from '../minecraft/minekub';
 import { playerManager } from '../minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
 import { logger } from '../utils/logger';
@@ -528,6 +533,25 @@ class ServerProcessManager {
             this.appendLog(server.uuid, managed, line, 'daemon message');
         });
 
+        // If Offline/Cracked mode is enabled in server.properties, auto-start Direct TCP Tunnel (bore.pub)
+        try {
+            const propsPath = path.join(serverDir, 'server.properties');
+            if (fs.existsSync(propsPath) && /^online-mode\s*=\s*false/mi.test(fs.readFileSync(propsPath, 'utf8'))) {
+                void startCrackedBoreTunnel(server.uuid, Number(server.primary_port || 25565))
+                    .then((b) => {
+                        if (b.endpoint) {
+                            this.appendLog(
+                                server.uuid,
+                                managed,
+                                `[Astro Cloud] Cracked + Premium Direct IP ready: ${b.endpoint}`,
+                                'daemon message'
+                            );
+                        }
+                    })
+                    .catch(() => {});
+            }
+        } catch {}
+
         // Free orphan processes holding this server's port so Address already in use never crashes startup
         const targetPort = Number(server.primary_port || 25565);
         const portInUse = await new Promise<boolean>((resolve) => {
@@ -631,6 +655,7 @@ class ServerProcessManager {
 
         child.on('close', (code, signal) => {
             try { fs.rmSync(path.join(serverDir, '.astro.pid'), { force: true }); } catch {}
+            stopCrackedBoreTunnel(server.uuid);
             if (stdoutCarry) {
                 processLine(stdoutCarry);
                 stdoutCarry = '';

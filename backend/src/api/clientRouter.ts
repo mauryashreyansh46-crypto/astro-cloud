@@ -1805,8 +1805,13 @@ router.get('/servers/:server/minekube', requireServerAccess(), async (req: Reque
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
         try {
-            const status = await callRemoteNode(node!, 'GET', `/agent/servers/${server.uuid}/minekube?software=${encodeURIComponent(sw)}`);
-            res.json(status);
+            const status = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/minekube?software=${encodeURIComponent(sw)}`);
+            res.json({
+                ...status,
+                endpoint: status?.endpoint || server.minekub_endpoint || null,
+                customDomain: server.custom_domain || status?.customDomain || null,
+                cfTunnelHostname: server.cf_tunnel_hostname || status?.cfTunnelHostname || null,
+            });
             return;
         } catch (err) {
             res.status(502).json(formatApiError(502, 'DaemonConnectionException', (err as Error).message));

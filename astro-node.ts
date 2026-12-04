@@ -161,6 +161,19 @@ app.post('/agent/servers/:uuid/power', async (req, res) => {
 
                     await ensureMinekubeAutoInstalled(uuid, serverDir, software, (line) => emitProc(p, 'daemon message', line));
 
+                    try {
+                        const propsPath = path.join(serverDir, 'server.properties');
+                        if (fs.existsSync(propsPath) && /^online-mode\s*=\s*false/mi.test(fs.readFileSync(propsPath, 'utf8'))) {
+                            void startCrackedBoreTunnel(uuid, port)
+                                .then((b) => {
+                                    if (b.endpoint) {
+                                        emitProc(p, 'daemon message', `[Astro Cloud] Cracked + Premium Direct IP ready: ${b.endpoint}`);
+                                    }
+                                })
+                                .catch(() => {});
+                        }
+                    } catch {}
+
                     const portInUse = await new Promise<boolean>((resolve) => {
                         const probe = net.createServer();
                         probe.once('error', () => resolve(true));
@@ -216,6 +229,7 @@ app.post('/agent/servers/:uuid/power', async (req, res) => {
                         }
                     }, 5000);
                     child.on('close', (code) => {
+                        stopCrackedBoreTunnel(uuid);
                         playerManager.clearOnline(uuid);
                         p.process = null;
                         p.state = 'offline';
