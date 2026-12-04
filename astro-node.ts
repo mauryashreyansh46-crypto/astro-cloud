@@ -351,6 +351,37 @@ app.post('/agent/servers/:uuid/files/write', (req, res) => {
     res.status(204).end();
 });
 
+app.post('/agent/servers/:uuid/files/create-folder', (req, res) => {
+    const dir = getSafeServerDir(req.params.uuid);
+    const rootDir = String(req.body?.root || '/');
+    const name = String(req.body?.name || '').replace(/[/\\]/g, '');
+    if (name) {
+        fs.mkdirSync(safeFilePath(dir, path.posix.join(rootDir, name)), { recursive: true });
+    }
+    res.status(204).end();
+});
+
+app.put('/agent/servers/:uuid/files/rename', (req, res) => {
+    const dir = getSafeServerDir(req.params.uuid);
+    const rootDir = String(req.body?.root || '/');
+    for (const item of Array.isArray(req.body?.files) ? req.body.files : []) {
+        const from = safeFilePath(dir, path.posix.join(rootDir, String(item.from || '')));
+        const to = safeFilePath(dir, path.posix.join(rootDir, String(item.to || '')));
+        if (fs.existsSync(from)) fs.renameSync(from, to);
+    }
+    res.status(204).end();
+});
+
+app.post('/agent/servers/:uuid/files/delete', (req, res) => {
+    const dir = getSafeServerDir(req.params.uuid);
+    const rootDir = String(req.body?.root || '/');
+    for (const name of Array.isArray(req.body?.files) ? req.body.files : []) {
+        const target = safeFilePath(dir, path.posix.join(rootDir, String(name)));
+        fs.rmSync(target, { recursive: true, force: true });
+    }
+    res.status(204).end();
+});
+
 app.post('/agent/servers/:uuid/plugins/install', async (req, res) => {
     const dir = getSafeServerDir(req.params.uuid);
     const { projectId, software, mcVersion } = req.body || {};

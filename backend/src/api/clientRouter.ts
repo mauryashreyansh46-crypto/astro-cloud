@@ -635,6 +635,26 @@ function handleFileError(res: Response, err: unknown): void {
 router.get('/servers/:server/files/list', requireServerAccess('file.read'), async (req: Request, res: Response) => {
     try {
         const dir = String(req.query.directory || '/');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            const remote = await callRemoteNode<any[]>(node!, 'GET', `/agent/servers/${req.server!.uuid}/files/list?directory=${encodeURIComponent(dir)}`);
+            const data = (Array.isArray(remote) ? remote : []).map((e) => ({
+                object: 'file_object',
+                attributes: {
+                    name: e.name,
+                    mode: e.isDirectory ? 'drwxr-xr-x' : '-rw-r--r--',
+                    mode_bits: e.isDirectory ? '0755' : '0644',
+                    size: Number(e.size || 0),
+                    is_file: Boolean(e.isFile),
+                    is_symlink: false,
+                    mimetype: e.isDirectory ? 'inode/directory' : 'text/plain',
+                    created_at: e.modifiedAt || new Date().toISOString(),
+                    modified_at: e.modifiedAt || new Date().toISOString(),
+                },
+            }));
+            res.json({ object: 'list', data });
+            return;
+        }
         const entries = await fileManager.listDirectoryAsync(req.server!.uuid, dir);
         res.json({ object: 'list', data: entries.map(transformFileObject) });
     } catch (err) {
@@ -642,9 +662,15 @@ router.get('/servers/:server/files/list', requireServerAccess('file.read'), asyn
     }
 });
 
-router.get('/servers/:server/files/contents', requireServerAccess('file.read-content'), (req: Request, res: Response) => {
+router.get('/servers/:server/files/contents', requireServerAccess('file.read-content'), async (req: Request, res: Response) => {
     try {
         const file = String(req.query.file || '');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            const content = await callRemoteNode<string>(node!, 'GET', `/agent/servers/${req.server!.uuid}/files/contents?file=${encodeURIComponent(file)}`);
+            res.type('text/plain').send(typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+            return;
+        }
         const content = fileManager.getFileContents(req.server!.uuid, file);
         res.type('text/plain').send(content);
     } catch (err) {
@@ -699,6 +725,12 @@ router.post('/servers/:server/files/write', requireServerAccess('file.update'), 
     try {
         const file = String(req.query.file || '');
         const content = typeof req.body === 'string' ? req.body : String(req.body?.content ?? '');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/write?file=${encodeURIComponent(file)}`, content);
+            res.status(204).end();
+            return;
+        }
         fileManager.writeFileContents(req.server!.uuid, file, content);
         processManager.invalidateDiskCache(req.server!.uuid);
         await logActivity({
@@ -719,6 +751,12 @@ router.post('/servers/:server/files/create-folder', requireServerAccess('file.cr
     try {
         const rootDir = String(req.body?.root || '/');
         const name = String(req.body?.name || '');
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/create-folder`, { root: rootDir, name });
+            res.status(204).end();
+            return;
+        }
         fileManager.createDirectory(req.server!.uuid, rootDir, name);
         await logActivity({
             event: 'server:file.create-directory',
@@ -738,6 +776,12 @@ router.put('/servers/:server/files/rename', requireServerAccess('file.update'), 
     try {
         const rootDir = String(req.body?.root || '/');
         const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'PUT', `/agent/servers/${req.server!.uuid}/files/rename`, { root: rootDir, files });
+            res.status(204).end();
+            return;
+        }
         fileManager.renameFiles(req.server!.uuid, rootDir, files);
         res.status(204).end();
     } catch (err) {
@@ -759,6 +803,12 @@ router.post('/servers/:server/files/delete', requireServerAccess('file.delete'),
     try {
         const rootDir = String(req.body?.root || '/');
         const files = Array.isArray(req.body?.files) ? req.body.files : [];
+        const node = await getNodeForServer(req.server!.node_id);
+        if (isRemoteNode(node)) {
+            await callRemoteNode(node!, 'POST', `/agent/servers/${req.server!.uuid}/files/delete`, { root: rootDir, files });
+            res.status(204).end();
+            return;
+        }
         fileManager.deleteFiles(req.server!.uuid, rootDir, files);
         processManager.invalidateDiskCache(req.server!.uuid);
         await logActivity({
