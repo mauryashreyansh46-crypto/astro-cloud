@@ -108,6 +108,12 @@ async function bootstrap() {
 
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
+    process.on('uncaughtException', (err) => {
+        logger.error('Uncaught exception (panel kept alive)', { err: err?.stack || String(err) });
+    });
+    process.on('unhandledRejection', (reason) => {
+        logger.error('Unhandled rejection (panel kept alive)', { err: String(reason) });
+    });
 }
 
 bootstrap().catch((err) => {

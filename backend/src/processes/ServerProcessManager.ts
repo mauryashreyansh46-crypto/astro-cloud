@@ -316,8 +316,12 @@ class ServerProcessManager {
     private isExternalServerRunning(uuid: string): boolean {
         if (process.platform === 'win32') return false;
         try {
-            const out = execSync(`readlink /proc/*/cwd 2>/dev/null | grep -F "${uuid}" || true`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-            return out.length > 0;
+            const pidFile = path.join(config.paths.serversDir, uuid, '.astro.pid');
+            if (!fs.existsSync(pidFile)) return false;
+            const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+            if (!pid || !Number.isFinite(pid)) return false;
+            process.kill(pid, 0);
+            return true;
         } catch {
             return false;
         }
@@ -568,6 +572,9 @@ class ServerProcessManager {
         });
 
         managed.process = child;
+        if (child.pid) {
+            try { fs.writeFileSync(path.join(serverDir, '.astro.pid'), String(child.pid)); } catch {}
+        }
 
         let doneToken = ')! For help, type ';
         try {
@@ -618,10 +625,12 @@ class ServerProcessManager {
             managed.process = null;
             managed.state = 'offline';
             managed.startedAt = null;
+            try { fs.rmSync(path.join(serverDir, '.astro.pid'), { force: true }); } catch {}
             this.emit(server.uuid, 'status', 'offline');
         });
 
         child.on('close', (code, signal) => {
+            try { fs.rmSync(path.join(serverDir, '.astro.pid'), { force: true }); } catch {}
             if (stdoutCarry) {
                 processLine(stdoutCarry);
                 stdoutCarry = '';

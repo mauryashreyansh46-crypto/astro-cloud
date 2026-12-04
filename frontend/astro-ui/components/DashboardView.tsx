@@ -60,8 +60,9 @@ export const DashboardView: React.FC<Props> = ({ user, onOpenServer, onOpenAdmin
             const res = await apiRequest<any>(url);
             const list = res?.data || [];
             setServers(list);
+            setLoading(false);
 
-            // Fetch live stats for each server in parallel
+            // Fetch live stats asynchronously so UI renders immediately
             const entries = await Promise.all(
                 list.map(async (item: any) => {
                     const attr = item.attributes;

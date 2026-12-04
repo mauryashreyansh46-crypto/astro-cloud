@@ -89,20 +89,41 @@ class DiscordBotManager {
         }).catch(() => {});
     }
 
-    private async sendDM(token: string, discordUserId: string, body: Record<string, unknown>): Promise<void> {
+    private dmChannels = new Map<string, string>();
+
+    private async sendDM(token: string, discordUserId: string, body: Record<string, unknown>): Promise<boolean> {
         try {
-            const chRes = await fetch('https://discord.com/api/v10/users/@me/channels', {
+            let chId = this.dmChannels.get(discordUserId);
+            if (!chId) {
+                const chRes = await fetch('https://discord.com/api/v10/users/@me/channels', {
+                    method: 'POST',
+                    headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ recipient_id: discordUserId }),
+                });
+                if (chRes.status === 429) {
+                    const rl = (await chRes.json().catch(() => ({}))) as { retry_after?: number };
+                    await new Promise((r) => setTimeout(r, Math.ceil((rl.retry_after || 1) * 1000)));
+                    return this.sendDM(token, discordUserId, body);
+                }
+                if (!chRes.ok) return false;
+                const ch = (await chRes.json()) as { id?: string };
+                if (!ch.id) return false;
+                chId = ch.id;
+                this.dmChannels.set(discordUserId, chId);
+            }
+            const mRes = await fetch(`https://discord.com/api/v10/channels/${chId}/messages`, {
                 method: 'POST',
                 headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
-                body: JSON.stringify({ recipient_id: discordUserId }),
+                body: JSON.stringify(body),
             });
-            if (!chRes.ok) return;
-            const ch = (await chRes.json()) as { id?: string };
-            if (ch.id) {
-                await this.sendChannel(token, ch.id, body);
+            if (mRes.status === 429) {
+                const rl = (await mRes.json().catch(() => ({}))) as { retry_after?: number };
+                await new Promise((r) => setTimeout(r, Math.ceil((rl.retry_after || 1) * 1000)));
+                await this.sendChannel(token, chId, body);
             }
+            return mRes.ok || mRes.status === 429;
         } catch {
-            // ignore DM closed
+            return false;
         }
     }
 
@@ -271,7 +292,7 @@ class DiscordBotManager {
                     body: JSON.stringify({ type: 4, data: { content: `Deploying **${sName}** (${draft.software} ${sVer})...`, flags: 64 } }),
                 }).catch(() => {});
                 await this.handleCommand(botRow, {
-                    content: `${prefix}${cmds.create} ${sName} <@${targetId}> ${draft.software} ${sVer} ${sRam} ${sDisk} ${sDays} true`,
+                    content: `${prefix}${cmds.create} ${sName} <@${targetId}> ${draft.software} ${sVer} ${sRam} ${sDisk} ${sDays} true ${draft.nodeId || 1}`,
                     author: interaction.member?.user || interaction.user,
                     channel_id: interaction.channel_id,
                     guild_id: interaction.guild_id,
@@ -535,6 +556,7 @@ class DiscordBotManager {
             const diskMb = Math.max(0, Number(args[5] || 10240));
             const days = Math.max(0, Number(args[6] || 30));
             const autoStart = args[7] === 'true';
+            const targetNodeId = Math.max(1, Number(args[8] || 1));
 
             if (!name || !targetArg) {
                 const rawTarget = (name && name.startsWith('<@') ? name : targetArg) || `<@${authorId}>`;
@@ -596,11 +618,13 @@ class DiscordBotManager {
             if (!owner) {
                 owner = await db.queryOne<any>('SELECT id, username FROM users ORDER BY id ASC LIMIT 1');
             }
-            const alloc = await db.queryOne<any>('SELECT * FROM allocations WHERE node_id = 1 AND server_id IS NULL ORDER BY port ASC LIMIT 1');
+            const alloc = (await db.queryOne<any>('SELECT * FROM allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1', [targetNodeId]))
+                || (await db.queryOne<any>('SELECT * FROM allocations WHERE server_id IS NULL ORDER BY port ASC LIMIT 1'));
             if (!alloc) {
                 await this.sendChannel(token, channelId, { content: 'No free port allocations available.' });
                 return;
             }
+            const realNodeId = Number(alloc.node_id || 1);
             const egg =
                 (await db.queryOne<any>('SELECT * FROM eggs WHERE LOWER(software_type) = ?', [sw])) ||
                 (await db.queryOne<any>('SELECT * FROM eggs ORDER BY id ASC LIMIT 1'));
@@ -609,8 +633,8 @@ class DiscordBotManager {
 
             const ins = await db.execute(
                 `INSERT INTO servers (uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id, memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id, startup, image, allocation_limit, database_limit, backup_limit, installed_at, expires_at, owner_discord_id)
-                 VALUES (?, ?, 1, ?, 'Deployed via Discord Bot', 'installing', 0, ?, ?, 0, ?, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP, ?, ?)`,
-                [uuid, uuid.split('-')[0], name, owner.id, ramMb, diskMb, alloc.id, egg.nest_id, egg.id, egg.startup, expiresAt, discordMentionId]
+                 VALUES (?, ?, ?, ?, 'Deployed via Discord Bot', 'installing', 0, ?, ?, 0, ?, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP, ?, ?)`,
+                [uuid, uuid.split('-')[0], realNodeId, name, owner.id, ramMb, diskMb, alloc.id, egg.nest_id, egg.id, egg.startup, expiresAt, discordMentionId]
             );
             await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [ins.insertId, alloc.id]);
             const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);
@@ -629,33 +653,34 @@ class DiscordBotManager {
                 })
                 .catch(() => {});
 
-            await this.sendChannel(token, channelId, {
-                embeds: [
-                    {
-                        title: 'Minecraft Server Created!',
-                        color: 0x10b981,
-                        fields: [
-                            { name: 'Server', value: `${name} (\`${uuid.split('-')[0]}\`)`, inline: true },
-                            { name: 'Software', value: `${egg.name} (${mcVer})`, inline: true },
-                            { name: 'Resources', value: `${ramMb} MiB RAM / ${diskMb} MiB Disk`, inline: true },
-                            { name: 'Duration', value: days > 0 ? `${days} Days` : 'Lifetime', inline: true },
-                        ],
-                    },
-                ],
-            });
-
-            if (discordMentionId) {
-                const publicUrl = await this.getPublicAppUrl();
-                await this.sendDM(token, discordMentionId, {
+            const publicUrl = discordMentionId ? await this.getPublicAppUrl() : '';
+            await Promise.allSettled([
+                this.sendChannel(token, channelId, {
                     embeds: [
                         {
-                            title: 'Your Astro Cloud Server is Ready!',
-                            color: 0x3b82f6,
-                            description: `Server **${name}** has been deployed for you!\nRegister/Login at: ${publicUrl}/auth/register\nUse \`${prefix}${cmds.manage} ${name}\` to control it.`,
+                            title: 'Minecraft Server Created!',
+                            color: 0x10b981,
+                            fields: [
+                                { name: 'Server', value: `${name} (\`${uuid.split('-')[0]}\`)`, inline: true },
+                                { name: 'Software', value: `${egg.name} (${mcVer})`, inline: true },
+                                { name: 'Resources', value: `${ramMb} MiB RAM / ${diskMb} MiB Disk`, inline: true },
+                                { name: 'Duration', value: days > 0 ? `${days} Days` : 'Lifetime', inline: true },
+                            ],
                         },
                     ],
-                });
-            }
+                }),
+                discordMentionId
+                    ? this.sendDM(token, discordMentionId, {
+                          embeds: [
+                              {
+                                  title: 'Your Astro Cloud Server is Ready!',
+                                  color: 0x3b82f6,
+                                  description: `Server **${name}** has been deployed for you!\nRegister/Login at: ${publicUrl}/auth/register\nUse \`${prefix}${cmds.manage} ${name}\` to control it.`,
+                              },
+                          ],
+                      })
+                    : Promise.resolve(),
+            ]);
             return;
         }
 
@@ -691,28 +716,34 @@ class DiscordBotManager {
                 headers: { Authorization: `Bot ${token}` },
             });
             const members: any[] = mRes.ok ? ((await mRes.json()) as any[]) : [];
+            const recipientIds = members.length > 0
+                ? members.filter((m) => !m.user?.bot && m.user?.id).map((m) => String(m.user.id))
+                : (await db.query<{ owner_discord_id: string }>('SELECT DISTINCT owner_discord_id FROM servers WHERE owner_discord_id IS NOT NULL')).map((o) => String(o.owner_discord_id));
+
+            await this.sendChannel(token, channelId, {
+                content: `Sending DM to **${recipientIds.length}** members in fast parallel batches...`,
+            });
+
             let sent = 0;
-            if (members.length > 0) {
-                for (const m of members) {
-                    if (m.user?.bot || !m.user?.id) continue;
-                    await this.sendDM(token, String(m.user.id), {
-                        embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
-                    });
-                    sent += 1;
+            const BATCH = 15;
+            for (let i = 0; i < recipientIds.length; i += BATCH) {
+                const slice = recipientIds.slice(i, i + BATCH);
+                const results = await Promise.allSettled(
+                    slice.map((uid) =>
+                        this.sendDM(token, uid, {
+                            embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
+                        })
+                    )
+                );
+                for (const r of results) {
+                    if (r.status === 'fulfilled' && r.value) sent += 1;
                 }
-                await this.sendChannel(token, channelId, { content: `Sent DM to **${sent}** server members.` });
-            } else {
-                const owners = await db.query<{ owner_discord_id: string }>('SELECT DISTINCT owner_discord_id FROM servers WHERE owner_discord_id IS NOT NULL');
-                for (const o of owners) {
-                    await this.sendDM(token, String(o.owner_discord_id), {
-                        embeds: [{ title: `Announcement from ${botRow.name}`, color: 0x8b5cf6, description: text }],
-                    });
-                    sent += 1;
-                }
-                await this.sendChannel(token, channelId, {
-                    content: `Sent DM to **${sent}** server owners. *(Tip: Enable **Server Members Intent** in Discord Developer Portal -> Bot to DM all guild members.)*`,
-                });
             }
+            await this.sendChannel(token, channelId, {
+                content: members.length > 0
+                    ? `Done! Delivered DM to **${sent}/${recipientIds.length}** server members.`
+                    : `Sent DM to **${sent}** server owners. *(Tip: Enable **Server Members Intent** in Discord Developer Portal -> Bot to DM all guild members.)*`,
+            });
             return;
         }
 
