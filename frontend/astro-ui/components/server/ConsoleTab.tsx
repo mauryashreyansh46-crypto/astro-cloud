@@ -45,7 +45,7 @@ interface Props {
     restartNeeded?: boolean;
     onRestartServer?: () => void;
     nodeOffline?: boolean;
-    minekubeEndpoint?: string | null;
+    subdomainFqdn?: string | null;
     boreEndpoint?: string | null;
     customDomain?: string | null;
     cfTunnelHostname?: string | null;
@@ -147,7 +147,7 @@ export const ConsoleTab: React.FC<Props> = ({
     restartNeeded,
     onRestartServer,
     nodeOffline,
-    minekubeEndpoint,
+    subdomainFqdn,
     boreEndpoint,
     customDomain,
     cfTunnelHostname,
@@ -266,8 +266,6 @@ export const ConsoleTab: React.FC<Props> = ({
 
             {/* Prominent Player Auth Toggle + Live Join IPs Bar */}
             {(() => {
-                const mkClean = minekubeEndpoint ? String(minekubeEndpoint).replace(/\.play\.minekube\.net$/i, '') : null;
-                const mkFull = mkClean ? `${mkClean}.play.minekube.net` : null;
                 const isCracked = onlineMode === false;
                 const copyChip = (val: string, label: string) => {
                     void copyToClipboard(val).then((ok) => {
@@ -386,7 +384,7 @@ export const ConsoleTab: React.FC<Props> = ({
                         </div>
 
                         {/* Live Join IPs Strip */}
-                        {(mkFull || boreEndpoint || customDomain || cfTunnelHostname || isCracked) && (
+                        {(subdomainFqdn || boreEndpoint || customDomain || cfTunnelHostname || isCracked) && (
                             <div
                                 style={{
                                     display: 'flex',
@@ -401,37 +399,16 @@ export const ConsoleTab: React.FC<Props> = ({
                                 <span style={{ color: 'var(--ac-muted)', display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 600 }}>
                                     <Globe size={12} /> Join IPs:
                                 </span>
-                                {mkFull && (
+                                {subdomainFqdn && (
                                     <button
                                         type="button"
                                         className="ac-btn ac-btn-xs ac-mono"
-                                        onClick={() => copyChip(mkFull, 'Minekube IP')}
-                                        title="Minekube Connect (Premium Java & Bedrock)"
+                                        style={{ borderColor: 'rgba(52,211,153,0.45)', color: '#a7f3d0' }}
+                                        onClick={() => copyChip(subdomainFqdn, 'Server Subdomain')}
+                                        title="Auto-generated server subdomain (editable in Network & Domains)"
                                     >
-                                        <Copy size={10.5} /> {mkFull}
+                                        <Copy size={10.5} /> {subdomainFqdn}
                                     </button>
-                                )}
-                                {isCracked && mkClean && (
-                                    <>
-                                        <button
-                                            type="button"
-                                            className="ac-btn ac-btn-xs ac-mono"
-                                            style={{ borderColor: 'rgba(245,158,11,0.45)', color: '#fde68a' }}
-                                            onClick={() => copyChip('cracked.minekube.net', 'Minekube Cracked Lobby')}
-                                            title="Official Minekube Cracked entry server"
-                                        >
-                                            <Copy size={10.5} /> Cracked: cracked.minekube.net
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className="ac-btn ac-btn-xs ac-mono"
-                                            style={{ borderColor: 'rgba(245,158,11,0.45)', color: '#fde68a' }}
-                                            onClick={() => copyChip(`/browser join ${mkClean}`, 'Join Command')}
-                                            title="Run inside cracked.minekube.net lobby"
-                                        >
-                                            <Copy size={10.5} /> /browser join {mkClean}
-                                        </button>
-                                    </>
                                 )}
                                 {boreEndpoint ? (
                                     <button

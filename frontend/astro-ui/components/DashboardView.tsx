@@ -33,7 +33,8 @@ export interface ServerSummary {
     limits: { memory: number; disk: number; cpu: number };
     allocations: Array<{ ip: string; ip_alias?: string | null; port: number; is_default: boolean }>;
     software?: string;
-    minekub_endpoint?: string | null;
+    subdomain?: string | null;
+    subdomain_fqdn?: string | null;
     custom_domain?: string | null;
     cf_tunnel_hostname?: string | null;
 }
@@ -44,6 +45,9 @@ interface LiveStat {
     memory_bytes: number;
     disk_bytes: number;
     tps?: number;
+    bore_endpoint?: string | null;
+    online_mode?: boolean | null;
+    node_offline?: boolean;
 }
 
 interface Props {
@@ -68,14 +72,66 @@ export const DashboardView: React.FC<Props> = ({
     const [filter, setFilter] = useState<'all' | 'running' | 'offline' | 'suspended'>('all');
     const [powerBusy, setPowerBusy] = useState<Record<string, boolean>>({});
     const [showAllAdmin, setShowAllAdmin] = useState(isAdmin);
+    const [clusterNodes, setClusterNodes] = useState<{ total: number; online: number } | null>(null);
+    const [unlinkedDisk, setUnlinkedDisk] = useState<any[]>([]);
+    const [orphanDbCount, setOrphanDbCount] = useState(0);
+    const [offlineDiscoverNodes, setOfflineDiscoverNodes] = useState<Array<{ id: number; name: string }>>([]);
+    const [recoveringAll, setRecoveringAll] = useState(false);
+    const [scanningDisk, setScanningDisk] = useState(false);
+    const pollInFlightRef = React.useRef(false);
+
+    const scanUnlinkedServers = useCallback(
+        async (showToast = false) => {
+            if (!isAdmin) return;
+            if (showToast) setScanningDisk(true);
+            try {
+                const res = await apiRequest<any>('/api/admin/servers/discover');
+                const found = Array.isArray(res?.discovered)
+                    ? res.discovered.filter((d: any) => !d.alreadyLinked && !d.isEmpty)
+                    : [];
+                const orphans = Array.isArray(res?.orphanDbServers) ? res.orphanDbServers.length : 0;
+                const offNodes = Array.isArray(res?.offlineNodes) ? res.offlineNodes : [];
+                setUnlinkedDisk(found);
+                setOrphanDbCount(orphans);
+                setOfflineDiscoverNodes(offNodes);
+                if (showToast) {
+                    if (found.length > 0 || orphans > 0) {
+                        toast.info(`Found ${found.length} unlinked server folder(s) & ${orphans} broken link(s)! Click Restore All.`);
+                    } else if (offNodes.length > 0) {
+                        toast.info(`No new local servers found. Offline node(s): ${offNodes.map((n: any) => n.name).join(', ')}`);
+                    } else {
+                        toast.success('All discovered server folders on online nodes are already linked!');
+                    }
+                }
+            } catch {
+                // ignore silent background scan failure
+            } finally {
+                if (showToast) setScanningDisk(false);
+            }
+        },
+        [isAdmin, toast]
+    );
+
+    useEffect(() => {
+        if (isAdmin) setShowAllAdmin(true);
+    }, [isAdmin]);
 
     const loadServers = useCallback(
         async (quiet = false) => {
+            // Skip overlapping background polls so slow connections never pile up duplicate requests
+            if (quiet && pollInFlightRef.current) return;
+            pollInFlightRef.current = true;
             if (!quiet) setLoading(true);
             else setRefreshing(true);
             try {
                 const url = isAdmin && showAllAdmin ? '/api/client?type=admin-all&per_page=100' : '/api/client?per_page=100';
                 const res = await apiRequest<any>(url);
+                if (res?.meta?.cluster_nodes) {
+                    setClusterNodes({
+                        total: Number(res.meta.cluster_nodes.total || 1),
+                        online: Number(res.meta.cluster_nodes.online || 1),
+                    });
+                }
                 const rows: ServerSummary[] = (res?.data || []).map((item: any) => {
                     const a = item.attributes || item;
                     const allocs = (a.relationships?.allocations?.data || []).map((al: any) => al.attributes || al);
@@ -95,15 +151,18 @@ export const DashboardView: React.FC<Props> = ({
                         },
                         allocations: allocs,
                         software: a.software || a.egg_name || a.invocation || 'paper',
-                        minekub_endpoint: a.minekub_endpoint || null,
+                        subdomain: a.subdomain || null,
+                        subdomain_fqdn: a.subdomain_fqdn || null,
                         custom_domain: a.custom_domain || null,
                         cf_tunnel_hostname: a.cf_tunnel_hostname || null,
                     };
                 });
                 setServers(rows);
                 onServersLoaded?.(rows);
+                // Render server cards IMMEDIATELY — don't block the page waiting on remote node telemetry!
+                setLoading(false);
 
-                // Fetch live telemetry concurrently (capped gracefully)
+                // Fetch live telemetry concurrently (capped gracefully) and fill cards in smoothly
                 const settled = await Promise.allSettled(
                     rows.slice(0, 24).map(async (srv) => {
                         const r = await apiRequest<any>(`/api/client/servers/${srv.identifier}/resources`);
@@ -117,6 +176,9 @@ export const DashboardView: React.FC<Props> = ({
                                 memory_bytes: Number(resObj.memory_bytes || 0),
                                 disk_bytes: Number(resObj.disk_bytes || 0),
                                 tps: resObj.tps !== undefined ? Number(resObj.tps) : undefined,
+                                bore_endpoint: attr.bore_endpoint || null,
+                                online_mode: typeof attr.online_mode === 'boolean' ? attr.online_mode : null,
+                                node_offline: Boolean(attr.node_offline),
                             } as LiveStat,
                         ] as const;
                     })
@@ -131,6 +193,7 @@ export const DashboardView: React.FC<Props> = ({
             } catch (err: any) {
                 if (!quiet) toast.error(err?.message || 'Failed to load server list.');
             } finally {
+                pollInFlightRef.current = false;
                 setLoading(false);
                 setRefreshing(false);
             }
@@ -140,11 +203,58 @@ export const DashboardView: React.FC<Props> = ({
 
     useEffect(() => {
         void loadServers(false);
+        // Quietly check Local + Remote WS nodes for unlinked server folders once on mount (never blocks cards!)
+        if (isAdmin) {
+            const scanTimer = setTimeout(() => void scanUnlinkedServers(false), 600);
+            const timer = setInterval(() => {
+                if (!document.hidden) void loadServers(true);
+            }, 15_000);
+            return () => {
+                clearTimeout(scanTimer);
+                clearInterval(timer);
+            };
+        }
         const timer = setInterval(() => {
             if (!document.hidden) void loadServers(true);
-        }, 12_000);
+        }, 15_000);
         return () => clearInterval(timer);
-    }, [loadServers]);
+    }, [loadServers, isAdmin, scanUnlinkedServers]);
+
+    const restoreAllUnlinked = async () => {
+        setRecoveringAll(true);
+        try {
+            let repaired = 0;
+            let imported = 0;
+            if (orphanDbCount > 0) {
+                const rep = await apiRequest<any>('/api/admin/servers/repair-links', { method: 'POST' });
+                repaired = Number(rep?.repaired || 0);
+            }
+            if (unlinkedDisk.length > 0) {
+                const imp = await apiRequest<any>('/api/admin/servers/import-disk', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        memory: 2048,
+                        disk: 10240,
+                        items: unlinkedDisk.map((d) => ({
+                            ...d,
+                            name: d.suggestedName || `Recovered ${d.uuidShort || String(d.uuid).slice(0, 8)}`,
+                        })),
+                    }),
+                });
+                imported = Array.isArray(imp?.imported) ? imp.imported.length : 0;
+            }
+            toast.success(
+                `Restored ${imported} server(s)${repaired > 0 ? ` & repaired ${repaired} link(s)` : ''} with 0% data loss!`
+            );
+            setUnlinkedDisk([]);
+            setOrphanDbCount(0);
+            await loadServers(true);
+        } catch (err: any) {
+            toast.error(err?.message || 'Failed to restore servers.');
+        } finally {
+            setRecoveringAll(false);
+        }
+    };
 
     const sendPower = async (e: React.MouseEvent, srv: ServerSummary, signal: 'start' | 'stop') => {
         e.stopPropagation();
@@ -164,17 +274,42 @@ export const DashboardView: React.FC<Props> = ({
         }
     };
 
-    const getPrimaryAddress = (srv: ServerSummary) => {
-        if (srv.custom_domain) return srv.custom_domain;
-        if (srv.cf_tunnel_hostname) return srv.cf_tunnel_hostname;
-        if (srv.minekub_endpoint) {
-            return srv.minekub_endpoint.includes('.') ? srv.minekub_endpoint : `${srv.minekub_endpoint}.play.minekube.net`;
+    const getAddressInfo = (srv: ServerSummary, st?: LiveStat): { label: string; copyValue: string | null; tag: string; isPlaceholder?: boolean; bore?: string | null } => {
+        const liveBore = st?.bore_endpoint || null;
+
+        if (srv.custom_domain) {
+            return { label: srv.custom_domain, copyValue: srv.custom_domain, tag: 'DOMAIN', bore: liveBore };
+        }
+        if (srv.subdomain_fqdn) {
+            return { label: srv.subdomain_fqdn, copyValue: srv.subdomain_fqdn, tag: 'SUBDOMAIN', bore: liveBore };
+        }
+        if (srv.cf_tunnel_hostname) {
+            return { label: srv.cf_tunnel_hostname, copyValue: srv.cf_tunnel_hostname, tag: 'TUNNEL', bore: liveBore };
+        }
+        if (liveBore) {
+            return { label: liveBore, copyValue: liveBore, tag: 'DIRECT IP', bore: null };
         }
         const def = srv.allocations.find((a) => a.is_default) || srv.allocations[0];
-        if (!def) return 'Unassigned';
-        const host = def.ip_alias || (def.ip === '0.0.0.0' ? window.location.hostname : def.ip);
-        return `${host}:${def.port}`;
+        if (!def) {
+            return { label: 'No IP assigned', copyValue: null, tag: 'NONE', isPlaceholder: true };
+        }
+        if (def.ip_alias) {
+            const addr = `${def.ip_alias}:${def.port}`;
+            return { label: addr, copyValue: addr, tag: 'DIRECT' };
+        }
+        if (def.ip && def.ip !== '0.0.0.0' && def.ip !== '127.0.0.1') {
+            const addr = `${def.ip}:${def.port}`;
+            return { label: addr, copyValue: addr, tag: 'DIRECT' };
+        }
+        return {
+            label: `Set domain / subdomain (:${def.port})`,
+            copyValue: null,
+            tag: 'PORT',
+            isPlaceholder: true,
+        };
     };
+
+    const getPrimaryAddress = (srv: ServerSummary) => getAddressInfo(srv, stats[srv.identifier]).label;
 
     const kpis = useMemo(() => {
         let online = 0;
@@ -231,6 +366,18 @@ export const DashboardView: React.FC<Props> = ({
                             {showAllAdmin ? 'All Users' : 'My Servers'}
                         </button>
                     )}
+                    {isAdmin && (
+                        <button
+                            type="button"
+                            className="ac-btn ac-btn-sm"
+                            onClick={() => void scanUnlinkedServers(true)}
+                            disabled={scanningDisk}
+                            title="Scan Local Node & connected remote VPS nodes for unlinked server folders"
+                        >
+                            <HardDrive size={14} />
+                            {scanningDisk ? 'Scanning…' : 'Scan Nodes'}
+                        </button>
+                    )}
                     <button
                         type="button"
                         className="ac-btn ac-btn-sm"
@@ -248,6 +395,50 @@ export const DashboardView: React.FC<Props> = ({
                     )}
                 </div>
             </div>
+
+            {/* 1-Click Auto-Detected Unlinked Servers Recovery Banner (Local + Remote WS Nodes!) */}
+            {isAdmin && (unlinkedDisk.length > 0 || orphanDbCount > 0) && (
+                <div
+                    className="ac-card ac-card-pad"
+                    style={{
+                        borderColor: 'rgba(16, 185, 129, 0.45)',
+                        background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(6, 95, 70, 0.08))',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                    }}
+                >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: '1 1 280px' }}>
+                        <HardDrive size={22} style={{ color: '#34d399', flexShrink: 0 }} />
+                        <div>
+                            <div style={{ fontWeight: 700, fontSize: 14, color: '#a7f3d0' }}>
+                                Found {unlinkedDisk.length} unlinked server{unlinkedDisk.length === 1 ? '' : 's'} on disk
+                                {orphanDbCount > 0 ? ` + ${orphanDbCount} broken DB link(s)` : ''}!
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--ac-muted)', marginTop: 2 }}>
+                                {unlinkedDisk
+                                    .slice(0, 5)
+                                    .map((d) => `${d.suggestedName || d.uuidShort} (${d.nodeName}, ${formatBytes(d.sizeBytes || 0)})`)
+                                    .join(' • ')}
+                                {unlinkedDisk.length > 5 ? ` +${unlinkedDisk.length - 5} more` : ''}
+                                {offlineDiscoverNodes.length > 0
+                                    ? ` · Offline: ${offlineDiscoverNodes.map((n) => n.name).join(', ')}`
+                                    : ''}
+                            </div>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        className="ac-btn ac-btn-primary ac-btn-sm"
+                        disabled={recoveringAll}
+                        onClick={() => void restoreAllUnlinked()}
+                    >
+                        {recoveringAll ? 'Restoring…' : 'Restore All Servers (0% Data Loss)'}
+                    </button>
+                </div>
+            )}
 
             {/* KPI Telemetry Strip */}
             <div className="ac-grid-kpi">
@@ -272,8 +463,12 @@ export const DashboardView: React.FC<Props> = ({
                     },
                     {
                         label: 'Cluster Nodes',
-                        value: `${kpis.nodeCount || 1}`,
-                        sub: 'Local & reverse WS agents',
+                        value: clusterNodes ? `${clusterNodes.online} / ${clusterNodes.total}` : `${kpis.nodeCount || 1}`,
+                        sub: clusterNodes
+                            ? clusterNodes.online === clusterNodes.total
+                                ? 'All nodes online (Local & WS)'
+                                : `${clusterNodes.total - clusterNodes.online} remote offline`
+                            : 'Local & reverse WS agents',
                         icon: <Globe size={17} style={{ color: '#c084fc' }} />,
                     },
                 ].map((k, i) => (
@@ -356,7 +551,7 @@ export const DashboardView: React.FC<Props> = ({
                             : st?.current_state || 'offline';
                         const isRunning = state === 'running';
                         const isStarting = state === 'starting' || state === 'stopping' || state === 'installing';
-                        const addr = getPrimaryAddress(srv);
+                        const addrInfo = getAddressInfo(srv, st);
                         const ramLimitBytes = srv.limits.memory > 0 ? srv.limits.memory * 1024 * 1024 : 0;
                         const ramPct = ramLimitBytes > 0 && st ? Math.min(100, (st.memory_bytes / ramLimitBytes) * 100) : isRunning ? 18 : 0;
                         const cpuPct = st ? Math.min(100, srv.limits.cpu > 0 ? (st.cpu_absolute / srv.limits.cpu) * 100 : st.cpu_absolute) : 0;
@@ -399,39 +594,102 @@ export const DashboardView: React.FC<Props> = ({
                                     </span>
                                 </div>
 
-                                {/* Clickable Address Bar */}
-                                <button
-                                    type="button"
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        void copyToClipboard(addr).then((ok) => {
-                                            if (ok) toast.success(`Copied ${addr}`);
-                                        });
-                                    }}
-                                    style={{
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'space-between',
-                                        gap: 8,
-                                        width: '100%',
-                                        padding: '7px 10px',
-                                        borderRadius: 8,
-                                        background: 'rgba(3, 7, 10, 0.58)',
-                                        border: '1px solid var(--ac-border)',
-                                        color: 'var(--ac-text)',
-                                        cursor: 'pointer',
-                                        textAlign: 'left',
-                                    }}
-                                    title="Click to copy server address"
-                                >
-                                    <span className="ac-mono" style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                        {addr}
-                                    </span>
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexShrink: 0, color: 'var(--ac-muted)' }}>
-                                        <McSignalBars online={isRunning} />
-                                        <Copy size={12.5} />
-                                    </span>
-                                </button>
+                                {/* Clickable Real Server Join Address (Domain / Subdomain / Bore) */}
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (!addrInfo.copyValue) {
+                                                onOpenServer(srv.identifier);
+                                                return;
+                                            }
+                                            void copyToClipboard(addrInfo.copyValue).then((ok) => {
+                                                if (ok) toast.success(`Copied ${addrInfo.copyValue}`);
+                                            });
+                                        }}
+                                        style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'space-between',
+                                            gap: 8,
+                                            width: '100%',
+                                            padding: '7px 10px',
+                                            borderRadius: 8,
+                                            background: 'rgba(3, 7, 10, 0.58)',
+                                            border: `1px solid ${(addrInfo.tag === 'SUBDOMAIN' || addrInfo.tag === 'DIRECT IP') && !addrInfo.isPlaceholder ? 'rgba(74, 222, 128, 0.35)' : 'var(--ac-border)'}`,
+                                            color: addrInfo.isPlaceholder ? 'var(--ac-muted)' : 'var(--ac-text)',
+                                            cursor: 'pointer',
+                                            textAlign: 'left',
+                                        }}
+                                        title={addrInfo.copyValue ? `Click to copy ${addrInfo.copyValue}` : 'Open server → Network & Domains to set address'}
+                                    >
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
+                                            <span
+                                                style={{
+                                                    fontSize: 9,
+                                                    fontWeight: 800,
+                                                    letterSpacing: '0.06em',
+                                                    padding: '2px 5px',
+                                                    borderRadius: 4,
+                                                    flexShrink: 0,
+                                                    background:
+                                                        (addrInfo.tag === 'SUBDOMAIN' || addrInfo.tag === 'DIRECT IP') && !addrInfo.isPlaceholder
+                                                            ? 'rgba(74, 222, 128, 0.16)'
+                                                            : addrInfo.tag === 'DOMAIN' || addrInfo.tag === 'TUNNEL'
+                                                            ? 'rgba(192, 132, 252, 0.18)'
+                                                            : 'rgba(255, 255, 255, 0.08)',
+                                                    color:
+                                                        (addrInfo.tag === 'SUBDOMAIN' || addrInfo.tag === 'DIRECT IP') && !addrInfo.isPlaceholder
+                                                            ? '#4ade80'
+                                                            : addrInfo.tag === 'DOMAIN' || addrInfo.tag === 'TUNNEL'
+                                                            ? '#d8b4fe'
+                                                            : 'var(--ac-muted)',
+                                                }}
+                                            >
+                                                {addrInfo.tag}
+                                            </span>
+                                            <span className="ac-mono" style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                {addrInfo.label}
+                                            </span>
+                                        </span>
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexShrink: 0, color: 'var(--ac-muted)' }}>
+                                            <McSignalBars online={isRunning} />
+                                            {addrInfo.copyValue && <Copy size={12.5} />}
+                                        </span>
+                                    </button>
+                                    {addrInfo.bore && (
+                                        <button
+                                            type="button"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                void copyToClipboard(addrInfo.bore!).then((ok) => {
+                                                    if (ok) toast.success(`Copied Cracked Direct IP: ${addrInfo.bore}`);
+                                                });
+                                            }}
+                                            style={{
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'space-between',
+                                                gap: 6,
+                                                width: '100%',
+                                                padding: '4px 9px',
+                                                borderRadius: 6,
+                                                background: 'rgba(251, 191, 36, 0.07)',
+                                                border: '1px solid rgba(251, 191, 36, 0.25)',
+                                                color: '#fde68a',
+                                                cursor: 'pointer',
+                                                fontSize: 11,
+                                            }}
+                                            title="Direct Cracked + Premium Java IP (click to copy)"
+                                        >
+                                            <span className="ac-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                Direct Cracked: {addrInfo.bore}
+                                            </span>
+                                            <Copy size={11} style={{ flexShrink: 0 }} />
+                                        </button>
+                                    )}
+                                </div>
 
                                 {/* Telemetry Meters */}
                                 <div className="ac-grid-2" style={{ gap: 10 }}>

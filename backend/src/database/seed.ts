@@ -416,6 +416,97 @@ const MINECRAFT_EGGS: EggSeedDefinition[] = [
             },
         ],
     },
+    ...(
+        [
+            {
+                name: 'Leaf',
+                softwareType: 'leaf',
+                description: 'Ultra-optimized Paper/Purpur fork built for low CPU usage and high TPS.',
+                isProxy: false,
+            },
+            {
+                name: 'Pufferfish',
+                softwareType: 'pufferfish',
+                description: 'Lightweight performance-focused Paper fork for SMP servers.',
+                isProxy: false,
+            },
+            {
+                name: 'Quilt',
+                softwareType: 'quilt',
+                description: 'Modern Fabric-compatible mod loader with fast startup and extra tooling.',
+                isProxy: false,
+            },
+            {
+                name: 'Arclight',
+                softwareType: 'arclight',
+                description: 'Hybrid Forge / NeoForge / Fabric mods + Bukkit/Paper plugins server core.',
+                isProxy: false,
+            },
+            {
+                name: 'Mohist',
+                softwareType: 'mohist',
+                description: 'Hybrid Forge mods + Spigot/Bukkit plugins server core.',
+                isProxy: false,
+            },
+            {
+                name: 'Velocity Proxy',
+                softwareType: 'velocity',
+                description: 'Modern high-speed PaperMC proxy for linking multi-server Minecraft networks.',
+                isProxy: true,
+            },
+            {
+                name: 'BungeeCord Proxy',
+                softwareType: 'bungeecord',
+                description: 'Classic SpigotMC proxy for linking lobby and survival servers.',
+                isProxy: true,
+            },
+        ] as const
+    ).map((e) => ({
+        name: e.name,
+        softwareType: e.softwareType,
+        description: e.description,
+        startup: e.isProxy
+            ? 'java -Xms128M -Xmx{{SERVER_MEMORY}}M -Dterminal.jline=false -Dterminal.ansi=false -jar {{SERVER_JARFILE}}'
+            : 'java -Xms128M -XX:MaxRAMPercentage=95.0 -Dterminal.jline=false -Dterminal.ansi=false -jar {{SERVER_JARFILE}} nogui',
+        dockerImages: {
+            'Java 26': 'java:26',
+            'Java 25': 'java:25',
+            'Java 21': 'java:21',
+            'Java 17': 'java:17',
+            'Java 8': 'java:8',
+            'Auto Detect': 'java:auto',
+        },
+        configFiles: e.isProxy
+            ? {}
+            : {
+                  'server.properties': {
+                      parser: 'properties',
+                      find: { 'server-ip': '0.0.0.0', 'server-port': '{{server.build.default.port}}' },
+                  },
+              },
+        configStartup: { done: e.isProxy ? 'Listening on /' : ')! For help, type ' },
+        configStop: e.isProxy ? 'end' : 'stop',
+        variables: [
+            {
+                name: 'Minecraft Version',
+                description: `${e.name} version (or latest).`,
+                env_variable: 'MINECRAFT_VERSION',
+                default_value: 'latest',
+                user_viewable: true,
+                user_editable: true,
+                rules: 'nullable|string|max:32',
+            },
+            {
+                name: 'Server Jar File',
+                description: `The name of the ${e.name} jarfile to run.`,
+                env_variable: 'SERVER_JARFILE',
+                default_value: 'server.jar',
+                user_viewable: true,
+                user_editable: true,
+                rules: 'required|regex:/^([\\w\\d._-]+)(\\.jar)$/',
+            },
+        ],
+    })),
 ];
 
 export async function runSeeders(): Promise<void> {

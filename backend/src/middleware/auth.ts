@@ -439,11 +439,17 @@ export function requireServerAccess(requiredPermission?: string) {
 
         const param = req.params.server;
         const server = await db.queryOne<any>(
-            `SELECT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.daemonSFTP, n.maintenance_mode,
-                    e.features AS egg_features, e.software_type, e.docker_images
+            `SELECT s.*,
+                    COALESCE(n.name, 'Local Node') AS node_name,
+                    COALESCE(n.fqdn, '127.0.0.1') AS node_fqdn,
+                    COALESCE(n.daemonSFTP, 2022) AS daemonSFTP,
+                    COALESCE(n.maintenance_mode, 0) AS maintenance_mode,
+                    e.features AS egg_features,
+                    COALESCE(e.software_type, 'paper') AS software_type,
+                    e.docker_images
              FROM servers s
-             JOIN nodes n ON n.id = s.node_id
-             JOIN eggs e ON e.id = s.egg_id
+             LEFT JOIN nodes n ON n.id = s.node_id
+             LEFT JOIN eggs e ON e.id = s.egg_id
              WHERE s.uuid = ? OR s.uuidShort = ?`,
             [param, param]
         );

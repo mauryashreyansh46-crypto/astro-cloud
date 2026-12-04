@@ -1,5 +1,8 @@
 import './backend/src/utils/installAsyncPatch';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import cookieParser from 'cookie-parser';
 import express, { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
@@ -17,6 +20,9 @@ import { runMigrations } from './backend/src/database/migrate';
 import { runSeeders } from './backend/src/database/seed';
 import { attachSessionUser, csrfProtection, formatApiError } from './backend/src/middleware/auth';
 import { processManager } from './backend/src/processes/ServerProcessManager';
+import { stopMcRouter, syncMcRouterFromSettings } from './backend/src/network/mcSubdomainRouter';
+import { ensureInitialPlayDomain } from './backend/src/network/playDomains';
+import { backfillExistingServerSubdomains } from './backend/src/network/subdomains';
 import { startScheduler, stopScheduler } from './backend/src/scheduler/schedulerEngine';
 import { botManager } from './backend/src/services/botManager';
 import { logger } from './backend/src/utils/logger';
@@ -26,6 +32,8 @@ async function bootstrap() {
     await db.init();
     await runMigrations();
     await runSeeders();
+    await backfillExistingServerSubdomains();
+    await ensureInitialPlayDomain();
 
     const app = express();
     app.set('trust proxy', 1);
@@ -60,6 +68,96 @@ async function bootstrap() {
         next();
     });
 
+    // Lightweight zero-dependency gzip compression for JS/CSS/JSON/HTML (> 1 KB) — cuts bundle ~506KB -> ~135KB!
+    app.use((req, res, next) => {
+        const ae = String(req.headers['accept-encoding'] || '');
+        if (!/\bgzip\b/i.test(ae) || req.method === 'HEAD') {
+            next();
+            return;
+        }
+        // Skip already-compressed binary download/stream endpoints
+        if (/\/(download|backups\/[^/]+\/download|upload)/.test(req.path)) {
+            next();
+            return;
+        }
+        const origSend = res.send.bind(res);
+        res.send = ((body?: any) => {
+            if (res.headersSent || res.getHeader('Content-Encoding')) {
+                return origSend(body);
+            }
+            const ct = String(res.getHeader('Content-Type') || '');
+            const compressible =
+                !ct ||
+                /^(text\/|application\/(json|javascript|xml|xhtml\+xml)|image\/svg\+xml)/i.test(ct) ||
+                typeof body === 'string';
+            if (!compressible || body === undefined || body === null) {
+                return origSend(body);
+            }
+            const buf = Buffer.isBuffer(body)
+                ? body
+                : typeof body === 'string'
+                  ? Buffer.from(body, 'utf8')
+                  : null;
+            if (!buf || buf.length < 1024) {
+                return origSend(body);
+            }
+            try {
+                const gz = zlib.gzipSync(buf, { level: 6 });
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Content-Length', String(gz.length));
+                return origSend(gz);
+            } catch {
+                return origSend(body);
+            }
+        }) as Response['send'];
+        next();
+    });
+
+    // Pre-compress static Astro UI JS/CSS with an in-memory gzip cache keyed by mtime (instant loads over Cloudflare Tunnel!)
+    const staticGzCache = new Map<string, { mtimeMs: number; gz: Buffer; ct: string }>();
+    app.get(/^\/astro\/astro-cloud\.(js|css)$/, (req, res, next) => {
+        const ae = String(req.headers['accept-encoding'] || '');
+        if (!/\bgzip\b/i.test(ae)) {
+            next();
+            return;
+        }
+        try {
+            const fname = req.path.endsWith('.css') ? 'astro-cloud.css' : 'astro-cloud.js';
+            const fullPath = path.join(config.paths.frontendPublicDir, 'astro', fname);
+            const st = fs.statSync(fullPath);
+            let entry = staticGzCache.get(fname);
+            if (!entry || entry.mtimeMs !== st.mtimeMs) {
+                const raw = fs.readFileSync(fullPath);
+                entry = {
+                    mtimeMs: st.mtimeMs,
+                    gz: zlib.gzipSync(raw, { level: 9 }),
+                    ct: fname.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+                };
+                staticGzCache.set(fname, entry);
+            }
+            const etag = `W/"${Math.floor(st.mtimeMs).toString(36)}-${entry.gz.length.toString(36)}"`;
+            if (req.headers['if-none-match'] === etag) {
+                res.status(304).end();
+                return;
+            }
+            res.setHeader('Content-Type', entry.ct);
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('ETag', etag);
+            // Versioned URLs (?v=<mtime>) are safe to cache immutably in the browser for instant reloads
+            if (req.query && typeof req.query.v === 'string' && req.query.v.length > 0) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else {
+                res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+            }
+            res.setHeader('Content-Length', String(entry.gz.length));
+            res.end(entry.gz);
+        } catch {
+            next();
+        }
+    });
+
     app.use(
         express.static(config.paths.frontendPublicDir, {
             etag: true,
@@ -67,7 +165,7 @@ async function bootstrap() {
             index: false,
             setHeaders: (res, filePath) => {
                 if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
-                    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+                    res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
                 } else if (/\.(woff2?|ttf|eot|svg|png|jpe?g|ico|gif)$/i.test(filePath)) {
                     res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
                 }
@@ -137,6 +235,7 @@ async function bootstrap() {
     processManager.startMonitor();
     startScheduler();
     void botManager.bootAllSavedBots();
+    void syncMcRouterFromSettings();
 
     // Periodic expired session cleanup every 15 minutes
     const sessionCleanupTimer = setInterval(() => {
@@ -159,6 +258,7 @@ async function bootstrap() {
         logger.info('Graceful shutdown initiated...', { detachServers: config.detachServersOnShutdown });
         clearInterval(sessionCleanupTimer);
         stopScheduler();
+        await stopMcRouter();
         processManager.stopMonitor();
         if (!config.detachServersOnShutdown) {
             await processManager.stopAllServers();

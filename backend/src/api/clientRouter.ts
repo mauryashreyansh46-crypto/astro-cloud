@@ -16,8 +16,20 @@ import { config } from '../config/index';
 import { db } from '../database/connection';
 import * as fileManager from '../files/fileManager';
 import { PathTraversalError } from '../files/pathSafety';
-import { formatApiError, getRequestHost, isHttpsRequest, requireAuth, requireServerAccess, sha256Hex } from '../middleware/auth';
+import { getMcRouterStatus, invalidateMcRouterCache } from '../network/mcSubdomainRouter';
+import { computeServerCustomDomainTarget, getActivePlayDomainMeta } from '../network/playDomains';
 import {
+    checkCustomDomainAvailable,
+    checkServerIdentityAvailable,
+    deleteCloudflareSrvRecord,
+    formatSubdomainFqdn,
+    getRoutingSettings,
+    syncCloudflareSrvRecord,
+    verifyDomainDns,
+} from '../network/subdomains';
+import { formatApiError, getRequestHost, isHttpsRequest, parseSqlTimestampMs, requireAuth, requireServerAccess, sha256Hex } from '../middleware/auth';
+import {
+    getLiveServerNetworkHints,
     getMinekubeDiagnostics,
     getMinekubeStatus,
     installMinekubeConnect,
@@ -34,11 +46,12 @@ import {
 import { installModrinthProject, searchModrinthProjects } from '../minecraft/modrinth';
 import { playerManager } from '../minecraft/playerManager';
 import { fetchVersionsForSoftware, installMinecraftServer, SOFTWARE_DEFINITIONS, SupportedSoftware } from '../minecraft/software';
-import { callRemoteNode, getNodeForServer, isRemoteNode } from '../nodes/nodeBridge';
+import { callRemoteNode, getNodeForServer, getRemoteBoreEndpoint, hasActiveAgentTunnel, isRemoteNode, setRemoteBoreEndpoint } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { executeSchedule } from '../scheduler/schedulerEngine';
 import { logActivity } from '../services/activityService';
 import { getNextCronDate, validateCron } from '../utils/cron';
+import { logger } from '../utils/logger';
 import { safeFetchBuffer, sanitizeJarFilename } from '../utils/networkSafety';
 import { validateEggVariableValue } from '../utils/startup';
 import { buildTotpUri, generateRecoveryTokens, generateTotpSecret, verifyTotpCode } from '../utils/totp';
@@ -163,19 +176,41 @@ router.get('/', async (req: Request, res: Response) => {
     if (user.root_admin && (type === 'admin' || type === 'admin-all')) {
         const sql =
             type === 'admin'
-                ? `SELECT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.daemonSFTP, n.maintenance_mode, e.features AS egg_features
-                   FROM servers s JOIN nodes n ON n.id = s.node_id JOIN eggs e ON e.id = s.egg_id
+                ? `SELECT s.*,
+                          n.name AS node_name,
+                          COALESCE(n.fqdn, '127.0.0.1') AS node_fqdn,
+                          COALESCE(n.daemonSFTP, 2022) AS daemonSFTP,
+                          COALESCE(n.maintenance_mode, 0) AS maintenance_mode,
+                          n.node_type,
+                          e.features AS egg_features
+                   FROM servers s
+                   LEFT JOIN nodes n ON n.id = s.node_id
+                   LEFT JOIN eggs e ON e.id = s.egg_id
                    WHERE s.owner_id != ? ORDER BY s.id ASC`
-                : `SELECT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.daemonSFTP, n.maintenance_mode, e.features AS egg_features
-                   FROM servers s JOIN nodes n ON n.id = s.node_id JOIN eggs e ON e.id = s.egg_id
+                : `SELECT s.*,
+                          n.name AS node_name,
+                          COALESCE(n.fqdn, '127.0.0.1') AS node_fqdn,
+                          COALESCE(n.daemonSFTP, 2022) AS daemonSFTP,
+                          COALESCE(n.maintenance_mode, 0) AS maintenance_mode,
+                          n.node_type,
+                          e.features AS egg_features
+                   FROM servers s
+                   LEFT JOIN nodes n ON n.id = s.node_id
+                   LEFT JOIN eggs e ON e.id = s.egg_id
                    ORDER BY s.id ASC`;
         rows = await db.query<any>(sql, type === 'admin' ? [user.id] : []);
     } else {
         rows = await db.query<any>(
-            `SELECT DISTINCT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.daemonSFTP, n.maintenance_mode, e.features AS egg_features
+            `SELECT DISTINCT s.*,
+                    n.name AS node_name,
+                    COALESCE(n.fqdn, '127.0.0.1') AS node_fqdn,
+                    COALESCE(n.daemonSFTP, 2022) AS daemonSFTP,
+                    COALESCE(n.maintenance_mode, 0) AS maintenance_mode,
+                    n.node_type,
+                    e.features AS egg_features
              FROM servers s
-             JOIN nodes n ON n.id = s.node_id
-             JOIN eggs e ON e.id = s.egg_id
+             LEFT JOIN nodes n ON n.id = s.node_id
+             LEFT JOIN eggs e ON e.id = s.egg_id
              LEFT JOIN subusers sub ON sub.server_id = s.id AND sub.user_id = ?
              WHERE s.owner_id = ? OR sub.user_id = ?
              ORDER BY s.id ASC`,
@@ -194,13 +229,39 @@ router.get('/', async (req: Request, res: Response) => {
 
     const total = rows.length;
     const paged = rows.slice((page - 1) * perPage, page * perPage);
-    const relationsMap = await loadBatchServerRelations(paged);
+    const [relationsMap, allNodes, routing] = await Promise.all([
+        loadBatchServerRelations(paged),
+        db.query<any>('SELECT id, last_heartbeat_at FROM nodes'),
+        getRoutingSettings(false, getRequestHost(req)),
+    ]);
     const transformed = paged.map((s) => {
+        if (!s.node_name) s.node_name = `Node #${s.node_id}`;
         const rel = relationsMap.get(Number(s.id)) || { allocations: [], variables: [] };
-        return transformServer(s, user.id, rel.allocations, rel.variables, true);
+        return transformServer(s, user.id, rel.allocations, rel.variables, true, routing.baseDomain);
     });
 
-    res.json(paginateList(transformed, total, page, perPage));
+    const onlineNodeCount = allNodes.filter((n) => {
+        if (Number(n.id) === 1) return true;
+        if (hasActiveAgentTunnel(Number(n.id))) return true;
+        const hb = parseSqlTimestampMs(n.last_heartbeat_at);
+        return hb > 0 && Date.now() - hb < 45_000;
+    }).length;
+
+    const payload = paginateList(transformed, total, page, perPage);
+    res.json({
+        ...payload,
+        meta: {
+            ...payload.meta,
+            play_base_domain: routing.baseDomain || null,
+            router_enabled: routing.routerEnabled,
+            router_port: routing.routerPort,
+            target_host: routing.targetHost || null,
+            cluster_nodes: {
+                total: allNodes.length || 1,
+                online: Math.max(1, onlineNodeCount),
+            },
+        },
+    });
 });
 
 router.get('/permissions', (_req: Request, res: Response) => {
@@ -446,15 +507,22 @@ router.post('/account/ssh-keys/remove', async (req: Request, res: Response) => {
 
 router.get('/servers/:server', requireServerAccess(), async (req: Request, res: Response) => {
     const server = req.server!;
-    const { allocations, variables } = await loadServerRelations(server.id, server.egg_id);
+    const [{ allocations, variables }, routing] = await Promise.all([
+        loadServerRelations(server.id, server.egg_id),
+        getRoutingSettings(false, getRequestHost(req)),
+    ]);
     const canStartup = req.serverPermissions!.includes('*') || req.serverPermissions!.includes('startup.read');
-    const transformed = transformServer(server, req.user!.id, allocations, variables, canStartup);
+    const transformed = transformServer(server, req.user!.id, allocations, variables, canStartup, routing.baseDomain);
 
     res.json({
         ...transformed,
         meta: {
             is_server_owner: Number(server.owner_id) === Number(req.user!.id),
             user_permissions: req.serverPermissions!,
+            play_base_domain: routing.baseDomain || null,
+            router_enabled: routing.routerEnabled,
+            router_port: routing.routerPort,
+            target_host: routing.targetHost || null,
         },
     });
 });
@@ -489,12 +557,36 @@ router.get('/servers/:server/resources', requireServerAccess(), async (req: Requ
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
         try {
-            const stats = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/resources`);
+            const stats = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/resources`, undefined, {
+                timeoutMs: 4500,
+            });
+            const detectedEp =
+                typeof stats.minekub_endpoint === 'string' && stats.minekub_endpoint.trim()
+                    ? stats.minekub_endpoint.trim().toLowerCase().slice(0, 190)
+                    : null;
+            if (detectedEp && detectedEp !== server.minekub_endpoint) {
+                void db
+                    .execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
+                        detectedEp,
+                        server.uuid,
+                    ])
+                    .catch(() => {});
+            }
+            const liveBore =
+                typeof stats.bore_endpoint === 'string' && stats.bore_endpoint.trim()
+                    ? stats.bore_endpoint.trim().toLowerCase()
+                    : getRemoteBoreEndpoint(server.uuid);
+            if ('bore_endpoint' in stats) {
+                setRemoteBoreEndpoint(server.uuid, stats.bore_endpoint || null);
+            }
             res.json({
                 object: 'stats',
                 attributes: {
                     current_state: stats.state || 'offline',
                     is_suspended: server.status === 'suspended',
+                    minekub_endpoint: null,
+                    bore_endpoint: liveBore || null,
+                    online_mode: typeof stats.online_mode === 'boolean' ? stats.online_mode : null,
                     resources: {
                         memory_bytes: stats.memory_bytes || 0,
                         cpu_absolute: stats.cpu_absolute || 0,
@@ -502,20 +594,45 @@ router.get('/servers/:server/resources', requireServerAccess(), async (req: Requ
                         network_rx_bytes: stats.network?.rx_bytes || 0,
                         network_tx_bytes: stats.network?.tx_bytes || 0,
                         uptime: stats.uptime || 0,
+                        tps: stats.tps !== undefined ? Number(stats.tps) : undefined,
                     },
                 },
             });
             return;
         } catch {
-            // fallback to offline stats if remote node unreachable
+            // Remote node unreachable — return clean offline stats without touching local serversDir!
+            res.json({
+                object: 'stats',
+                attributes: {
+                    current_state: 'offline',
+                    is_suspended: server.status === 'suspended',
+                    node_offline: true,
+                    minekub_endpoint: null,
+                    bore_endpoint: null,
+                    online_mode: null,
+                    resources: {
+                        memory_bytes: 0,
+                        cpu_absolute: 0,
+                        disk_bytes: 0,
+                        network_rx_bytes: 0,
+                        network_tx_bytes: 0,
+                        uptime: 0,
+                    },
+                },
+            });
+            return;
         }
     }
     const stats = await processManager.getStats(server.id, server.uuid, server.memory);
+    const localHints = getLiveServerNetworkHints(server.uuid, processManager.getServerDir(server.uuid), null);
     res.json({
         object: 'stats',
         attributes: {
             current_state: stats.state,
             is_suspended: server.status === 'suspended',
+            minekub_endpoint: null,
+            bore_endpoint: localHints.bore_endpoint || null,
+            online_mode: localHints.online_mode,
             resources: {
                 memory_bytes: stats.memory_bytes,
                 cpu_absolute: stats.cpu_absolute,
@@ -612,20 +729,51 @@ router.post('/servers/:server/power', requireServerAccess(), async (req: Request
         if (isRemoteNode(node)) {
             const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
             const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+            const vars = await db.query<{ env_variable: string; variable_value: string }>(
+                `SELECT ev.env_variable, COALESCE(sv.variable_value, ev.default_value) AS variable_value
+                 FROM egg_variables ev
+                 LEFT JOIN server_variables sv ON sv.variable_id = ev.id AND sv.server_id = ?
+                 WHERE ev.egg_id = ?`,
+                [server.id, server.egg_id]
+            );
+            const varMap = new Map(vars.map((v) => [v.env_variable, v.variable_value]));
             await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/power`, {
                 action: signal,
                 serverMeta: {
                     software: egg?.software_type || 'paper',
-                    mcVersion: 'latest',
-                    jarFile: 'server.jar',
-                    port: alloc?.port || 25565,
+                    mcVersion: varMap.get('MINECRAFT_VERSION') || 'latest',
+                    jarFile: varMap.get('SERVER_JARFILE') || 'server.jar',
+                    port: Number(alloc?.port || 25565),
                     name: server.name,
-                    memory: server.memory,
+                    memory: Number(server.memory || 0),
+                    disk: Number(server.disk || 0),
+                    cpu: Number(server.cpu || 0),
                     startup: server.startup,
+                    image: server.image || 'java:auto',
                 },
             });
         } else {
-            await processManager.handlePowerAction(server.id, signal);
+            if (server.status === 'suspended') {
+                res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Server is suspended.'));
+                return;
+            }
+            if (server.status === 'installing') {
+                res.status(409).json(formatApiError(409, 'ConflictHttpException', 'Server is currently installing.'));
+                return;
+            }
+            if (signal === 'kill') {
+                await processManager.handlePowerAction(server.id, 'kill');
+            } else {
+                // Return 204 immediately so slow JAR downloads / graceful stops NEVER time out behind Cloudflare Tunnel!
+                void processManager.handlePowerAction(server.id, signal).catch((err) => {
+                    logger.error('Async local power action failed', {
+                        serverId: server.id,
+                        uuid: server.uuid,
+                        signal,
+                        err: (err as Error).message,
+                    });
+                });
+            }
         }
         await logActivity({
             event: `server:power.${signal}`,
@@ -1765,6 +1913,20 @@ router.post('/servers/:server/settings/rename', requireServerAccess('settings.re
         res.status(422).json(formatApiError(422, 'ValidationException', 'Server name is required.'));
         return;
     }
+    const clash = await db.queryOne<{ id: number; name: string }>(
+        'SELECT id, name FROM servers WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ? LIMIT 1',
+        [name, req.server!.id]
+    );
+    if (clash) {
+        res.status(409).json(
+            formatApiError(
+                409,
+                'ServerNameConflictException',
+                `A server named "${clash.name}" already exists. Please choose a different name.`
+            )
+        );
+        return;
+    }
     await db.execute('UPDATE servers SET name = ?, description = ? WHERE id = ?', [name, description, req.server!.id]);
     await logActivity({
         event: 'server:settings.rename',
@@ -1852,6 +2014,7 @@ router.get('/minecraft/catalog', async (_req: Request, res: Response) => {
     const eggs = await db.query<any>('SELECT id, name, software_type, description FROM eggs ORDER BY id ASC');
     res.json({
         softwares: SOFTWARE_DEFINITIONS,
+        software: SOFTWARE_DEFINITIONS,
         eggs,
     });
 });
@@ -1925,10 +2088,14 @@ router.get('/servers/:server/software', requireServerAccess('startup.read'), asy
         [server.id, server.egg_id]
     );
     const eggs = await db.query<any>('SELECT id, name, software_type, description FROM eggs ORDER BY id ASC');
+    const currentSoftware = egg?.software_type || 'paper';
+    const currentVersion = mcVar?.val || 'latest';
     res.json({
-        currentSoftware: egg?.software_type || 'paper',
+        software: currentSoftware,
+        version: currentVersion,
+        currentSoftware,
         currentEggName: egg?.name || 'Paper',
-        currentVersion: mcVar?.val || 'latest',
+        currentVersion,
         jarFile: jarVar?.val || 'server.jar',
         softwares: SOFTWARE_DEFINITIONS,
         eggs,
@@ -2106,10 +2273,380 @@ router.get('/servers/:server/minekube', requireServerAccess(), async (req: Reque
     );
 });
 
-router.post('/servers/:server/minekube/custom-domain', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const customDomain = String(req.body?.customDomain ?? req.body?.domain ?? '').trim();
-    await saveCustomDomain(req.server!.uuid, customDomain);
-    res.json({ ok: true, customDomain });
+// =========================================================================
+// SUBDOMAINS, CUSTOM DOMAINS, LIVE DNS VERIFIER & NETWORK ENDPOINTS
+// =========================================================================
+
+function detectLocalLegacyConnectJars(serverDir: string): string[] {
+    const found: string[] = [];
+    for (const folder of ['plugins', 'mods']) {
+        const p = path.join(serverDir, folder);
+        try {
+            if (!fs.existsSync(p)) continue;
+            for (const f of fs.readdirSync(p)) {
+                if (/^connect[\w.-]*\.jar$/i.test(f) || /^minekube[\w.-]*\.jar$/i.test(f)) {
+                    found.push(`${folder}/${f}`);
+                }
+            }
+        } catch {}
+    }
+    return found;
+}
+
+function updateServerPropertiesOnlineModeOnly(serverDir: string, onlineMode: boolean): { onlineMode: boolean; enforceSecureProfile: boolean } {
+    fs.mkdirSync(serverDir, { recursive: true });
+    const propsPath = path.join(serverDir, 'server.properties');
+    let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
+    const upsert = (key: string, val: string) => {
+        const re = new RegExp(`^${key}=.*$`, 'm');
+        if (re.test(raw)) raw = raw.replace(re, `${key}=${val}`);
+        else raw = `${raw.trimEnd()}${raw.trimEnd() ? '\n' : ''}${key}=${val}\n`;
+    };
+    upsert('online-mode', onlineMode ? 'true' : 'false');
+    upsert('enforce-secure-profile', 'false');
+    fs.writeFileSync(propsPath, raw);
+    return { onlineMode, enforceSecureProfile: false };
+}
+
+router.get('/servers/:server/network/domains', requireServerAccess(), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const [alloc, node, routing, activeMeta] = await Promise.all([
+        db.queryOne<any>('SELECT ip, port, ip_alias FROM allocations WHERE id = ?', [server.allocation_id]),
+        getNodeForServer(server.node_id),
+        getRoutingSettings(false, getRequestHost(req)),
+        getActivePlayDomainMeta(),
+    ]);
+
+    const port = Number(alloc?.port || 25565);
+    const rawIp = String(alloc?.ip || '').trim();
+    const usableIp = rawIp && rawIp !== '0.0.0.0' && rawIp !== '::' ? rawIp : null;
+    const nodeHost = node?.fqdn && !['127.0.0.1', 'localhost', '0.0.0.0'].includes(String(node.fqdn).toLowerCase()) ? String(node.fqdn) : null;
+    const targetHost = routing.targetHost || usableIp || nodeHost || '';
+    const subFqdn = formatSubdomainFqdn(server.subdomain, routing.baseDomain);
+    const rStatus = getMcRouterStatus();
+
+    let boreEndpoint: string | null = null;
+    let cfTunnelActive = false;
+    let onlineMode: boolean | null = null;
+    let legacyJars: string[] = [];
+    let nodeOffline = false;
+
+    if (isRemoteNode(node)) {
+        boreEndpoint = getRemoteBoreEndpoint(server.uuid) || null;
+        try {
+            const remote = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/resources`, undefined, {
+                timeoutMs: 2500,
+            });
+            if (typeof remote?.online_mode === 'boolean') onlineMode = remote.online_mode;
+            if (typeof remote?.bore_endpoint === 'string' && remote.bore_endpoint.trim()) {
+                boreEndpoint = remote.bore_endpoint.trim().toLowerCase();
+            }
+        } catch {
+            nodeOffline = true;
+        }
+        try {
+            const mk = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/minekube`, undefined, {
+                timeoutMs: 2000,
+            });
+            if (mk?.installed && mk?.jarFile) legacyJars = [String(mk.jarFile)];
+            if (mk?.cfTunnelActive) cfTunnelActive = true;
+        } catch {}
+    } else {
+        const dir = processManager.getServerDir(server.uuid);
+        const hints = getLiveServerNetworkHints(server.uuid, dir, null);
+        boreEndpoint = hints.bore_endpoint || null;
+        onlineMode = hints.online_mode;
+        legacyJars = detectLocalLegacyConnectJars(dir);
+        cfTunnelActive = Boolean(getMinekubeStatus(server.uuid, dir)?.cfTunnelActive);
+    }
+
+    const isDirectIpTarget = /^\d{1,3}(\.\d{1,3}){3}$/.test(targetHost);
+    const effectiveRouterPort = routing.routerEnabled ? routing.routerPort : port;
+    const primaryJoinAddress =
+        server.custom_domain ||
+        (subFqdn && effectiveRouterPort !== 25565 ? `${subFqdn}:${effectiveRouterPort}` : subFqdn) ||
+        server.cf_tunnel_hostname ||
+        boreEndpoint ||
+        (targetHost ? `${targetHost}:${port}` : null);
+
+    const effectiveCustomTarget = computeServerCustomDomainTarget(
+        server.subdomain,
+        routing.baseDomain,
+        targetHost || activeMeta.target_host
+    );
+
+    res.json({
+        subdomain: server.subdomain || null,
+        subdomain_fqdn: subFqdn,
+        custom_domain: server.custom_domain || null,
+        custom_domain_target: server.custom_domain ? effectiveCustomTarget : null,
+        custom_domain_cname_target: subFqdn,
+        custom_domain_stored_target: server.custom_domain_target || null,
+        custom_domain_target_updated_at: server.custom_domain_target_updated_at || activeMeta.switched_at || null,
+        active_play_domain: {
+            domain: activeMeta.domain || routing.baseDomain || null,
+            label: activeMeta.label || null,
+            target_host: targetHost || activeMeta.target_host || null,
+            status: activeMeta.status || null,
+            previous_domain: activeMeta.previous_domain || null,
+            switched_at: activeMeta.switched_at || null,
+        },
+        cf_tunnel_hostname: server.cf_tunnel_hostname || null,
+        cf_tunnel_active: cfTunnelActive,
+        bore_endpoint: boreEndpoint,
+        online_mode: onlineMode,
+        primary_join_address: primaryJoinAddress,
+        allocation: {
+            ip: rawIp || '0.0.0.0',
+            usable_ip: usableIp,
+            port,
+            alias: alloc?.ip_alias || null,
+        },
+        node: {
+            id: node?.id || server.node_id,
+            name: node?.name || `Node #${server.node_id}`,
+            is_remote: isRemoteNode(node),
+            offline: nodeOffline,
+        },
+        routing: {
+            base_domain: routing.baseDomain || null,
+            target_host: targetHost || null,
+            target_is_ipv4: isDirectIpTarget,
+            router_enabled: routing.routerEnabled,
+            router_port: routing.routerPort,
+            router_running: rStatus.running,
+            router_error: rStatus.lastError || null,
+            auto_dns_enabled: Boolean(routing.hasCfToken && routing.cfZoneId),
+        },
+        legacy_connect_jars: legacyJars,
+    });
+});
+
+router.get('/servers/:server/subdomain/check', requireServerAccess(), async (req: Request, res: Response) => {
+    const raw = String(req.query.subdomain ?? req.query.label ?? '');
+    const result = await checkServerIdentityAvailable({
+        subdomain: raw,
+        excludeServerId: req.server!.id,
+        reqHost: getRequestHost(req),
+    });
+    res.json(result);
+});
+
+router.put('/servers/:server/subdomain', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const raw = String(req.body?.subdomain ?? req.body?.label ?? '').trim();
+    const check = await checkServerIdentityAvailable({
+        subdomain: raw,
+        excludeServerId: server.id,
+        reqHost: getRequestHost(req),
+    });
+    if (!check.ok) {
+        res.status(409).json({
+            ...formatApiError(
+                409,
+                'SubdomainConflictException',
+                check.message || 'That subdomain is already taken. Please choose another name.'
+            ),
+            conflictField: 'subdomain',
+            suggestion: check.suggestion || null,
+            label: check.label,
+            baseDomain: check.baseDomain,
+        });
+        return;
+    }
+
+    const nowIso = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    if (server.custom_domain) {
+        const nextCustomTarget = computeServerCustomDomainTarget(check.label, check.baseDomain, null);
+        await db.execute(
+            'UPDATE servers SET subdomain = ?, custom_domain_target = ?, custom_domain_target_updated_at = ? WHERE id = ?',
+            [check.label, nextCustomTarget, nowIso, server.id]
+        );
+    } else {
+        await db.execute('UPDATE servers SET subdomain = ? WHERE id = ?', [check.label, server.id]);
+    }
+    invalidateMcRouterCache();
+
+    const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+    const srvSync = await syncCloudflareSrvRecord({
+        serverId: server.id,
+        label: check.label,
+        port: Number(alloc?.port || 25565),
+        prevRecordId: server.cf_dns_record_id || null,
+    }).catch(() => ({ synced: false }));
+
+    await logActivity({
+        event: 'server:network.subdomain',
+        ip: req.ip,
+        actorId: req.user!.id,
+        subjectType: 'server',
+        subjectId: server.id,
+        properties: { subdomain: check.label, fqdn: check.fqdn },
+    });
+
+    res.json({
+        ok: true,
+        subdomain: check.label,
+        subdomain_fqdn: check.fqdn,
+        baseDomain: check.baseDomain,
+        cloudflareSynced: Boolean(srvSync?.synced),
+    });
+});
+
+async function handleSaveCustomDomain(req: Request, res: Response) {
+    const server = req.server!;
+    const raw = String(req.body?.customDomain ?? req.body?.domain ?? '').trim();
+    if (!raw) {
+        await db.execute(
+            'UPDATE servers SET custom_domain = NULL, custom_domain_target = NULL, custom_domain_target_updated_at = NULL WHERE id = ?',
+            [server.id]
+        );
+        invalidateMcRouterCache();
+        res.json({ ok: true, customDomain: null, target: null });
+        return;
+    }
+    const check = await checkCustomDomainAvailable(raw, server.id);
+    if (!check.ok) {
+        res.status(409).json(
+            formatApiError(
+                409,
+                'CustomDomainConflictException',
+                check.message || 'This custom domain is invalid or already assigned to another server.'
+            )
+        );
+        return;
+    }
+    const routing = await getRoutingSettings(false, getRequestHost(req));
+    const autoTarget = computeServerCustomDomainTarget(server.subdomain, routing.baseDomain, routing.targetHost);
+    const nowIso = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    await db.execute(
+        'UPDATE servers SET custom_domain = ?, custom_domain_target = ?, custom_domain_target_updated_at = ? WHERE id = ?',
+        [check.domain, autoTarget, nowIso, server.id]
+    );
+    invalidateMcRouterCache();
+    await logActivity({
+        event: 'server:network.custom_domain',
+        ip: req.ip,
+        actorId: req.user!.id,
+        subjectType: 'server',
+        subjectId: server.id,
+        properties: { custom_domain: check.domain, target: autoTarget },
+    });
+    res.json({ ok: true, customDomain: check.domain, target: autoTarget });
+}
+
+router.post('/servers/:server/network/custom-domain', requireServerAccess('file.update'), handleSaveCustomDomain);
+router.post('/servers/:server/minekube/custom-domain', requireServerAccess('file.update'), handleSaveCustomDomain);
+
+router.post('/servers/:server/network/verify-dns', requireServerAccess(), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const [routing, activeMeta] = await Promise.all([
+        getRoutingSettings(false, getRequestHost(req)),
+        getActivePlayDomainMeta(),
+    ]);
+    const subFqdn = formatSubdomainFqdn(server.subdomain, routing.baseDomain);
+    const hostname = String(
+        req.body?.domain || req.body?.hostname || server.custom_domain || subFqdn || ''
+    ).trim();
+    if (!hostname) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'Enter a domain or subdomain to verify DNS.'));
+        return;
+    }
+    const alloc = await db.queryOne<any>('SELECT ip, port FROM allocations WHERE id = ?', [server.allocation_id]);
+    const expectedPort = routing.routerEnabled ? routing.routerPort : Number(alloc?.port || 25565);
+    const expectedTargets = [
+        ...(hostname.toLowerCase() !== (subFqdn || '').toLowerCase() && subFqdn ? [subFqdn] : []),
+        ...(routing.targetHost ? [routing.targetHost] : []),
+        ...(activeMeta.target_host ? [activeMeta.target_host] : []),
+        ...(alloc?.ip && alloc.ip !== '0.0.0.0' && alloc.ip !== '127.0.0.1' ? [String(alloc.ip)] : []),
+    ];
+    const result = await verifyDomainDns(hostname, expectedPort, expectedTargets);
+    res.json(result);
+});
+
+router.delete('/servers/:server/network/legacy-minekube', requireServerAccess('file.delete'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube`);
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
+            return;
+        }
+    } else {
+        const dir = processManager.getServerDir(server.uuid);
+        for (const rel of detectLocalLegacyConnectJars(dir)) {
+            await fs.promises.rm(path.join(dir, rel), { force: true }).catch(() => {});
+        }
+        await fs.promises.rm(path.join(dir, 'plugins', 'connect'), { recursive: true, force: true }).catch(() => {});
+    }
+    await db.execute('UPDATE servers SET minekub_enabled = 0, minekub_endpoint = NULL WHERE id = ?', [server.id]);
+    res.json({ ok: true });
+});
+
+router.post('/servers/:server/network/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const rawToken = String(req.body?.token || '').trim();
+    const tokMatch = rawToken.match(/(?:install|--token)\s+([A-Za-z0-9._-]{40,})/i) || rawToken.match(/([A-Za-z0-9_-]{40,}=*)/);
+    const token = tokMatch ? tokMatch[1].trim() : rawToken;
+    const hostname = String(req.body?.hostname || '').trim();
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        const cleanHost = hostname.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        await db.execute('UPDATE servers SET cf_tunnel_hostname = ? WHERE uuid = ?', [cleanHost || null, req.server!.uuid]);
+        try {
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${req.server!.uuid}/minekube/cf-tunnel`, {
+                token,
+                hostname: cleanHost,
+            });
+            res.json({ ok: true, ...out });
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', `Hostname saved, but remote node "${node!.name}" is offline: ${(err as Error).message}`));
+        }
+        return;
+    }
+    const out = await startServerCfTunnel(req.server!.uuid, token, hostname);
+    res.json({ ok: true, ...out });
+});
+
+router.delete('/servers/:server/network/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const node = await getNodeForServer(req.server!.node_id);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node!, 'DELETE', `/agent/servers/${req.server!.uuid}/minekube/cf-tunnel`).catch(() => {});
+        await db.execute('UPDATE servers SET cf_tunnel_token = NULL WHERE uuid = ?', [req.server!.uuid]);
+        res.status(204).end();
+        return;
+    }
+    await stopServerCfTunnel(req.server!.uuid);
+    res.status(204).end();
+});
+
+router.post('/servers/:server/network/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
+    const port = Number(alloc?.port || 25565);
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        try {
+            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/minekube/bore`, { port }));
+        } catch (err) {
+            res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
+        }
+        return;
+    }
+    res.json(await startCrackedBoreTunnel(server.uuid, port));
+});
+
+router.delete('/servers/:server/network/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
+    const server = req.server!;
+    const node = await getNodeForServer(server.node_id);
+    if (isRemoteNode(node)) {
+        await callRemoteNode(node!, 'DELETE', `/agent/servers/${server.uuid}/minekube/bore`).catch(() => {});
+        res.status(204).end();
+        return;
+    }
+    stopCrackedBoreTunnel(server.uuid);
+    res.status(204).end();
 });
 
 router.post('/servers/:server/minekube/cf-tunnel', requireServerAccess('file.update'), async (req: Request, res: Response) => {
@@ -2396,9 +2933,8 @@ router.post('/servers/:server/online-mode', requireServerAccess('file.update'), 
     }
     const serverDir = processManager.getServerDir(req.server!.uuid);
     try {
-        // Uses official Minekube Connect `allow-offline-mode-players` top-level kebab-case key,
-        // keeps `enforce-secure-profile=false` even in Online Mode, and sets `bukkit.yml` `connection-throttle: -1`!
-        const diagnostics = syncMinekubeOfflineMode(serverDir, onlineMode);
+        // Update server.properties cleanly (no legacy Minekube plugin config files created)
+        const diagnostics = updateServerPropertiesOnlineModeOnly(serverDir, onlineMode);
         const state = processManager.getState(req.server!.uuid);
         res.json({
             ok: true,

@@ -395,53 +395,120 @@ export const PluginsTab: React.FC<{ serverId: string }> = ({ serverId }) => {
 };
 
 /* ======================== 3. SOFTWARE SWITCHER TAB ======================== */
+const FALLBACK_SOFTWARE_CATALOG = [
+    { id: 'paper', name: 'PaperMC', category: 'plugins', description: 'High-performance Spigot fork with async chunk loading & full plugin support.' },
+    { id: 'purpur', name: 'Purpur', category: 'plugins', description: 'Drop-in Paper fork with extra gameplay features & low-lag tuning.' },
+    { id: 'leaf', name: 'Leaf', category: 'plugins', description: 'Ultra-optimized Paper/Purpur fork built for low CPU & high TPS.' },
+    { id: 'pufferfish', name: 'Pufferfish', category: 'plugins', description: 'Lightweight performance-focused Paper fork for SMPs.' },
+    { id: 'folia', name: 'Folia', category: 'plugins', description: 'Regionized multithreaded Paper fork for huge player counts.' },
+    { id: 'spigot', name: 'Spigot', category: 'plugins', description: 'Classic Bukkit/Spigot server compiled with official BuildTools.' },
+    { id: 'vanilla', name: 'Vanilla', category: 'vanilla', description: 'Official unmodded Mojang Minecraft server.' },
+    { id: 'fabric', name: 'Fabric', category: 'mods', description: 'Fast, lightweight modern mod loader (Lithium, Sodium, Cobblemon).' },
+    { id: 'quilt', name: 'Quilt', category: 'mods', description: 'Modern Fabric-compatible mod loader with extra tooling.' },
+    { id: 'forge', name: 'Forge', category: 'mods', description: 'Classic Forge mod loader for popular modpacks.' },
+    { id: 'neoforge', name: 'NeoForge', category: 'mods', description: 'Next-gen Forge fork for modern 1.20.4–1.21+ modpacks.' },
+    { id: 'arclight', name: 'Arclight', category: 'hybrid', description: 'Run Forge / NeoForge / Fabric mods together with Bukkit/Paper plugins.' },
+    { id: 'mohist', name: 'Mohist', category: 'hybrid', description: 'Hybrid Forge mods + Spigot/Bukkit plugins server core.' },
+    { id: 'velocity', name: 'Velocity', category: 'proxy', description: 'Modern high-speed PaperMC proxy for linking multi-server networks.' },
+    { id: 'bungeecord', name: 'BungeeCord', category: 'proxy', description: 'Classic SpigotMC proxy for lobby + SMP networks.' },
+];
+
 export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
     const toast = useToast();
     const [catalog, setCatalog] = useState<any[]>([]);
     const [current, setCurrent] = useState<any>(null);
+    const [category, setCategory] = useState<'all' | 'plugins' | 'mods' | 'hybrid' | 'proxy' | 'vanilla'>('all');
     const [selectedSw, setSelectedSw] = useState('paper');
     const [versions, setVersions] = useState<string[]>([]);
+    const [loadingVersions, setLoadingVersions] = useState(false);
     const [selectedVer, setSelectedVer] = useState('');
     const [wipeFiles, setWipeFiles] = useState(false);
     const [busy, setBusy] = useState(false);
 
-    useEffect(() => {
-        void Promise.allSettled([
+    const loadCurrent = useCallback(async () => {
+        const [catRes, curRes] = await Promise.allSettled([
             apiRequest<any>('/api/client/minecraft/catalog'),
             apiRequest<any>(`/api/client/servers/${serverId}/software`),
-        ]).then(([catRes, curRes]) => {
-            if (catRes.status === 'fulfilled') {
-                const raw = catRes.value?.software || catRes.value?.catalog || catRes.value || [];
-                const list = Array.isArray(raw) ? raw : Object.values(raw);
-                setCatalog(list);
+        ]);
+        let foundList: any[] = [];
+        if (catRes.status === 'fulfilled') {
+            const v = catRes.value;
+            const raw = v?.softwares || v?.software || v?.catalog || (Array.isArray(v) ? v : []);
+            if (Array.isArray(raw)) foundList = raw.filter((item) => item && typeof item === 'object' && item.id);
+        }
+        if (curRes.status === 'fulfilled' && curRes.value) {
+            const cv = curRes.value;
+            if (foundList.length === 0 && Array.isArray(cv.softwares)) {
+                foundList = cv.softwares.filter((item: any) => item && typeof item === 'object' && item.id);
             }
-            if (curRes.status === 'fulfilled') {
-                setCurrent(curRes.value);
-                if (curRes.value?.software) setSelectedSw(curRes.value.software);
-            }
-        });
+            setCurrent({
+                software: cv.currentSoftware || cv.software || 'paper',
+                version: cv.currentVersion || cv.version || 'latest',
+                eggName: cv.currentEggName || cv.currentSoftware || 'Paper',
+                jarFile: cv.jarFile || 'server.jar',
+            });
+            const activeSw = String(cv.currentSoftware || cv.software || '').toLowerCase();
+            if (activeSw) setSelectedSw(activeSw);
+        }
+        if (foundList.length > 0) setCatalog(foundList);
     }, [serverId]);
 
     useEffect(() => {
+        void loadCurrent();
+    }, [loadCurrent]);
+
+    useEffect(() => {
         if (!selectedSw) return;
+        let cancelled = false;
         setVersions([]);
+        setLoadingVersions(true);
         void apiRequest<any>(`/api/client/minecraft/versions/${encodeURIComponent(selectedSw)}`)
             .then((r) => {
+                if (cancelled) return;
                 const list: string[] = r?.versions || (Array.isArray(r) ? r : []);
                 setVersions(list);
-                setSelectedVer(list[0] || '');
+                setSelectedVer(list[0] || 'latest');
             })
-            .catch(() => setVersions([]));
+            .catch(() => {
+                if (!cancelled) {
+                    setVersions([]);
+                    setSelectedVer('latest');
+                }
+            })
+            .finally(() => {
+                if (!cancelled) setLoadingVersions(false);
+            });
+        return () => {
+            cancelled = true;
+        };
     }, [selectedSw]);
+
+    const swItems = catalog.length > 0 ? catalog : FALLBACK_SOFTWARE_CATALOG;
+    const visibleItems = category === 'all' ? swItems : swItems.filter((sw) => (sw.category || 'plugins') === category);
+    const activeMeta = swItems.find((s) => s.id === selectedSw);
 
     const installSw = async () => {
         setBusy(true);
         try {
-            await apiRequest(`/api/client/servers/${serverId}/software`, {
+            const out = await apiRequest<any>(`/api/client/servers/${serverId}/software`, {
                 method: 'POST',
-                body: JSON.stringify({ software: selectedSw, version: selectedVer || 'latest', wipe: wipeFiles }),
+                body: JSON.stringify({
+                    software: selectedSw,
+                    mcVersion: selectedVer || 'latest',
+                    version: selectedVer || 'latest',
+                    wipeWorld: wipeFiles,
+                    wipe: wipeFiles,
+                }),
             });
-            toast.success(`Installed ${selectedSw} ${selectedVer || 'latest'}! Start your server from Console.`);
+            const installedVer = out?.installedMcVersion || selectedVer || 'latest';
+            setCurrent((prev: any) => ({
+                ...(prev || {}),
+                software: selectedSw,
+                version: installedVer,
+                eggName: activeMeta?.name || selectedSw,
+            }));
+            toast.success(`Installed ${activeMeta?.name || selectedSw} ${installedVer}! Start your server from Console.`);
+            void loadCurrent();
         } catch (err: any) {
             toast.error(err?.message || 'Software switch failed.');
         } finally {
@@ -449,16 +516,26 @@ export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
         }
     };
 
-    const swItems = catalog.length
-        ? catalog
-        : [
-              { id: 'paper', name: 'Paper', description: 'High-performance Spigot fork' },
-              { id: 'purpur', name: 'Purpur', description: 'Paper fork with extra gameplay tuning' },
-              { id: 'fabric', name: 'Fabric', description: 'Lightweight modern mod loader' },
-              { id: 'vanilla', name: 'Vanilla', description: 'Official Mojang Minecraft server' },
-              { id: 'forge', name: 'Forge', description: 'Classic Minecraft mod loader' },
-              { id: 'velocity', name: 'Velocity', description: 'Modern high-speed proxy' },
-          ];
+    const catBadgeStyle = (cat: string): React.CSSProperties => {
+        const colors: Record<string, { bg: string; fg: string }> = {
+            plugins: { bg: 'rgba(16,185,129,0.14)', fg: '#6ee7b7' },
+            mods: { bg: 'rgba(245,158,11,0.14)', fg: '#fcd34d' },
+            hybrid: { bg: 'rgba(236,72,153,0.14)', fg: '#f9a8d4' },
+            proxy: { bg: 'rgba(34,211,238,0.14)', fg: '#67e8f9' },
+            vanilla: { bg: 'rgba(74,222,128,0.14)', fg: '#86efac' },
+        };
+        const c = colors[cat] || colors.plugins;
+        return {
+            fontSize: 9.5,
+            fontWeight: 800,
+            textTransform: 'uppercase',
+            letterSpacing: '0.05em',
+            padding: '2px 6px',
+            borderRadius: 6,
+            background: c.bg,
+            color: c.fg,
+        };
+    };
 
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -469,17 +546,43 @@ export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
                         <div>
                             <div style={{ fontSize: 11, color: 'var(--ac-muted)', textTransform: 'uppercase', fontWeight: 700 }}>Current Engine</div>
                             <div className="ac-h2" style={{ textTransform: 'capitalize' }}>
-                                {current.software || 'paper'} • <span className="ac-mono">{current.version || 'latest'}</span>
+                                {current.eggName || current.software || 'paper'} • <span className="ac-mono">{current.version || 'latest'}</span>
                             </div>
                         </div>
                     </div>
-                    <span className="ac-badge ac-badge-accent">{current.jarFile || 'server.jar'}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span className="ac-badge ac-badge-muted">{swItems.length} Engines Available</span>
+                        <span className="ac-badge ac-badge-accent">{current.jarFile || 'server.jar'}</span>
+                    </div>
                 </div>
             )}
 
+            {/* Category Filter Pills */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {(
+                    [
+                        ['all', `All (${swItems.length})`],
+                        ['plugins', 'Plugins'],
+                        ['mods', 'Mods'],
+                        ['hybrid', 'Mods + Plugins'],
+                        ['proxy', 'Proxies'],
+                        ['vanilla', 'Vanilla'],
+                    ] as const
+                ).map(([key, label]) => (
+                    <button
+                        key={key}
+                        type="button"
+                        onClick={() => setCategory(key)}
+                        className={`ac-btn ac-btn-sm ${category === key ? 'ac-btn-primary' : ''}`}
+                    >
+                        {label}
+                    </button>
+                ))}
+            </div>
+
             <div className="ac-grid-3">
-                {swItems.map((sw: any) => {
-                    const id = sw.id || sw.key || String(sw.name || '').toLowerCase();
+                {visibleItems.map((sw: any) => {
+                    const id = String(sw.id || sw.key || sw.name || '').toLowerCase();
                     const active = selectedSw === id;
                     return (
                         <button
@@ -491,7 +594,7 @@ export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
                                 textAlign: 'left',
                                 cursor: 'pointer',
                                 display: 'flex',
-                                alignItems: 'center',
+                                alignItems: 'flex-start',
                                 gap: 12,
                                 borderColor: active ? 'var(--ac-accent)' : undefined,
                                 background: active ? 'var(--ac-accent-soft)' : undefined,
@@ -499,10 +602,15 @@ export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
                         >
                             <SoftwareBlock software={id} size={34} />
                             <div style={{ flex: 1, minWidth: 0 }}>
-                                <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--ac-text)' }}>{sw.name || id}</div>
-                                <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>{sw.description || sw.tagline || 'Minecraft engine'}</div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                    <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--ac-text)' }}>{sw.name || id}</span>
+                                    {sw.category && <span style={catBadgeStyle(sw.category)}>{sw.category}</span>}
+                                </div>
+                                <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', marginTop: 3, lineHeight: 1.35 }}>
+                                    {sw.description || sw.tagline || 'Minecraft server engine'}
+                                </div>
                             </div>
-                            {active && <CheckCircle2 size={16} style={{ color: 'var(--ac-accent)' }} />}
+                            {active && <CheckCircle2 size={16} style={{ color: 'var(--ac-accent)', flexShrink: 0, marginTop: 2 }} />}
                         </button>
                     );
                 })}
@@ -510,10 +618,18 @@ export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
 
             <div className="ac-card ac-card-pad" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: 12 }}>
                 <div style={{ flex: '1 1 220px' }}>
-                    <label className="ac-label">Minecraft Version for {selectedSw}</label>
-                    <select className="ac-select ac-mono" value={selectedVer} onChange={(e) => setSelectedVer(e.target.value)}>
+                    <label className="ac-label">
+                        Minecraft Version for {activeMeta?.name || selectedSw}
+                        {loadingVersions ? ' (loading…)' : versions.length ? ` (${versions.length} builds)` : ''}
+                    </label>
+                    <select
+                        className="ac-select ac-mono"
+                        value={selectedVer}
+                        disabled={loadingVersions}
+                        onChange={(e) => setSelectedVer(e.target.value)}
+                    >
                         {versions.length === 0 ? (
-                            <option value="latest">latest</option>
+                            <option value="latest">{loadingVersions ? 'Fetching versions…' : 'latest'}</option>
                         ) : (
                             versions.slice(0, 60).map((v) => <option key={v} value={v}>{v}</option>)
                         )}
@@ -521,10 +637,10 @@ export const SoftwareTab: React.FC<{ serverId: string }> = ({ serverId }) => {
                 </div>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: '#fca5a5', cursor: 'pointer', height: 38 }}>
                     <input type="checkbox" checked={wipeFiles} onChange={(e) => setWipeFiles(e.target.checked)} />
-                    Wipe existing files before install
+                    Wipe world &amp; existing files (leave unchecked to keep your world!)
                 </label>
-                <button type="button" className="ac-btn ac-btn-primary" disabled={busy} onClick={() => void installSw()}>
-                    <Download size={14} /> {busy ? 'Installing…' : `Install ${selectedSw}`}
+                <button type="button" className="ac-btn ac-btn-primary" disabled={busy || loadingVersions} onClick={() => void installSw()}>
+                    <Download size={14} /> {busy ? 'Installing…' : `Install ${activeMeta?.name || selectedSw}`}
                 </button>
             </div>
         </div>

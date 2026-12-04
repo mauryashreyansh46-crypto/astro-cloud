@@ -5,6 +5,7 @@ import { backupDatabase, restoreDatabase } from '../backend/src/database/backup'
 import { runMigrations } from '../backend/src/database/migrate';
 import { runSeeders } from '../backend/src/database/seed';
 import { discoverJavaRuntimes, installTemurinJava } from '../backend/src/minecraft/java';
+import { allocateUniqueSubdomainForRecovery } from '../backend/src/network/subdomains';
 
 async function main() {
     const [, , cmd, ...args] = process.argv;
@@ -144,9 +145,115 @@ async function main() {
                 console.log(`Minekube auto-repair complete: ${repaired}/${scanned} server(s) verified & synced.`);
                 break;
             }
+            case 'recover-servers': {
+                const pathMod = await import('node:path');
+                const { config: cfg } = await import('../backend/src/config/index');
+                const { ensureServerDirLinked, getStandardServerScanRoots, scanRootsForDiskServers } = await import(
+                    '../backend/src/minecraft/minekub'
+                );
+                await runMigrations();
+
+                const flag = (key: string) => {
+                    const hit = args.find((a) => a.startsWith(`--${key}=`));
+                    return hit ? hit.slice(key.length + 3) : undefined;
+                };
+                const includeEmpty = args.includes('--include-empty');
+                const nodeId = Number(flag('node') || 1);
+                const customDir = flag('dir');
+
+                const adminUser =
+                    (flag('owner')
+                        ? await db.queryOne<any>('SELECT id, username FROM users WHERE id = ?', [Number(flag('owner'))])
+                        : null) ||
+                    (await db.queryOne<any>('SELECT id, username FROM users WHERE root_admin = 1 ORDER BY id ASC LIMIT 1')) ||
+                    (await db.queryOne<any>('SELECT id, username FROM users ORDER BY id ASC LIMIT 1'));
+                if (!adminUser) throw new Error('No user exists in database. Create an admin first.');
+
+                const eggs = await db.query<any>('SELECT * FROM eggs ORDER BY id ASC');
+                const fallbackEgg = eggs.find((e) => String(e.software_type).toLowerCase() === 'paper') || eggs[0];
+                if (!fallbackEgg) throw new Error('No software eggs found in database. Run seed first.');
+
+                const roots = customDir ? [customDir] : getStandardServerScanRoots(cfg.paths.serversDir);
+                const found = scanRootsForDiskServers(roots);
+                let linked = 0;
+                let skipped = 0;
+
+                for (const item of found) {
+                    if (item.isEmpty && !includeEmpty) {
+                        console.log(`  [skip empty] ${item.uuid} (${item.sizeBytes} B)`);
+                        skipped++;
+                        continue;
+                    }
+                    const exists = await db.queryOne<any>('SELECT id, name FROM servers WHERE uuid = ?', [item.uuid]);
+                    if (exists) {
+                        console.log(`  [already linked] ${item.uuid} -> "${exists.name}" (#${exists.id})`);
+                        skipped++;
+                        continue;
+                    }
+                    if (nodeId === 1) {
+                        ensureServerDirLinked(cfg.paths.serversDir, item.uuid, item.sourceRoot);
+                    }
+                    const egg = eggs.find((e) => String(e.software_type).toLowerCase() === item.software) || fallbackEgg;
+                    let alloc =
+                        (await db.queryOne<any>(
+                            'SELECT * FROM allocations WHERE node_id = ? AND port = ? AND server_id IS NULL LIMIT 1',
+                            [nodeId, item.port]
+                        )) ||
+                        (await db.queryOne<any>(
+                            'SELECT * FROM allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1',
+                            [nodeId]
+                        ));
+                    if (!alloc) {
+                        const used = new Set(
+                            (await db.query<{ port: number }>('SELECT port FROM allocations WHERE node_id = ?', [nodeId])).map((r) => Number(r.port))
+                        );
+                        let p = item.port;
+                        while (used.has(p) && p < 65500) p++;
+                        const ia = await db.execute('INSERT INTO allocations (node_id, ip, port, notes) VALUES (?, ?, ?, ?)', [
+                            nodeId,
+                            '0.0.0.0',
+                            p,
+                            'Recovered via CLI',
+                        ]);
+                        alloc = await db.queryOne<any>('SELECT * FROM allocations WHERE id = ?', [ia.insertId]);
+                    }
+                    let uuidShort = item.uuidShort;
+                    if (await db.queryOne('SELECT id FROM servers WHERE uuidShort = ?', [uuidShort])) {
+                        uuidShort = crypto.randomBytes(4).toString('hex');
+                    }
+                    const recoveredSub = await allocateUniqueSubdomainForRecovery(item.suggestedName, uuidShort);
+                    const ins = await db.execute(
+                        `INSERT INTO servers (
+                            uuid, uuidShort, node_id, name, subdomain, description, status, skip_scripts, owner_id,
+                            memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id,
+                            startup, image, allocation_limit, database_limit, backup_limit,
+                            minekub_enabled, minekub_endpoint, installed_at
+                        ) VALUES (?, ?, ?, ?, ?, 'Recovered from disk (files preserved)', NULL, 1, ?, 2048, 0, 10240, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, 0, NULL, CURRENT_TIMESTAMP)`,
+                        [
+                            item.uuid,
+                            uuidShort,
+                            nodeId,
+                            item.suggestedName,
+                            recoveredSub,
+                            adminUser.id,
+                            alloc.id,
+                            egg.nest_id,
+                            egg.id,
+                            egg.startup,
+                        ]
+                    );
+                    await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [ins.insertId, alloc.id]);
+                    console.log(
+                        `  [RECOVERED] ${item.uuid} -> "${item.suggestedName}" (node=${nodeId}, port=${alloc.port}, sw=${item.software}, mk=${item.minekubEndpoint || 'none'}, size=${Math.round(item.sizeBytes / 1024 / 1024)}MB)`
+                    );
+                    linked++;
+                }
+                console.log(`Recovery done: ${linked} server(s) linked, ${skipped} skipped (owner=${adminUser.username}).`);
+                break;
+            }
             default:
                 console.error(
-                    'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin|create-superadmin|remove-superadmin|repair-minekube>'
+                    'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin|create-superadmin|remove-superadmin|repair-minekube|recover-servers>'
                 );
                 process.exitCode = 1;
         }

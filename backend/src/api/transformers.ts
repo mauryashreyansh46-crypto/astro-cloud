@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { FileEntry } from '../files/fileManager';
 import { buildServerStartupCommand } from '../utils/startup';
+import { formatSubdomainFqdn } from '../network/subdomains';
 
 export function toIso(val: string | Date | null | undefined): string | null {
     if (!val) return null;
@@ -108,7 +109,8 @@ export function transformServer(
     userId: number,
     allocations: any[],
     variables: any[],
-    canReadStartup = true
+    canReadStartup = true,
+    playBaseDomain?: string | null
 ) {
     let eggFeatures: string[] = [];
     try {
@@ -173,9 +175,12 @@ export function transformServer(
             is_installing: server.status === 'installing',
             is_transferring: false,
             skip_scripts: Boolean(server.skip_scripts),
-            minekub_enabled: Boolean(server.minekub_enabled),
-            minekub_endpoint: server.minekub_endpoint || null,
+            subdomain: server.subdomain || null,
+            subdomain_fqdn: formatSubdomainFqdn(server.subdomain, playBaseDomain || server._play_base_domain || null),
+            minekub_enabled: false,
+            minekub_endpoint: null,
             custom_domain: server.custom_domain || null,
+            custom_domain_target: server.custom_domain_target || null,
             cf_tunnel_hostname: server.cf_tunnel_hostname || null,
             relationships: {
                 allocations: {

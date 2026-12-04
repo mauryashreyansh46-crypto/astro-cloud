@@ -5,6 +5,8 @@ import { WebSocket } from 'ws';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { callRemoteNode, getNodeForServer, isRemoteNode } from '../nodes/nodeBridge';
+import { invalidateMcRouterCache } from '../network/mcSubdomainRouter';
+import { checkServerIdentityAvailable, formatSubdomainFqdn, getRoutingSettings, syncCloudflareSrvRecord } from '../network/subdomains';
 import { processManager } from '../processes/ServerProcessManager';
 import { getPanelBrand, parseHexColor } from '../utils/branding';
 import { decryptSecret } from '../utils/crypto';
@@ -251,14 +253,17 @@ class DiscordBotManager {
         const node = await getNodeForServer(srv.node_id);
         if (isRemoteNode(node)) {
             try {
-                const r = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${srv.uuid}/resources`, undefined, { timeoutMs: 3000 });
+                // Keep strictly below Discord's 3-second interaction acknowledgment deadline!
+                const r = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${srv.uuid}/resources`, undefined, { timeoutMs: 1800 });
                 if (r?.state) st = r.state;
             } catch {
                 // keep fallback state
             }
         }
+        const routing = await getRoutingSettings().catch(() => ({ baseDomain: '', routerEnabled: false, routerPort: 25565 }));
+        const subFqdn = formatSubdomainFqdn(srv.subdomain, routing.baseDomain);
         const hostIp = srv.ip && srv.ip !== '0.0.0.0' ? srv.ip : (srv.node_fqdn || '127.0.0.1');
-        const ip = srv.custom_domain || srv.minekub_endpoint || `${hostIp}:${srv.port || 25565}`;
+        const ip = srv.custom_domain || subFqdn || srv.cf_tunnel_hostname || `${hostIp}:${srv.port || 25565}`;
         let expText = 'Lifetime (No Expiry)';
         if (srv.expires_at) {
             const rawExp = srv.expires_at instanceof Date ? srv.expires_at.toISOString() : String(srv.expires_at);
@@ -680,19 +685,25 @@ class DiscordBotManager {
 
         if (cmd === cmds.servers) {
             if (!perms.includes('list_servers')) return;
+            const routing = await getRoutingSettings().catch(() => ({ baseDomain: '' }));
             const rows = isAdmin
                 ? await db.query<any>(
-                      `SELECT s.name, s.uuidShort, s.status, s.minekub_endpoint, s.custom_domain, a.ip, a.port
+                      `SELECT s.name, s.uuidShort, s.status, s.subdomain, s.custom_domain, s.cf_tunnel_hostname, a.ip, a.port
                        FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id ORDER BY s.id DESC LIMIT 20`
                   )
                 : await db.query<any>(
-                      `SELECT s.name, s.uuidShort, s.status, s.minekub_endpoint, s.custom_domain, a.ip, a.port
+                      `SELECT s.name, s.uuidShort, s.status, s.subdomain, s.custom_domain, s.cf_tunnel_hostname, a.ip, a.port
                        FROM servers s LEFT JOIN allocations a ON a.id = s.allocation_id
                        WHERE s.owner_discord_id = ? ORDER BY s.id DESC LIMIT 20`,
                       [authorId]
                   );
             const desc = rows.length
-                ? rows.map((r) => `• **${r.name}** (\`${r.uuidShort}\`) — \`${r.custom_domain || r.minekub_endpoint || `${r.ip}:${r.port}`}\` ${r.status === 'suspended' ? '[SUSPENDED]' : ''}`).join('\n')
+                ? rows
+                      .map((r) => {
+                          const addr = r.custom_domain || formatSubdomainFqdn(r.subdomain, routing.baseDomain) || r.cf_tunnel_hostname || `${r.ip}:${r.port}`;
+                          return `• **${r.name}** (\`${r.uuidShort}\`) — \`${addr}\` ${r.status === 'suspended' ? '[SUSPENDED]' : ''}`;
+                      })
+                      .join('\n')
                 : 'No servers found for your account.';
             await this.sendChannel(token, channelId, {
                 embeds: [{ title: isAdmin ? `${brand.brandName} Servers (All)` : `Your ${brand.brandName} Servers`, color: brand.embedColor, description: desc, footer: { text: brand.embedFooter } }],
@@ -840,6 +851,14 @@ class DiscordBotManager {
                 await this.sendChannel(token, channelId, { content: 'No free port allocations available.' });
                 return;
             }
+            const idCheck = await checkServerIdentityAvailable({ name });
+            if (!idCheck.ok) {
+                const hint = idCheck.suggestion ? ` Try \`${idCheck.suggestion}\` instead.` : '';
+                await this.sendChannel(token, channelId, {
+                    content: `❌ **Name / Subdomain already taken:** ${idCheck.message || 'Please choose a different server name.'}${hint}`,
+                });
+                return;
+            }
             const realNodeId = Number(alloc.node_id || 1);
             const egg =
                 (await db.queryOne<any>('SELECT * FROM eggs WHERE LOWER(software_type) = ?', [sw])) ||
@@ -848,10 +867,12 @@ class DiscordBotManager {
             const expiresAt = days > 0 ? new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 19).replace('T', ' ') : null;
 
             const ins = await db.execute(
-                `INSERT INTO servers (uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id, memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id, startup, image, allocation_limit, database_limit, backup_limit, installed_at, expires_at, owner_discord_id)
-                 VALUES (?, ?, ?, ?, 'Deployed via Discord Bot', 'installing', 0, ?, ?, 0, ?, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP, ?, ?)`,
-                [uuid, uuid.split('-')[0], realNodeId, name, owner.id, ramMb, diskMb, alloc.id, egg.nest_id, egg.id, egg.startup, expiresAt, discordMentionId]
+                `INSERT INTO servers (uuid, uuidShort, node_id, name, subdomain, description, status, skip_scripts, owner_id, memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id, startup, image, allocation_limit, database_limit, backup_limit, installed_at, expires_at, owner_discord_id)
+                 VALUES (?, ?, ?, ?, ?, 'Deployed via Discord Bot', 'installing', 0, ?, ?, 0, ?, 500, 0, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, CURRENT_TIMESTAMP, ?, ?)`,
+                [uuid, uuid.split('-')[0], realNodeId, name, idCheck.label, owner.id, ramMb, diskMb, alloc.id, egg.nest_id, egg.id, egg.startup, expiresAt, discordMentionId]
             );
+            invalidateMcRouterCache();
+            void syncCloudflareSrvRecord({ serverId: ins.insertId, label: idCheck.label, port: Number(alloc.port || 25565) }).catch(() => {});
             const claim = await db.execute('UPDATE allocations SET server_id = ? WHERE id = ? AND server_id IS NULL', [
                 ins.insertId,
                 alloc.id,
@@ -902,6 +923,7 @@ class DiscordBotManager {
                             color: 0x10b981,
                             fields: [
                                 { name: 'Server', value: `${name} (\`${uuid.split('-')[0]}\`)`, inline: true },
+                                ...(idCheck.fqdn ? [{ name: 'Subdomain', value: `\`${idCheck.fqdn}\``, inline: true }] : []),
                                 { name: 'Software', value: `${egg.name} (${mcVer})`, inline: true },
                                 { name: 'Resources', value: `${ramMb} MiB RAM / ${diskMb} MiB Disk`, inline: true },
                                 { name: 'Duration', value: days > 0 ? `${days} Days` : 'Lifetime', inline: true },
@@ -1122,8 +1144,13 @@ class DiscordBotManager {
                         state.presenceTimer = setInterval(() => void this.updatePresence(ws, botId), 30_000);
                         logger.info('Discord bot connected', { botId, username: state.username });
                     } else if (payload.t === 'MESSAGE_CREATE') {
+                        // Fast-skip bot chatter & empty messages BEFORE hitting the database!
+                        const msgData = payload.d;
+                        if (!msgData || msgData.author?.bot || typeof msgData.content !== 'string' || !msgData.content.trim()) {
+                            return;
+                        }
                         void this.getFreshBotRow(botId).then((latest) => {
-                            if (latest) void this.handleCommand(latest, payload.d);
+                            if (latest) void this.handleCommand(latest, msgData);
                         });
                     } else if (payload.t === 'INTERACTION_CREATE') {
                         void this.getFreshBotRow(botId).then((latest) => {

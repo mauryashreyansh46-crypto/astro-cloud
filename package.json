@@ -16,7 +16,7 @@
     "build:ui:dev": "esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --sourcemap --target=es2020",
     "build": "npm run build:ui && npm run lint",
     "lint": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.frontend.json",
-    "test": "tsx --test backend/src/utils/*.test.ts backend/src/files/*.test.ts backend/src/minecraft/*.test.ts backend/src/backups/*.test.ts backend/src/processes/*.test.ts",
+    "test": "tsx --test backend/src/utils/*.test.ts backend/src/files/*.test.ts backend/src/minecraft/*.test.ts backend/src/backups/*.test.ts backend/src/processes/*.test.ts backend/src/network/*.test.ts",
     "clean": "rm -rf dist server.js frontend/public/astro/*.map"
   },
   "dependencies": {

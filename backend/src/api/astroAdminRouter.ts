@@ -6,12 +6,34 @@ import { Request, Response, Router } from 'express';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { discoverJavaRuntimes } from '../minecraft/java';
+import { ensureServerDirLinked, getStandardServerScanRoots, scanRootsForDiskServers } from '../minecraft/minekub';
 import { formatApiError, getRequestHost, isHttpsRequest, isSuperAdminUser, requireAdmin, requireSuperAdmin } from '../middleware/auth';
 import { buildNodeBaseUrl, callRemoteNode, disconnectAgentTunnel, hasActiveAgentTunnel, isRemoteNode } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { logActivity } from '../services/activityService';
 import { botManager } from '../services/botManager';
 import { invalidateBrandCache } from '../utils/branding';
+import { getMcRouterStatus, invalidateMcRouterCache, syncMcRouterFromSettings } from '../network/mcSubdomainRouter';
+import {
+    activatePlayDomain,
+    addPlayDomain,
+    deletePlayDomain,
+    ensureInitialPlayDomain,
+    listPlayDomains,
+    syncAllCustomDomainTargets,
+    updatePlayDomain,
+    verifyPlayDomainDns,
+} from '../network/playDomains';
+import {
+    allocateUniqueSubdomainForRecovery,
+    checkServerIdentityAvailable,
+    deleteCloudflareSrvRecord,
+    formatSubdomainFqdn,
+    getRoutingSettings,
+    invalidateRoutingSettingsCache,
+    saveRoutingSetting,
+    syncCloudflareSrvRecord,
+} from '../network/subdomains';
 import { encryptSecret, maskToken, safeEqual } from '../utils/crypto';
 import { invalidateSiteSettingsCache } from './spaRouter';
 
@@ -513,14 +535,21 @@ router.post('/nodes/:id/allocations', async (req: Request, res: Response) => {
 // Multi-Node Server Management
 // =========================================================================
 
-router.get('/servers', async (_req: Request, res: Response) => {
-    const [servers, nodes, eggs, users, freeAllocations] = await Promise.all([
+router.get('/servers', async (req: Request, res: Response) => {
+    const [servers, nodes, eggs, users, freeAllocations, routing] = await Promise.all([
         db.query<any>(
-            `SELECT s.*, u.username AS owner_username, e.name AS egg_name, e.software_type, n.name AS node_name, a.ip, a.port
+            `SELECT s.*,
+                    u.username AS owner_username,
+                    u.email AS owner_email,
+                    COALESCE(e.name, 'Paper') AS egg_name,
+                    COALESCE(e.software_type, 'paper') AS software_type,
+                    n.name AS node_name,
+                    a.ip,
+                    a.port
              FROM servers s
-             JOIN users u ON u.id = s.owner_id
-             JOIN eggs e ON e.id = s.egg_id
-             JOIN nodes n ON n.id = s.node_id
+             LEFT JOIN users u ON u.id = s.owner_id
+             LEFT JOIN eggs e ON e.id = s.egg_id
+             LEFT JOIN nodes n ON n.id = s.node_id
              LEFT JOIN allocations a ON a.id = s.allocation_id
              ORDER BY s.id DESC`
         ),
@@ -528,8 +557,316 @@ router.get('/servers', async (_req: Request, res: Response) => {
         db.query<any>('SELECT id, name, software_type, nest_id FROM eggs ORDER BY id ASC'),
         db.query<any>("SELECT id, username, email, account_status FROM users WHERE account_status = 'approved' OR root_admin = 1 ORDER BY id ASC"),
         db.query<any>('SELECT * FROM allocations WHERE server_id IS NULL ORDER BY node_id ASC, port ASC'),
+        getRoutingSettings(false, getRequestHost(req)),
     ]);
-    res.json({ servers, nodes, eggs, users, freeAllocations });
+    const enriched = servers.map((s) => ({
+        ...s,
+        subdomain_fqdn: formatSubdomainFqdn(s.subdomain, routing.baseDomain),
+        minekub_enabled: 0,
+        minekub_endpoint: null,
+    }));
+    res.json({
+        servers: enriched,
+        nodes,
+        eggs,
+        users,
+        freeAllocations,
+        routing: {
+            baseDomain: routing.baseDomain,
+            targetHost: routing.targetHost,
+            routerEnabled: routing.routerEnabled,
+            routerPort: routing.routerPort,
+            autoSubdomain: routing.autoSubdomain,
+        },
+    });
+});
+
+// Live check if a server name / subdomain is unique & valid before creating a server
+router.get('/servers/subdomain/check', async (req: Request, res: Response) => {
+    const name = req.query.name !== undefined ? String(req.query.name) : undefined;
+    const subdomain = req.query.subdomain !== undefined ? String(req.query.subdomain) : undefined;
+    const excludeId = req.query.excludeId ? Number(req.query.excludeId) : undefined;
+    const result = await checkServerIdentityAvailable({
+        name,
+        subdomain,
+        excludeServerId: Number.isFinite(excludeId) ? excludeId : undefined,
+        reqHost: getRequestHost(req),
+    });
+    res.json(result);
+});
+
+// Scan Local Node + all connected Remote WS Nodes for unlinked server folders on disk (zero-data-loss recovery!)
+router.get('/servers/discover', async (_req: Request, res: Response) => {
+    const [existingRows, nodes, eggs, users] = await Promise.all([
+        db.query<any>('SELECT id, uuid, uuidShort, name, node_id, owner_id, egg_id FROM servers'),
+        db.query<any>('SELECT * FROM nodes ORDER BY id ASC'),
+        db.query<any>('SELECT id, name, software_type FROM eggs ORDER BY id ASC'),
+        db.query<any>('SELECT id, username, email, root_admin FROM users ORDER BY id ASC'),
+    ]);
+
+    const byUuid = new Map<string, any>();
+    for (const s of existingRows) {
+        byUuid.set(String(s.uuid).toLowerCase(), s);
+    }
+    const nodeIds = new Set(nodes.map((n) => Number(n.id)));
+    const eggIds = new Set(eggs.map((e) => Number(e.id)));
+    const userIds = new Set(users.map((u) => Number(u.id)));
+
+    const orphanDbServers = existingRows.filter(
+        (s) => !nodeIds.has(Number(s.node_id)) || !eggIds.has(Number(s.egg_id)) || !userIds.has(Number(s.owner_id))
+    );
+
+    const discovered: any[] = [];
+    const offlineNodes: Array<{ id: number; name: string; error: string }> = [];
+
+    // 1. Scan Local Node storage roots
+    const localNode = nodes.find((n) => Number(n.id) === 1) || nodes[0];
+    const localNodeId = Number(localNode?.id || 1);
+    const localNodeName = localNode?.name || 'Local Node';
+    const localRoots = getStandardServerScanRoots(config.paths.serversDir);
+    for (const item of scanRootsForDiskServers(localRoots)) {
+        const linked = byUuid.get(item.uuid.toLowerCase()) || null;
+        discovered.push({
+            ...item,
+            nodeId: localNodeId,
+            nodeName: localNodeName,
+            inPrimaryDir: path.resolve(item.sourceRoot) === path.resolve(config.paths.serversDir),
+            running: processManager.getState(item.uuid) !== 'offline',
+            alreadyLinked: Boolean(linked),
+            linkedServer: linked ? { id: linked.id, name: linked.name, node_id: linked.node_id } : null,
+        });
+    }
+
+    // 2. Scan every Remote Node over Reverse WS Tunnel / HTTP agent
+    const remoteNodes = nodes.filter((n) => isRemoteNode(n));
+    await Promise.all(
+        remoteNodes.map(async (node) => {
+            try {
+                const resp = await callRemoteNode<{ servers?: any[]; serversDir?: string }>(
+                    node,
+                    'GET',
+                    '/agent/servers/discover',
+                    undefined,
+                    { timeoutMs: 15_000 }
+                );
+                const list = Array.isArray(resp?.servers) ? resp.servers : [];
+                for (const item of list) {
+                    const linked = byUuid.get(String(item.uuid || '').toLowerCase()) || null;
+                    discovered.push({
+                        ...item,
+                        nodeId: Number(node.id),
+                        nodeName: node.name,
+                        alreadyLinked: Boolean(linked),
+                        linkedServer: linked ? { id: linked.id, name: linked.name, node_id: linked.node_id } : null,
+                    });
+                }
+            } catch (err) {
+                offlineNodes.push({ id: Number(node.id), name: node.name, error: (err as Error).message });
+            }
+        })
+    );
+
+    discovered.sort((a, b) => Number(a.alreadyLinked) - Number(b.alreadyLinked) || (b.sizeBytes || 0) - (a.sizeBytes || 0));
+
+    res.json({
+        ok: true,
+        discovered,
+        unlinkedCount: discovered.filter((d) => !d.alreadyLinked && !d.isEmpty).length,
+        orphanDbServers,
+        offlineNodes,
+        users,
+        nodes: nodes.map((n) => ({ id: n.id, name: n.name, node_type: n.node_type })),
+    });
+});
+
+// Re-link 1 or more discovered disk servers back into DB with ZERO file deletion!
+router.post('/servers/import-disk', async (req: Request, res: Response) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    const defaultOwnerId = Number(req.body?.owner_id || req.user!.id);
+    const defaultMemory = Math.max(256, Number(req.body?.memory ?? 2048));
+    const defaultDisk = Math.max(1024, Number(req.body?.disk ?? 10240));
+    const defaultCpu = Math.max(0, Number(req.body?.cpu ?? 0));
+
+    if (items.length === 0) {
+        res.status(422).json(formatApiError(422, 'ValidationException', 'Select at least one discovered server folder to import.'));
+        return;
+    }
+
+    const owner = await db.queryOne<any>('SELECT id FROM users WHERE id = ?', [defaultOwnerId]);
+    const safeOwnerId = owner ? Number(owner.id) : req.user!.id;
+    const allEggs = await db.query<any>('SELECT * FROM eggs ORDER BY id ASC');
+    const fallbackEgg = allEggs.find((e) => String(e.software_type).toLowerCase() === 'paper') || allEggs[0];
+    if (!fallbackEgg) {
+        res.status(500).json(formatApiError(500, 'ConfigurationException', 'No Minecraft software eggs found in database. Run seeders first.'));
+        return;
+    }
+
+    const imported: Array<{ id: number; uuid: string; name: string; nodeId: number; port: number; minekubEndpoint: string | null }> = [];
+    const skipped: Array<{ uuid: string; reason: string }> = [];
+
+    for (const raw of items) {
+        const uuid = String(raw?.uuid || '').trim();
+        if (!/^[a-zA-Z0-9-]{6,64}$/.test(uuid)) {
+            skipped.push({ uuid: uuid || 'invalid', reason: 'Invalid UUID folder name' });
+            continue;
+        }
+        const exists = await db.queryOne<any>('SELECT id, name FROM servers WHERE uuid = ?', [uuid]);
+        if (exists) {
+            skipped.push({ uuid, reason: `Already linked as "${exists.name}"` });
+            continue;
+        }
+        const nodeId = Number(raw?.nodeId || 1);
+        const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [nodeId]);
+        if (!node) {
+            skipped.push({ uuid, reason: `Node #${nodeId} does not exist` });
+            continue;
+        }
+
+        // Choose a unique uuidShort
+        let uuidShort = uuid.split('-')[0].slice(0, 8);
+        const shortClash = await db.queryOne<any>('SELECT id FROM servers WHERE uuidShort = ?', [uuidShort]);
+        if (shortClash) {
+            uuidShort = crypto.randomBytes(4).toString('hex');
+        }
+
+        const sw = String(raw?.software || 'paper').toLowerCase();
+        const egg = allEggs.find((e) => String(e.software_type || '').toLowerCase() === sw) || fallbackEgg;
+        const desiredPort = Number(raw?.port || 25565);
+        const validDesired = Number.isInteger(desiredPort) && desiredPort >= 1024 && desiredPort <= 65535 ? desiredPort : 25565;
+
+        // Reuse free matching allocation on node, otherwise pick next free allocation, otherwise auto-create one!
+        let alloc =
+            (await db.queryOne<any>(
+                'SELECT * FROM allocations WHERE node_id = ? AND port = ? AND server_id IS NULL LIMIT 1',
+                [nodeId, validDesired]
+            )) ||
+            (await db.queryOne<any>(
+                'SELECT * FROM allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1',
+                [nodeId]
+            ));
+
+        if (!alloc) {
+            const usedPorts = new Set(
+                (await db.query<{ port: number }>('SELECT port FROM allocations WHERE node_id = ?', [nodeId])).map((r) => Number(r.port))
+            );
+            let pick = validDesired;
+            while (usedPorts.has(pick) && pick < 65500) pick++;
+            const insAlloc = await db.execute('INSERT INTO allocations (node_id, ip, port, notes) VALUES (?, ?, ?, ?)', [
+                nodeId,
+                '0.0.0.0',
+                pick,
+                'Auto-assigned during server recovery',
+            ]);
+            alloc = await db.queryOne<any>('SELECT * FROM allocations WHERE id = ?', [insAlloc.insertId]);
+        }
+
+        const itemOwnerId = raw?.owner_id ? Number(raw.owner_id) : safeOwnerId;
+        const srvName = String(raw?.name || raw?.suggestedName || `Recovered ${uuidShort}`).trim().slice(0, 120);
+        const memory = Math.max(256, Number(raw?.memory ?? defaultMemory));
+        const disk = Math.max(1024, Number(raw?.disk ?? defaultDisk));
+        const cpu = Math.max(0, Number(raw?.cpu ?? defaultCpu));
+        const mkEp =
+            typeof raw?.minekubEndpoint === 'string' && raw.minekubEndpoint.trim()
+                ? raw.minekubEndpoint.trim().toLowerCase().slice(0, 190)
+                : null;
+
+        // If discovered in a legacy folder outside the primary servers dir, create a zero-copy symlink so world/plugins load immediately!
+        const sourceRoot = typeof raw?.sourceRoot === 'string' && raw.sourceRoot.trim() ? raw.sourceRoot.trim() : null;
+        if (sourceRoot) {
+            if (isRemoteNode(node)) {
+                await callRemoteNode(node, 'POST', '/agent/servers/link-disk', { uuid, sourceRoot }, { timeoutMs: 8000 }).catch(() => {});
+            } else {
+                ensureServerDirLinked(config.paths.serversDir, uuid, sourceRoot);
+            }
+        }
+
+        const recoveredSub = await allocateUniqueSubdomainForRecovery(srvName, uuidShort);
+        const ins = await db.execute(
+            `INSERT INTO servers (
+                uuid, uuidShort, node_id, name, subdomain, description, status, skip_scripts, owner_id,
+                memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id,
+                startup, image, allocation_limit, database_limit, backup_limit,
+                minekub_enabled, minekub_endpoint, installed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, 0, ?, 500, ?, 0, ?, ?, ?, ?, 'java:auto', 2, 0, 5, 0, NULL, CURRENT_TIMESTAMP)`,
+            [
+                uuid,
+                uuidShort,
+                nodeId,
+                srvName,
+                recoveredSub,
+                'Recovered from disk with existing world & plugin files intact',
+                itemOwnerId,
+                memory,
+                disk,
+                cpu,
+                alloc.id,
+                egg.nest_id,
+                egg.id,
+                String(egg.startup || 'java -Xms128M -Xmx{{SERVER_MEMORY}}M -jar {{SERVER_JARFILE}}'),
+            ]
+        );
+        const serverId = ins.insertId;
+        invalidateMcRouterCache();
+        void syncCloudflareSrvRecord({ serverId, label: recoveredSub, port: Number(alloc.port || 25565) }).catch(() => {});
+        await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [serverId, alloc.id]);
+
+        const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);
+        for (const ev of eggVars) {
+            let val = ev.default_value;
+            if (ev.env_variable === 'SERVER_JARFILE' && raw?.jarFile) {
+                val = path.basename(String(raw.jarFile));
+            }
+            await db.execute('INSERT INTO server_variables (server_id, variable_id, variable_value) VALUES (?, ?, ?)', [
+                serverId,
+                ev.id,
+                val,
+            ]);
+        }
+
+        // If a local server lives in a legacy sibling folder (e.g. storage/node-servers or volumes), inform admin (never move blindly!)
+        imported.push({ id: serverId, uuid, name: srvName, nodeId, port: Number(alloc.port), minekubEndpoint: mkEp });
+    }
+
+    await logActivity({
+        event: 'admin:servers.import-disk',
+        ip: req.ip,
+        actorId: req.user!.id,
+        properties: { importedCount: imported.length, skippedCount: skipped.length },
+    });
+
+    res.json({ ok: true, imported, skipped });
+});
+
+// Repair any DB server row pointing to a missing node/egg/owner so it re-appears safely
+router.post('/servers/repair-links', async (req: Request, res: Response) => {
+    const fallbackNodeId = Number(req.body?.node_id || 1);
+    const fallbackOwnerId = Number(req.body?.owner_id || req.user!.id);
+    const fallbackEgg = await db.queryOne<any>('SELECT id, nest_id FROM eggs ORDER BY id ASC LIMIT 1');
+    const [nodes, eggs, users, allServers] = await Promise.all([
+        db.query<{ id: number }>('SELECT id FROM nodes'),
+        db.query<{ id: number }>('SELECT id FROM eggs'),
+        db.query<{ id: number }>('SELECT id FROM users'),
+        db.query<any>('SELECT id, node_id, egg_id, owner_id FROM servers'),
+    ]);
+    const nodeSet = new Set(nodes.map((r) => Number(r.id)));
+    const eggSet = new Set(eggs.map((r) => Number(r.id)));
+    const userSet = new Set(users.map((r) => Number(r.id)));
+    let repaired = 0;
+    for (const s of allServers) {
+        const nextNode = nodeSet.has(Number(s.node_id)) ? Number(s.node_id) : fallbackNodeId;
+        const nextEgg = eggSet.has(Number(s.egg_id)) ? Number(s.egg_id) : Number(fallbackEgg?.id || 1);
+        const nextOwner = userSet.has(Number(s.owner_id)) ? Number(s.owner_id) : fallbackOwnerId;
+        if (nextNode !== Number(s.node_id) || nextEgg !== Number(s.egg_id) || nextOwner !== Number(s.owner_id)) {
+            await db.execute('UPDATE servers SET node_id = ?, egg_id = ?, owner_id = ? WHERE id = ?', [
+                nextNode,
+                nextEgg,
+                nextOwner,
+                s.id,
+            ]);
+            repaired++;
+        }
+    }
+    res.json({ ok: true, repaired });
 });
 
 router.post('/servers', async (req: Request, res: Response) => {
@@ -553,6 +890,7 @@ router.post('/servers', async (req: Request, res: Response) => {
         start_on_completion,
         minecraft_version: rawMinecraftVersion,
         mc_version: rawMcVersion,
+        subdomain: rawSubdomain,
         description,
     } = req.body || {};
     const minecraft_version = String(rawMinecraftVersion || rawMcVersion || 'latest').trim() || 'latest';
@@ -586,6 +924,27 @@ router.post('/servers', async (req: Request, res: Response) => {
         return;
     }
 
+    // Strict uniqueness enforcement for server name AND auto-generated/custom subdomain
+    const identityCheck = await checkServerIdentityAvailable({
+        name: String(name || '').trim(),
+        subdomain: rawSubdomain !== undefined && String(rawSubdomain).trim() !== '' ? String(rawSubdomain) : undefined,
+        reqHost: getRequestHost(req),
+    });
+    if (!identityCheck.ok) {
+        res.status(409).json({
+            ...formatApiError(
+                409,
+                'ServerIdentityConflictException',
+                identityCheck.message || 'Server name or subdomain is already taken. Please choose a different name.'
+            ),
+            conflictField: identityCheck.conflictField || 'subdomain',
+            suggestion: identityCheck.suggestion || null,
+            label: identityCheck.label,
+            baseDomain: identityCheck.baseDomain,
+        });
+        return;
+    }
+
     const uuid = crypto.randomUUID();
     const uuidShort = uuid.split('-')[0];
     const node = await db.queryOne<any>('SELECT * FROM nodes WHERE id = ?', [alloc.node_id]);
@@ -593,15 +952,16 @@ router.post('/servers', async (req: Request, res: Response) => {
 
     const resIns = await db.execute(
         `INSERT INTO servers (
-            uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id,
+            uuid, uuidShort, node_id, name, subdomain, description, status, skip_scripts, owner_id,
             memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id,
             startup, image, allocation_limit, database_limit, backup_limit, installed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
         [
             uuid,
             uuidShort,
             alloc.node_id,
             String(name).trim(),
+            identityCheck.label,
             String(description || '').trim(),
             skipScripts || isRemoteNode(node) ? null : 'installing',
             skipScripts,
@@ -688,7 +1048,20 @@ router.post('/servers', async (req: Request, res: Response) => {
         }
     }
 
-    res.status(201).json({ ok: true, id: serverId, uuid });
+    invalidateMcRouterCache();
+    void syncCloudflareSrvRecord({
+        serverId,
+        label: identityCheck.label,
+        port: Number(alloc.port || 25565),
+    }).catch(() => {});
+
+    res.status(201).json({
+        ok: true,
+        id: serverId,
+        uuid,
+        subdomain: identityCheck.label,
+        subdomain_fqdn: identityCheck.fqdn,
+    });
 });
 
 router.post('/servers/:id/suspend', async (req: Request, res: Response) => {
@@ -728,6 +1101,10 @@ router.delete('/servers/:id', async (req: Request, res: Response) => {
     }
     await db.execute('UPDATE allocations SET server_id = NULL WHERE server_id = ?', [server.id]);
     await db.execute('DELETE FROM servers WHERE id = ?', [server.id]);
+    invalidateMcRouterCache();
+    if (server.cf_dns_record_id) {
+        void deleteCloudflareSrvRecord(server.cf_dns_record_id).catch(() => {});
+    }
     await Promise.allSettled([
         fs.promises.rm(path.join(config.paths.serversDir, server.uuid), { recursive: true, force: true }),
         fs.promises.rm(path.join(config.paths.backupsDir, server.uuid), { recursive: true, force: true }),
@@ -735,11 +1112,164 @@ router.delete('/servers/:id', async (req: Request, res: Response) => {
     res.json({ ok: true });
 });
 
-router.get('/settings', async (_req: Request, res: Response) => {
-    const rows = await db.query<{ key: string; value: string }>('SELECT `key`, value FROM settings');
+// =========================================================================
+// SUPER-ADMIN ONLY: PLAY DOMAINS MANAGER (Add -> DNS Verify -> 1-Click Switch)
+// =========================================================================
+
+router.get('/domains', async (req: Request, res: Response) => {
+    const superAdmin = isSuperAdminUser(req.user);
+    const data = await listPlayDomains(getRequestHost(req), superAdmin);
+    res.json({ ...data, isSuperAdmin: superAdmin });
+});
+
+router.post('/domains', requireSuperAdmin, async (req: Request, res: Response) => {
+    const out = await addPlayDomain({
+        domain: String(req.body?.domain || ''),
+        label: req.body?.label !== undefined ? String(req.body.label) : undefined,
+        targetHost: req.body?.targetHost !== undefined ? String(req.body.targetHost) : undefined,
+        userId: req.user?.id,
+        reqHost: getRequestHost(req),
+    });
+    if ('error' in out) {
+        res.status(out.status).json(formatApiError(out.status, 'PlayDomainException', out.error));
+        return;
+    }
+    invalidateMcRouterCache();
+    await logActivity({
+        event: 'admin:domain.add',
+        ip: req.ip,
+        actorId: req.user!.id,
+        properties: { domain: out.domain.domain, target_host: out.domain.target_host },
+    });
+    res.status(201).json({ ok: true, domain: out.domain });
+});
+
+router.patch('/domains/:id', requireSuperAdmin, async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'Invalid domain ID.'));
+        return;
+    }
+    const out = await updatePlayDomain(id, {
+        ...(req.body?.label !== undefined ? { label: String(req.body.label) } : {}),
+        ...(req.body?.targetHost !== undefined ? { targetHost: String(req.body.targetHost) } : {}),
+    });
+    if ('error' in out) {
+        res.status(out.status).json(formatApiError(out.status, 'PlayDomainException', out.error));
+        return;
+    }
+    invalidateMcRouterCache();
+    botManager.invalidateAllBotCaches();
+    await logActivity({
+        event: 'admin:domain.update',
+        ip: req.ip,
+        actorId: req.user!.id,
+        properties: {
+            domain: out.domain.domain,
+            target_host: out.domain.target_host,
+            synced_custom_domains: out.syncedCustomDomains,
+        },
+    });
+    res.json({ ok: true, domain: out.domain, syncedCustomDomains: out.syncedCustomDomains });
+});
+
+router.post('/domains/:id/verify', requireSuperAdmin, async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'Invalid domain ID.'));
+        return;
+    }
+    const out = await verifyPlayDomainDns(id);
+    if ('error' in out) {
+        res.status(out.status).json(formatApiError(out.status, 'PlayDomainException', out.error));
+        return;
+    }
+    res.json({ ok: true, ...out.result });
+});
+
+router.post('/domains/:id/activate', requireSuperAdmin, async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'Invalid domain ID.'));
+        return;
+    }
+    const out = await activatePlayDomain(id);
+    if ('error' in out) {
+        res.status(out.status).json(formatApiError(out.status, 'PlayDomainException', out.error));
+        return;
+    }
+    invalidateMcRouterCache();
+    botManager.invalidateAllBotCaches();
+    await logActivity({
+        event: 'admin:domain.activate',
+        ip: req.ip,
+        actorId: req.user!.id,
+        properties: {
+            previous_domain: out.previousDomain,
+            active_domain: out.domain.domain,
+            target_host: out.domain.target_host,
+            updated_custom_domains: out.updatedCustomDomains,
+            total_servers: out.totalServers,
+        },
+    });
+    res.json({
+        ok: true,
+        domain: out.domain,
+        previousDomain: out.previousDomain,
+        totalServers: out.totalServers,
+        updatedCustomDomains: out.updatedCustomDomains,
+        affectedServers: out.affectedServers,
+    });
+});
+
+router.delete('/domains/:id', requireSuperAdmin, async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json(formatApiError(400, 'ValidationException', 'Invalid domain ID.'));
+        return;
+    }
+    const out = await deletePlayDomain(id);
+    if ('error' in out) {
+        res.status(out.status).json(formatApiError(out.status, 'PlayDomainException', out.error));
+        return;
+    }
+    invalidateMcRouterCache();
+    await logActivity({
+        event: 'admin:domain.delete',
+        ip: req.ip,
+        actorId: req.user!.id,
+        properties: { domain_id: id },
+    });
+    res.json({ ok: true });
+});
+
+router.get('/settings', async (req: Request, res: Response) => {
+    const superAdmin = isSuperAdminUser(req.user);
+    await ensureInitialPlayDomain(getRequestHost(req));
+    const [rows, routing] = await Promise.all([
+        db.query<{ key: string; value: string }>('SELECT `key`, value FROM settings'),
+        getRoutingSettings(true, getRequestHost(req)),
+    ]);
     const settings: Record<string, string> = {};
-    for (const r of rows) settings[r.key] = r.value;
-    res.json({ settings });
+    for (const r of rows) {
+        // Never leak encrypted Cloudflare API token back to the browser
+        if (r.key === 'settings:network:cf_api_token') continue;
+        settings[r.key] = r.value;
+    }
+    res.json({
+        settings,
+        isSuperAdmin: superAdmin,
+        routing: {
+            baseDomain: routing.baseDomain,
+            targetHost: routing.targetHost,
+            routerEnabled: routing.routerEnabled,
+            routerPort: routing.routerPort,
+            autoSubdomain: routing.autoSubdomain,
+            cfZoneId: superAdmin ? routing.cfZoneId : '',
+            hasCfToken: routing.hasCfToken,
+        },
+        routerStatus: getMcRouterStatus(),
+    });
 });
 
 router.put('/settings', async (req: Request, res: Response) => {
@@ -777,10 +1307,134 @@ router.put('/settings', async (req: Request, res: Response) => {
             await db.execute('INSERT INTO settings (`key`, value) VALUES (?, ?)', [k, v]);
         }
     }
+
+    // Subdomain, Active Play Domain & Minecraft Hostname Router settings — STRICTLY SUPER ADMIN ONLY!
+    const currentRouting = await getRoutingSettings(true, getRequestHost(req));
+    const superAdmin = isSuperAdminUser(req.user);
+    const hasRoutingMutationAttempt =
+        (req.body?.playBaseDomain !== undefined &&
+            String(req.body.playBaseDomain || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^https?:\/\//i, '')
+                .replace(/\/.*$/, '')
+                .replace(/^\.+|\.+$/g, '') !== (currentRouting.baseDomain || '')) ||
+        (req.body?.playTargetHost !== undefined &&
+            String(req.body.playTargetHost || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^https?:\/\//i, '')
+                .replace(/\/.*$/, '')
+                .replace(/:\d+$/, '') !== (currentRouting.targetHost || '')) ||
+        (req.body?.mcRouterEnabled !== undefined && Boolean(req.body.mcRouterEnabled) !== currentRouting.routerEnabled) ||
+        (req.body?.mcRouterPort !== undefined && (Math.floor(Number(req.body.mcRouterPort) || 25565) !== currentRouting.routerPort)) ||
+        (req.body?.autoSubdomain !== undefined && Boolean(req.body.autoSubdomain) !== currentRouting.autoSubdomain) ||
+        (req.body?.cfZoneId !== undefined && String(req.body.cfZoneId || '').trim() !== (currentRouting.cfZoneId || '')) ||
+        Boolean(req.body?.clearCfToken) ||
+        (typeof req.body?.cfApiToken === 'string' && req.body.cfApiToken.trim().length > 0);
+
+    if (hasRoutingMutationAttempt && !superAdmin) {
+        res.status(403).json(
+            formatApiError(
+                403,
+                'SuperAdminRequiredException',
+                'Only the Protected Super Admin can modify Play Domains, VPS Target IP, or Minecraft Hostname Router settings.'
+            )
+        );
+        return;
+    }
+
+    let touchedRouting = false;
+    let domainOrTargetChanged = false;
+    let nextBaseDomain = currentRouting.baseDomain;
+    let nextTargetHost = currentRouting.targetHost;
+    if (superAdmin) {
+        if (req.body?.playBaseDomain !== undefined) {
+            const cleaned = String(req.body.playBaseDomain || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^https?:\/\//i, '')
+                .replace(/\/.*$/, '')
+                .replace(/^\.+|\.+$/g, '')
+                .slice(0, 180);
+            await saveRoutingSetting('settings:network:base_domain', cleaned);
+            if (cleaned !== currentRouting.baseDomain) domainOrTargetChanged = true;
+            nextBaseDomain = cleaned;
+            touchedRouting = true;
+        }
+        if (req.body?.playTargetHost !== undefined) {
+            const cleaned = String(req.body.playTargetHost || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^https?:\/\//i, '')
+                .replace(/\/.*$/, '')
+                .replace(/:\d+$/, '')
+                .slice(0, 180);
+            await saveRoutingSetting('settings:network:target_host', cleaned);
+            if (cleaned !== currentRouting.targetHost) domainOrTargetChanged = true;
+            nextTargetHost = cleaned;
+            touchedRouting = true;
+        }
+        if (req.body?.mcRouterEnabled !== undefined) {
+            await saveRoutingSetting('settings:network:router_enabled', req.body.mcRouterEnabled ? 'true' : 'false');
+            touchedRouting = true;
+        }
+        if (req.body?.mcRouterPort !== undefined) {
+            const p = Math.floor(Number(req.body.mcRouterPort) || 25565);
+            const clamped = p >= 1024 && p <= 65535 ? p : 25565;
+            await saveRoutingSetting('settings:network:router_port', String(clamped));
+            touchedRouting = true;
+        }
+        if (req.body?.autoSubdomain !== undefined) {
+            await saveRoutingSetting('settings:network:auto_subdomain', req.body.autoSubdomain ? 'true' : 'false');
+            touchedRouting = true;
+        }
+        if (req.body?.cfZoneId !== undefined) {
+            await saveRoutingSetting('settings:network:cf_zone_id', String(req.body.cfZoneId || '').trim().slice(0, 80));
+            touchedRouting = true;
+        }
+        if (req.body?.clearCfToken) {
+            await saveRoutingSetting('settings:network:cf_api_token', '');
+            touchedRouting = true;
+        } else if (typeof req.body?.cfApiToken === 'string' && req.body.cfApiToken.trim().length > 0) {
+            await saveRoutingSetting('settings:network:cf_api_token', req.body.cfApiToken.trim().slice(0, 200), true);
+            touchedRouting = true;
+        }
+    }
+
     invalidateSiteSettingsCache();
     invalidateBrandCache();
+    invalidateRoutingSettingsCache();
+    invalidateMcRouterCache();
     botManager.invalidateAllBotCaches();
-    res.json({ ok: true, appName: cleanName });
+    let updatedCustomDomains = 0;
+    if (domainOrTargetChanged && nextBaseDomain) {
+        // Keep active play_domains row target in sync & auto-update every user custom domain target!
+        await db
+            .execute('UPDATE play_domains SET target_host = ? WHERE is_active = 1', [nextTargetHost || ''])
+            .catch(() => {});
+        const syncRes = await syncAllCustomDomainTargets(nextBaseDomain, nextTargetHost);
+        updatedCustomDomains = syncRes.updatedCustomDomains;
+    }
+    if (touchedRouting) {
+        await syncMcRouterFromSettings();
+    }
+    const routing = await getRoutingSettings(true, getRequestHost(req));
+    res.json({
+        ok: true,
+        appName: cleanName,
+        updatedCustomDomains,
+        routing: {
+            baseDomain: routing.baseDomain,
+            targetHost: routing.targetHost,
+            routerEnabled: routing.routerEnabled,
+            routerPort: routing.routerPort,
+            autoSubdomain: routing.autoSubdomain,
+            cfZoneId: superAdmin ? routing.cfZoneId : '',
+            hasCfToken: routing.hasCfToken,
+        },
+        routerStatus: getMcRouterStatus(),
+    });
 });
 
 router.delete('/allocations/:id', async (req: Request, res: Response) => {

@@ -78,9 +78,9 @@ class DatabaseManager {
 
         fs.mkdirSync(path.dirname(config.db.sqlitePath), { recursive: true });
         this.sqliteDb = new DatabaseSync(config.db.sqlitePath);
-        // Enable WAL mode for high-concurrency non-blocking reads/writes (prevents panel lag!)
+        // Enable WAL mode with lean memory limits so Panel stays tiny & snappy alongside Minecraft on small VPSes
         this.sqliteDb.exec(
-            'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000; PRAGMA mmap_size = 134217728;'
+            'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000; PRAGMA mmap_size = 33554432;'
         );
         try {
             this.sqliteDb.exec(`

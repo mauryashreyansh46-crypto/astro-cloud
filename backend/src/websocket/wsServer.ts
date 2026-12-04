@@ -35,9 +35,9 @@ function sendWs(ws: WebSocket, event: string, args: string[] = []): void {
 
 async function buildRemoteServerMeta(serverId: number) {
     const fullServer = await db.queryOne<any>(
-        `SELECT s.*, e.software_type, a.port AS primary_port
+        `SELECT s.*, COALESCE(e.software_type, 'paper') AS software_type, a.port AS primary_port
          FROM servers s
-         JOIN eggs e ON e.id = s.egg_id
+         LEFT JOIN eggs e ON e.id = s.egg_id
          LEFT JOIN allocations a ON a.id = s.allocation_id
          WHERE s.id = ?`,
         [serverId]

@@ -285,14 +285,14 @@ export const AuthView: React.FC<Props> = ({
                         Command every realm from one obsidian console.
                     </h1>
                     <p style={{ color: 'var(--ac-muted)', fontSize: 15, lineHeight: 1.65, margin: '0 0 32px' }}>
-                        Deploy Paper, Purpur, Fabric, Forge, and Velocity servers across local and NAT-tunnelled remote VPS
-                        nodes with real-time telemetry, Minekube Connect auto-sync, Modrinth installs, and encrypted Discord bots.
+                        Deploy 15+ Minecraft engines across local and NAT-tunnelled remote VPS nodes with automatic server
+                        subdomains, custom DNS verification, Modrinth installs, and encrypted Discord bots.
                     </p>
 
                     <div className="ac-grid-2" style={{ gap: 12 }}>
                         {[
                             { icon: <Globe2 size={16} />, title: 'Reverse WS Nodes', desc: 'Control remote VPS nodes behind NAT with zero open ports.' },
-                            { icon: <Zap size={16} />, title: 'Minekube Connect v4', desc: 'One-click cracked & premium sync with token manager.' },
+                            { icon: <Zap size={16} />, title: 'Auto Subdomains & DNS', desc: 'Instant unique subdomains, hostname router & custom domains.' },
                             { icon: <Cpu size={16} />, title: 'Live /proc Metrics', desc: 'True CPU, RAM, disk, uptime & TPS with 50ms log batching.' },
                             { icon: <ShieldCheck size={16} />, title: 'Hardened v4 Core', desc: 'AES-256-GCM bot secrets, SSRF guards, TOTP 2FA & RBAC.' },
                         ].map((f, i) => (

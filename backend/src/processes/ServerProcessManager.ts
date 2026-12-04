@@ -16,7 +16,7 @@ import { playerManager } from '../minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
 import { getPanelBrand } from '../utils/branding';
 import { logger } from '../utils/logger';
-import { buildSafeServerJavaArgs } from '../utils/startup';
+import { buildSafeServerJavaArgs, detectHostMemoryLimitMb, protectHostFromChildProcess, tuneLowCpuPaperSpark } from '../utils/startup';
 
 export type ServerPowerState = 'offline' | 'starting' | 'running' | 'stopping';
 
@@ -382,9 +382,14 @@ class ServerProcessManager {
 
     private async loadServerContext(serverId: number) {
         const server = await db.queryOne<any>(
-            `SELECT s.*, e.software_type, e.config_stop, e.config_startup, a.port AS primary_port, a.ip AS primary_ip
+            `SELECT s.*,
+                    COALESCE(e.software_type, 'paper') AS software_type,
+                    COALESCE(e.config_stop, 'stop') AS config_stop,
+                    COALESCE(e.config_startup, '{}') AS config_startup,
+                    a.port AS primary_port,
+                    a.ip AS primary_ip
              FROM servers s
-             JOIN eggs e ON e.id = s.egg_id
+             LEFT JOIN eggs e ON e.id = s.egg_id
              LEFT JOIN allocations a ON a.id = s.allocation_id
              WHERE s.id = ?`,
             [serverId]
@@ -567,6 +572,14 @@ class ServerProcessManager {
             await this.installServer(serverId);
         }
 
+        // Reserve headroom for OS + Panel + Discord bot + cloudflared + JVM off-heap metaspace so starting a local server NEVER OOM-kills the panel!
+        const physicalHostMb = detectHostMemoryLimitMb();
+        const panelReserveMb = Math.max(512, Math.floor(physicalHostMb * 0.25));
+        const panelSafeHostMb = Math.max(512, physicalHostMb - panelReserveMb);
+
+        // Disable Paper's auto-start Spark background profiler on 1-2 vCPU / <=4GB VPSes to eliminate SparksFly 10s freeze warnings
+        tuneLowCpuPaperSpark(serverDir, server.software_type || 'paper');
+
         // Build safe Java arguments without shell execution; cap heap safely and disable JLine/ANSI for piped stdin
         const jvmArgs = buildSafeServerJavaArgs(
             server.startup,
@@ -577,17 +590,13 @@ class ServerProcessManager {
                 SERVER_PORT: server.primary_port || 25565,
             },
             Number(server.memory || 0),
-            { disableJline: true }
+            { disableJline: true, hostMemoryMb: panelSafeHostMb }
         );
 
         managed.state = 'starting';
         managed.stopRequested = false;
         managed.startedAt = Date.now();
         this.emit(server.uuid, 'status', 'starting');
-
-        await ensureMinekubeAutoInstalled(server.uuid, serverDir, server.software_type || 'paper', (line) => {
-            this.appendLog(server.uuid, managed, line, 'daemon message');
-        });
 
         // Auto-boot any saved Cloudflare Zero Trust tunnel for this server
         void bootSavedCfTunnel(server.uuid).catch(() => {});
@@ -622,9 +631,13 @@ class ServerProcessManager {
             });
             probe.listen(targetPort, '0.0.0.0');
         });
-        if (portInUse && process.platform !== 'win32') {
+        if (portInUse && process.platform !== 'win32' && targetPort >= 1024 && targetPort !== config.port) {
             try {
-                execSync(`fuser -k ${targetPort}/tcp 2>/dev/null || lsof -ti :${targetPort} | xargs -r kill -9 2>/dev/null || true`, { stdio: 'ignore' });
+                // Only kill orphan processes on non-panel ports (never kill the panel itself!)
+                execSync(
+                    `for p in $(lsof -ti :${targetPort} 2>/dev/null || fuser ${targetPort}/tcp 2>/dev/null); do [ "$p" != "${process.pid}" ] && grep -qi java /proc/$p/cmdline 2>/dev/null && kill -9 "$p" 2>/dev/null; done || true`,
+                    { stdio: 'ignore', timeout: 3000 }
+                );
                 await new Promise((r) => setTimeout(r, 400));
             } catch {
                 // ignore
@@ -659,6 +672,7 @@ class ServerProcessManager {
 
         managed.process = child;
         if (child.pid) {
+            protectHostFromChildProcess(child.pid);
             try { fs.writeFileSync(path.join(serverDir, '.astro.pid'), String(child.pid)); } catch {}
         }
 

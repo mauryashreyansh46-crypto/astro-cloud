@@ -332,13 +332,56 @@ export function getMinekubeDiagnostics(serverDir: string): MinekubeDiagnostics {
     };
 }
 
-export function ingestMinekubeLogLine(serverUuid: string, rawLine: string, skipDbUpdate = false): string | null {
+const INVALID_ENDPOINT_NAMES = new Set(['null', 'none', 'nil', 'true', 'false', 'default', 'example', 'endpoint', '~']);
+
+function normalizeEndpointDomain(raw: string | null | undefined): string | null {
+    const clean = String(raw || '').trim().replace(/^["']|["']$/g, '').toLowerCase();
+    if (!clean || INVALID_ENDPOINT_NAMES.has(clean)) return null;
+    if (/^[a-z0-9][a-z0-9-]{0,62}\.play\.minekube\.(?:net|com)$/.test(clean)) {
+        return clean;
+    }
+    const stripped = clean.replace(/\.play\.minekube\.(?:net|com)$/i, '');
+    if (!stripped || INVALID_ENDPOINT_NAMES.has(stripped)) return null;
+    if (/^[a-z0-9][a-z0-9-]{1,48}$/.test(stripped)) {
+        return `${stripped}.play.minekube.net`;
+    }
+    return null;
+}
+
+export function extractMinekubeEndpointFromLine(rawLine: string): string | null {
     const line = rawLine.replace(/\u001b\[[0-9;]*m/g, '').trim();
     if (!line) return null;
 
-    const match = line.match(/([a-z0-9][a-z0-9-]*\.play\.minekube\.net)/i);
-    if (match) {
-        const endpoint = match[1].toLowerCase();
+    // 1. Direct `<name>.play.minekube.net` / `.com` address
+    const domainMatch = line.match(/([a-z0-9][a-z0-9-]{0,62}\.play\.minekube\.(?:net|com))/i);
+    if (domainMatch) {
+        return domainMatch[1].toLowerCase();
+    }
+
+    // 2. `/browser join <endpoint>` (cracked.minekube.net hint printed by connect-java)
+    const browserMatch = line.match(/\/browser\s+join\s+([a-z0-9][a-z0-9-]{1,48})/i);
+    if (browserMatch) {
+        return normalizeEndpointDomain(browserMatch[1]);
+    }
+
+    // 3. Connect plugin log lines like `Connected to Minekube Connect! ... endpoint="my-smp"` or `endpoint: my-smp`
+    if (/minekube|\[connect\]|connect-java/i.test(line)) {
+        const epMatch = line.match(/\bendpoint(?:\s+name)?\s*[=:]\s*["'`]?([a-z0-9][a-z0-9-]{1,48})["'`]?/i);
+        if (epMatch) {
+            return normalizeEndpointDomain(epMatch[1]);
+        }
+        const quoteMatch = line.match(/\bconnected\s+endpoint\s+["'`]([a-z0-9][a-z0-9-]{1,48})["'`]/i);
+        if (quoteMatch) {
+            return normalizeEndpointDomain(quoteMatch[1]);
+        }
+    }
+
+    return null;
+}
+
+export function ingestMinekubeLogLine(serverUuid: string, rawLine: string, skipDbUpdate = false): string | null {
+    const endpoint = extractMinekubeEndpointFromLine(rawLine);
+    if (endpoint) {
         if (detectedEndpoints.get(serverUuid) !== endpoint) {
             detectedEndpoints.set(serverUuid, endpoint);
             if (!skipDbUpdate) {
@@ -351,6 +394,31 @@ export function ingestMinekubeLogLine(serverUuid: string, rawLine: string, skipD
             }
         }
         return endpoint;
+    }
+    return null;
+}
+
+export function readEndpointFromLatestLog(serverDir: string): string | null {
+    const logPath = path.join(serverDir, 'logs', 'latest.log');
+    try {
+        if (!fs.existsSync(logPath)) return null;
+        const st = fs.statSync(logPath);
+        if (st.size === 0) return null;
+        const maxBytes = 64 * 1024;
+        const start = Math.max(0, st.size - maxBytes);
+        const len = st.size - start;
+        const fd = fs.openSync(logPath, 'r');
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, start);
+        fs.closeSync(fd);
+        const lines = buf.toString('utf8').split(/\r?\n/);
+        // Scan backwards so the newest assigned endpoint wins
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const ep = extractMinekubeEndpointFromLine(lines[i]);
+            if (ep) return ep;
+        }
+    } catch {
+        // ignore unreadable latest.log
     }
     return null;
 }
@@ -392,16 +460,312 @@ function readSafeConfigYaml(serverDir: string): string | null {
     }
 }
 
-function readCustomEndpointName(serverDir: string): string | null {
+export function readCustomEndpointName(serverDir: string): string | null {
     const cfgPath = path.join(serverDir, 'plugins', 'connect', 'config.yml');
     if (!fs.existsSync(cfgPath)) return null;
     try {
         const raw = fs.readFileSync(cfgPath, 'utf8');
-        const m = raw.match(/^\s*endpoint:\s*["']?([a-zA-Z0-9_-]+)["']?/m);
-        return m ? m[1] : null;
+        const m = raw.match(/^\s*endpoint:\s*["']?([a-zA-Z0-9._-]+)["']?\s*(?:#.*)?$/m);
+        if (!m) return null;
+        const val = m[1].trim().replace(/\.play\.minekube\.(?:net|com)$/i, '');
+        if (!val || INVALID_ENDPOINT_NAMES.has(val.toLowerCase())) return null;
+        return val.toLowerCase();
     } catch {
         return null;
     }
+}
+
+export function getLiveServerNetworkHints(
+    serverUuid: string,
+    serverDir: string,
+    dbEndpoint?: string | null
+): { minekub_endpoint: string | null; bore_endpoint: string | null; online_mode: boolean } {
+    let ep = detectedEndpoints.get(serverUuid) || null;
+    if (!ep && fs.existsSync(serverDir)) {
+        const cfgName = readCustomEndpointName(serverDir);
+        if (cfgName) {
+            ep = `${cfgName}.play.minekube.net`;
+        } else {
+            const fromLog = readEndpointFromLatestLog(serverDir);
+            if (fromLog) {
+                detectedEndpoints.set(serverUuid, fromLog);
+                ep = fromLog;
+            }
+        }
+    }
+    if (!ep && dbEndpoint) {
+        ep = normalizeEndpointDomain(dbEndpoint) || dbEndpoint;
+    }
+    return {
+        minekub_endpoint: ep,
+        bore_endpoint: boreEndpoints.get(serverUuid) || null,
+        online_mode: fs.existsSync(serverDir) ? readServerOnlineMode(serverDir) : true,
+    };
+}
+
+export interface DiscoveredDiskServer {
+    uuid: string;
+    uuidShort: string;
+    dir: string;
+    sourceRoot: string;
+    suggestedName: string;
+    motd: string | null;
+    port: number;
+    onlineMode: boolean;
+    software: string;
+    jarFile: string | null;
+    hasJar: boolean;
+    hasWorld: boolean;
+    hasPlugins: boolean;
+    pluginCount: number;
+    minekubEndpoint: string | null;
+    hasMinekubeToken: boolean;
+    sizeBytes: number;
+    isEmpty: boolean;
+    modifiedAt: string;
+}
+
+function quickDirSize(dir: string, maxFiles = 25_000): number {
+    let total = 0;
+    const stack = [dir];
+    let visited = 0;
+    while (stack.length > 0 && visited < maxFiles) {
+        const cur = stack.pop()!;
+        let entries: fs.Dirent[];
+        try {
+            entries = fs.readdirSync(cur, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        for (const e of entries) {
+            visited++;
+            if (e.isSymbolicLink()) continue;
+            const full = path.join(cur, e.name);
+            try {
+                if (e.isDirectory()) stack.push(full);
+                else if (e.isFile()) total += fs.statSync(full).size;
+            } catch {}
+        }
+    }
+    return total;
+}
+
+export function inspectServerDirectory(serverDir: string, uuid: string, sourceRoot = ''): DiscoveredDiskServer {
+    const cleanUuid = String(uuid).trim();
+    const uuidShort = cleanUuid.split('-')[0].slice(0, 8);
+    let port = 25565;
+    let motd: string | null = null;
+    const propsPath = path.join(serverDir, 'server.properties');
+    if (fs.existsSync(propsPath)) {
+        try {
+            const raw = fs.readFileSync(propsPath, 'utf8');
+            const pm = raw.match(/^server-port\s*=\s*(\d+)/m);
+            if (pm) {
+                const parsed = Number(pm[1]);
+                if (parsed >= 1024 && parsed <= 65535) port = parsed;
+            }
+            const mm = raw.match(/^motd\s*=\s*(.*)$/m);
+            if (mm && mm[1].trim()) {
+                motd = mm[1]
+                    .trim()
+                    .replace(/\\u00a7[0-9a-fk-or]/gi, '')
+                    .replace(/§[0-9a-fk-or]/gi, '')
+                    .replace(/\\n/g, ' ')
+                    .trim()
+                    .slice(0, 80);
+            }
+        } catch {}
+    }
+
+    let jarFile: string | null = null;
+    try {
+        const topFiles = fs.readdirSync(serverDir);
+        if (topFiles.includes('server.jar')) jarFile = 'server.jar';
+        else jarFile = topFiles.find((f) => /\.jar$/i.test(f)) || null;
+    } catch {}
+
+    let software = 'paper';
+    if (fs.existsSync(path.join(serverDir, 'velocity.toml'))) software = 'velocity';
+    else if (fs.existsSync(path.join(serverDir, 'purpur.yml'))) software = 'purpur';
+    else if (fs.existsSync(path.join(serverDir, 'config', 'paper-global.yml')) || fs.existsSync(path.join(serverDir, 'paper.yml'))) software = 'paper';
+    else if (fs.existsSync(path.join(serverDir, '.fabric')) || fs.existsSync(path.join(serverDir, 'mods'))) software = 'fabric';
+    else if (fs.existsSync(path.join(serverDir, 'run.sh')) && fs.existsSync(path.join(serverDir, 'libraries', 'net', 'minecraftforge'))) software = 'forge';
+    else if (fs.existsSync(path.join(serverDir, 'spigot.yml'))) software = 'spigot';
+    else if (fs.existsSync(path.join(serverDir, 'config.yml')) && !fs.existsSync(propsPath)) software = 'bungeecord';
+    else if (fs.existsSync(path.join(serverDir, 'server.jar')) && !fs.existsSync(path.join(serverDir, 'plugins'))) software = 'vanilla';
+
+    const hasWorld =
+        fs.existsSync(path.join(serverDir, 'world', 'level.dat')) ||
+        fs.existsSync(path.join(serverDir, 'world_nether')) ||
+        fs.existsSync(path.join(serverDir, 'world'));
+
+    let pluginCount = 0;
+    const pDir = path.join(serverDir, software === 'fabric' || software === 'forge' ? 'mods' : 'plugins');
+    if (fs.existsSync(pDir)) {
+        try {
+            pluginCount = fs.readdirSync(pDir).filter((f) => /\.jar$/i.test(f)).length;
+        } catch {}
+    }
+
+    const hints = getLiveServerNetworkHints(cleanUuid, serverDir);
+    const sizeBytes = quickDirSize(serverDir);
+    const hasJar = Boolean(jarFile || fs.existsSync(path.join(serverDir, 'run.sh')));
+    const isEmpty = !hasJar && !hasWorld && pluginCount === 0 && sizeBytes < 256 * 1024;
+
+    const epShort = hints.minekub_endpoint ? hints.minekub_endpoint.replace(/\.play\.minekube\.(?:net|com)$/i, '') : null;
+    const cleanMotd =
+        motd && !/^a minecraft server/i.test(motd) && !/^astro cloud server/i.test(motd) ? motd.slice(0, 48) : null;
+    const suggestedName = cleanMotd || (epShort ? `Server (${epShort})` : `Recovered ${uuidShort}`);
+
+    let modifiedAt = new Date().toISOString();
+    try {
+        modifiedAt = fs.statSync(serverDir).mtime.toISOString();
+    } catch {}
+
+    return {
+        uuid: cleanUuid,
+        uuidShort,
+        dir: serverDir,
+        sourceRoot,
+        suggestedName,
+        motd,
+        port,
+        onlineMode: hints.online_mode,
+        software,
+        jarFile,
+        hasJar,
+        hasWorld,
+        hasPlugins: pluginCount > 0,
+        pluginCount,
+        minekubEndpoint: hints.minekub_endpoint,
+        hasMinekubeToken: hasMinekubeToken(serverDir),
+        sizeBytes,
+        isEmpty,
+        modifiedAt,
+    };
+}
+
+/**
+ * Standard + legacy server storage directories checked during zero-data-loss recovery
+ * on both the main panel VPS (Local Node) and remote worker VPSes (`astro-node`).
+ */
+export function getStandardServerScanRoots(primaryDir: string, cwd = process.cwd()): string[] {
+    const candidates = [
+        primaryDir,
+        path.resolve(cwd, 'storage', 'servers'),
+        path.resolve(cwd, 'storage', 'node-servers'),
+        path.resolve(cwd, 'volumes'),
+        path.resolve(cwd, 'servers'),
+        '/root/astro-cloud/storage/servers',
+        '/root/astro-cloud/storage/node-servers',
+        '/root/astro-cloud/volumes',
+        '/root/ptero-js/storage/servers',
+        '/root/ptero-js/storage/node-servers',
+        '/root/ptero-js/volumes',
+        '/opt/astro-cloud/storage/servers',
+        '/opt/astro-cloud/storage/node-servers',
+        '/opt/ptero-js/storage/servers',
+        '/opt/ptero-js/storage/node-servers',
+        '/var/lib/pterodactyl/volumes',
+        '/home/ptero-js/storage/servers',
+    ];
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const c of candidates) {
+        if (!c) continue;
+        const abs = path.resolve(c);
+        if (seen.has(abs)) continue;
+        seen.add(abs);
+        unique.push(abs);
+    }
+    return unique;
+}
+
+/**
+ * Safely symlinks a recovered server folder found in a trusted legacy scan root
+ * into the active `primaryDir/<uuid>` with ZERO file copy and ZERO data deletion.
+ */
+export function ensureServerDirLinked(
+    primaryDir: string,
+    uuid: string,
+    sourceRoot?: string | null
+): { linked: boolean; targetDir: string; reason?: string } {
+    const cleanPrimary = path.resolve(primaryDir);
+    const targetDir = path.join(cleanPrimary, uuid);
+    if (!/^[a-zA-Z0-9-]{6,64}$/.test(uuid)) {
+        return { linked: false, targetDir, reason: 'invalid_uuid' };
+    }
+    if (fs.existsSync(targetDir)) {
+        return { linked: false, targetDir, reason: 'already_exists' };
+    }
+    if (!sourceRoot || typeof sourceRoot !== 'string') {
+        return { linked: false, targetDir, reason: 'no_source_root' };
+    }
+    const cleanSourceRoot = path.resolve(sourceRoot);
+    if (cleanSourceRoot === cleanPrimary) {
+        return { linked: false, targetDir, reason: 'same_root' };
+    }
+    // Strict allowlist check so only known panel/node server directories can ever be linked
+    const allowed = new Set(getStandardServerScanRoots(cleanPrimary).map((r) => path.resolve(r)));
+    if (!allowed.has(cleanSourceRoot)) {
+        return { linked: false, targetDir, reason: 'untrusted_root' };
+    }
+    const srcDir = path.join(cleanSourceRoot, uuid);
+    if (!fs.existsSync(srcDir)) {
+        return { linked: false, targetDir, reason: 'source_missing' };
+    }
+    try {
+        if (!fs.statSync(srcDir).isDirectory()) {
+            return { linked: false, targetDir, reason: 'not_directory' };
+        }
+        fs.mkdirSync(cleanPrimary, { recursive: true });
+        fs.symlinkSync(srcDir, targetDir, 'dir');
+        return { linked: true, targetDir };
+    } catch (err) {
+        return { linked: false, targetDir, reason: (err as Error).message };
+    }
+}
+
+export function scanRootsForDiskServers(roots: string[]): DiscoveredDiskServer[] {
+    const seen = new Map<string, DiscoveredDiskServer>();
+    const checkedRoots = new Set<string>();
+    for (const rawRoot of roots) {
+        if (!rawRoot) continue;
+        const root = path.resolve(rawRoot);
+        if (!fs.existsSync(root)) continue;
+        let realRoot = root;
+        try {
+            realRoot = fs.realpathSync(root);
+        } catch {
+            // keep resolved root
+        }
+        if (checkedRoots.has(realRoot)) continue;
+        checkedRoots.add(realRoot);
+        let entries: fs.Dirent[];
+        try {
+            entries = fs.readdirSync(root, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        for (const e of entries) {
+            if (!e.isDirectory() && !e.isSymbolicLink()) continue;
+            // Match UUID or hex/alphanumeric server folder names (skip hidden/system dirs)
+            if (e.name.startsWith('.') || !/^[a-zA-Z0-9-]{6,64}$/.test(e.name)) continue;
+            const full = path.join(root, e.name);
+            try {
+                if (!fs.statSync(full).isDirectory()) continue;
+            } catch {
+                continue;
+            }
+            const info = inspectServerDirectory(full, e.name, root);
+            const prev = seen.get(info.uuid);
+            // Prefer primary (first-listed) root when sizes match; otherwise prefer larger populated folder
+            if (!prev || info.sizeBytes > prev.sizeBytes) {
+                seen.set(info.uuid, info);
+            }
+        }
+    }
+    return Array.from(seen.values()).sort((a, b) => b.sizeBytes - a.sizeBytes);
 }
 
 export function getMinekubeStatus(
@@ -417,16 +781,23 @@ export function getMinekubeStatus(
     const customName = readCustomEndpointName(serverDir);
     const configExists = fs.existsSync(path.join(serverDir, 'plugins', 'connect', 'config.yml'));
     const diagnostics = getMinekubeDiagnostics(serverDir);
+    const logEndpoint = !detectedEndpoints.get(serverUuid) && !customName ? readEndpointFromLatestLog(serverDir) : null;
+    if (logEndpoint) {
+        detectedEndpoints.set(serverUuid, logEndpoint);
+    }
     const liveEndpoint =
         detectedEndpoints.get(serverUuid) ||
+        (customName ? `${customName}.play.minekube.net` : null) ||
         dbEndpoint ||
-        (customName ? `${customName}.play.minekube.net` : null);
+        null;
+    const effectiveCustomName =
+        customName || (liveEndpoint ? liveEndpoint.replace(/\.play\.minekube\.(?:net|com)$/i, '') : null);
     return {
         installed: Boolean(jarFile),
         enabled: Boolean(jarFile) || Boolean(dbEnabled),
         jarFile,
         endpoint: liveEndpoint,
-        customName,
+        customName: effectiveCustomName,
         customDomain: customDomain || null,
         cfTunnelHostname: cfTunnelHostname || null,
         cfTunnelActive: cfTunnelProcs.has(serverUuid),
@@ -450,7 +821,7 @@ export async function ensureMinekubeAutoInstalled(
     skipDbUpdate = false
 ): Promise<void> {
     const sw = softwareType.toLowerCase();
-    if (!['paper', 'purpur', 'folia', 'spigot', 'velocity', 'bungeecord'].includes(sw)) {
+    if (!['paper', 'purpur', 'leaf', 'pufferfish', 'folia', 'spigot', 'arclight', 'mohist', 'velocity', 'bungeecord'].includes(sw)) {
         return;
     }
     if (findMinekubeJar(serverDir)) {

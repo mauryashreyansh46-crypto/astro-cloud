@@ -7,6 +7,8 @@ import { config } from '../config/index';
 import { db } from '../database/connection';
 import { discoverJavaRuntimes } from '../minecraft/java';
 import { ensureCsrfCookie, requireAdmin, sha256Hex } from '../middleware/auth';
+import { invalidateMcRouterCache } from '../network/mcSubdomainRouter';
+import { checkServerIdentityAvailable } from '../network/subdomains';
 import { processManager } from '../processes/ServerProcessManager';
 import { gravatarUrl } from './transformers';
 
@@ -456,20 +458,27 @@ router.post('/servers/new', async (req: Request, res: Response) => {
         return Number.isFinite(n) && n >= 0 ? Math.floor(n) : defaultVal;
     };
 
+    const idCheck = await checkServerIdentityAvailable({ name: String(name).trim() });
+    if (!idCheck.ok) {
+        res.status(409).send(idCheck.message || 'Server name or subdomain already exists. Choose another name.');
+        return;
+    }
+
     const uuid = crypto.randomUUID();
     const uuidShort = uuid.split('-')[0];
     const skipScripts = skip_scripts === '1' ? 1 : 0;
 
     const resIns = await db.execute(
         `INSERT INTO servers (
-            uuid, uuidShort, node_id, name, description, status, skip_scripts, owner_id,
+            uuid, uuidShort, node_id, name, subdomain, description, status, skip_scripts, owner_id,
             memory, swap, disk, io, cpu, oom_disabled, allocation_id, nest_id, egg_id,
             startup, image, allocation_limit, database_limit, backup_limit, installed_at
-        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 500, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?, 500, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
             uuid,
             uuidShort,
             String(name).trim(),
+            idCheck.label,
             String(description || ''),
             skipScripts ? null : 'installing',
             skipScripts,
@@ -490,6 +499,7 @@ router.post('/servers/new', async (req: Request, res: Response) => {
     );
     const serverId = resIns.insertId;
     await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [serverId, alloc.id]);
+    invalidateMcRouterCache();
 
     // Populate server_variables from egg_variables
     const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);

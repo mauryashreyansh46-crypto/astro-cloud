@@ -102,12 +102,13 @@ export const AstroLogoMark: React.FC<{ size?: number; logoUrl?: string }> = ({ s
 
 export const SoftwareBlock: React.FC<{ software?: string; size?: number }> = ({ software = '', size = 34 }) => {
     const s = software.toLowerCase();
-    if (s.includes('purpur')) return <IsoBlock size={size} variant="amethyst" />;
-    if (s.includes('forge') || s.includes('neo')) return <IsoBlock size={size} variant="gold" />;
-    if (s.includes('fabric')) return <IsoBlock size={size} variant="sakura" />;
-    if (s.includes('velocity') || s.includes('bungee') || s.includes('waterfall')) return <IsoBlock size={size} variant="sculk" />;
-    if (s.includes('vanilla')) return <IsoBlock size={size} variant="grass" />;
+    if (s.includes('purpur') || s.includes('quilt')) return <IsoBlock size={size} variant="amethyst" />;
+    if (s.includes('forge') || s.includes('neo') || s.includes('mohist')) return <IsoBlock size={size} variant="gold" />;
+    if (s.includes('fabric') || s.includes('arclight')) return <IsoBlock size={size} variant="sakura" />;
+    if (s.includes('velocity') || s.includes('bungee') || s.includes('waterfall') || s.includes('folia')) return <IsoBlock size={size} variant="sculk" />;
+    if (s.includes('vanilla') || s.includes('leaf')) return <IsoBlock size={size} variant="grass" />;
     if (s.includes('spigot') || s.includes('nether')) return <IsoBlock size={size} variant="nether" />;
+    if (s.includes('pufferfish')) return <IsoBlock size={size} variant="paper" />;
     if (s.includes('paper')) return <IsoBlock size={size} variant="emerald" />;
     return <IsoBlock size={size} variant="paper" />;
 };

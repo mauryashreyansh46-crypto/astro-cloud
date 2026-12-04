@@ -15,6 +15,7 @@ import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
@@ -26,12 +27,16 @@ import { formatModeString, normalizePosixPath, resolveServerPath } from './backe
 import { ensureJavaRuntime } from './backend/src/minecraft/java';
 import {
     ensureMinekubeAutoInstalled,
+    ensureServerDirLinked,
+    getLiveServerNetworkHints,
     getMinekubeStatus,
+    getStandardServerScanRoots,
     ingestMinekubeLogLine,
     installMinekubeConnect,
     readServerOnlineMode,
     removeMinekubeConnect,
     saveMinekubeToken,
+    scanRootsForDiskServers,
     startCrackedBoreTunnel,
     startServerCfTunnel,
     stopAllTunnels,
@@ -40,9 +45,11 @@ import {
     syncMinekubeOfflineMode,
 } from './backend/src/minecraft/minekub';
 import { installModrinthProject } from './backend/src/minecraft/modrinth';
+import { playerManager } from './backend/src/minecraft/playerManager';
 import { installMinecraftServer, SupportedSoftware } from './backend/src/minecraft/software';
 import { safeEqual } from './backend/src/utils/crypto';
 import { isValidServerPort, safeFetchBuffer, sanitizeJarFilename } from './backend/src/utils/networkSafety';
+import { detectHostMemoryLimitMb, protectHostFromChildProcess, tuneLowCpuPaperSpark } from './backend/src/utils/startup';
 
 dotenv.config();
 
@@ -247,8 +254,15 @@ function emitEvent(uuid: string, ev: string, data?: string): void {
                 flushLogBatch(m);
             }, 300);
         }
-        // Track Minekube endpoint without touching SQLite on the remote agent!
-        ingestMinekubeLogLine(uuid, data, true);
+        // Track Minekube endpoint without touching SQLite on the remote agent, and push over WS tunnel!
+        const detectedEp = ingestMinekubeLogLine(uuid, data, true);
+        if (detectedEp) {
+            pushTunnelNetworkHint(uuid, detectedEp);
+        }
+        const boreMatch = data.match(/\b(bore\.pub:\d{2,5})\b/i);
+        if (boreMatch) {
+            pushTunnelNetworkHint(uuid, undefined, boreMatch[1].toLowerCase());
+        }
         // Track online player join/leave
         const clean = data.replace(/\u001b\[[0-9;]*m/g, '');
         const joinM = clean.match(/:\s*([A-Za-z0-9_]{2,16})\s+joined the game/i);
@@ -267,9 +281,34 @@ function setState(uuid: string, state: ServerState): void {
         m.onlinePlayers.clear();
         m.cpuSample = undefined;
         m.lastCpuPct = 0;
+        pushTunnelNetworkHint(uuid, undefined, null);
     }
     m.state = state;
     emitEvent(uuid, 'status', state);
+}
+
+const lastPushedEndpoint = new Map<string, string>();
+function pushTunnelNetworkHint(uuid: string, endpoint?: string | null, boreEndpoint?: string | null): void {
+    if (!activeTunnelWs || activeTunnelWs.readyState !== WebSocket.OPEN) return;
+    const payload: Record<string, any> = { type: 'minekube_endpoint', uuid };
+    let shouldSend = false;
+    if (typeof endpoint === 'string' && endpoint.trim()) {
+        const clean = endpoint.trim().toLowerCase();
+        if (lastPushedEndpoint.get(uuid) !== clean) {
+            lastPushedEndpoint.set(uuid, clean);
+            payload.endpoint = clean;
+            shouldSend = true;
+        }
+    }
+    if (boreEndpoint !== undefined) {
+        payload.boreEndpoint = boreEndpoint;
+        shouldSend = true;
+    }
+    if (shouldSend) {
+        try {
+            activeTunnelWs.send(JSON.stringify(payload));
+        } catch {}
+    }
 }
 
 function invalidateDiskCache(uuid: string): void {
@@ -307,18 +346,32 @@ async function computeDirBytesAsync(dir: string): Promise<number> {
     return total;
 }
 
-function getCachedDiskBytes(uuid: string): number {
+async function getCachedDiskBytesAsync(uuid: string, waitMs = 1500): Promise<number> {
     const now = Date.now();
     const cached = diskCache.get(uuid);
-    if (cached && now - cached.at < 25_000) {
+    if (cached && cached.at > 0 && now - cached.at < 25_000) {
         return cached.bytes;
     }
+    const dir = getServerDir(uuid);
     if (!cached?.pending) {
         const entry = { bytes: cached?.bytes || 0, at: cached?.at || 0, pending: true };
         diskCache.set(uuid, entry);
-        void computeDirBytesAsync(getServerDir(uuid))
-            .then((bytes) => diskCache.set(uuid, { bytes, at: Date.now(), pending: false }))
-            .catch(() => diskCache.set(uuid, { bytes: entry.bytes, at: Date.now(), pending: false }));
+        const job = computeDirBytesAsync(dir)
+            .then((bytes) => {
+                diskCache.set(uuid, { bytes, at: Date.now(), pending: false });
+                return bytes;
+            })
+            .catch(() => {
+                diskCache.set(uuid, { bytes: entry.bytes, at: Date.now(), pending: false });
+                return entry.bytes;
+            });
+        // On cold cache, wait briefly so the very first Dashboard fetch shows real MB/GB instead of 0 B!
+        if (!cached || cached.at === 0) {
+            return Promise.race([
+                job,
+                new Promise<number>((resolve) => setTimeout(() => resolve(diskCache.get(uuid)?.bytes || 0), waitMs)),
+            ]);
+        }
     }
     return cached?.bytes || 0;
 }
@@ -400,9 +453,13 @@ function ensurePortInServerProperties(serverDir: string, port: number, name: str
     const propsPath = path.join(serverDir, 'server.properties');
     try {
         if (!fs.existsSync(propsPath)) {
+            const lowSpec = (os.cpus()?.length || 1) <= 2 || detectHostMemoryLimitMb() <= 4096;
+            const perfLines = lowSpec
+                ? 'view-distance=6\nsimulation-distance=5\nmax-tick-time=120000\nnetwork-compression-threshold=256\n'
+                : 'max-tick-time=90000\nnetwork-compression-threshold=256\n';
             fs.writeFileSync(
                 propsPath,
-                `# Generated by Astro Cloud v4.0\nserver-port=${port}\nquery.port=${port}\nserver-ip=0.0.0.0\nmotd=${String(name || 'Astro Cloud Server').replace(/[\r\n]/g, ' ')}\nenforce-secure-profile=false\n`
+                `# Generated by Astro Cloud v4.0\nserver-port=${port}\nquery.port=${port}\nserver-ip=0.0.0.0\nmotd=${String(name || 'Astro Cloud Server').replace(/[\r\n]/g, ' ')}\nenforce-secure-profile=false\n${perfLines}`
             );
             return;
         }
@@ -460,30 +517,49 @@ async function stopServerGracefully(uuid: string, forceKill = false): Promise<vo
     }
 
     setState(uuid, 'stopping');
+    try { stopCrackedBoreTunnel(uuid); } catch {}
+
+    const killProcSafe = (proc: ChildProcess, sig: NodeJS.Signals) => {
+        try {
+            if (DETACH_ON_SHUTDOWN && proc.pid && process.platform !== 'win32') {
+                try { process.kill(-proc.pid, sig); } catch {}
+            }
+            proc.kill(sig);
+        } catch {}
+    };
 
     if (m.proc) {
+        const procRef = m.proc;
         if (forceKill) {
             emitEvent(uuid, 'console output', '[astro-node] Force killing server process (SIGKILL)...');
-            try { m.proc.kill('SIGKILL'); } catch {}
-            await waitForExit(uuid, 5000);
+            killProcSafe(procRef, 'SIGKILL');
+            await waitForExit(uuid, 4500);
+            if (m.proc === procRef) m.proc = null;
+            fs.rmSync(getPidFilePath(uuid), { force: true });
+            setState(uuid, 'offline');
             return;
         }
         emitEvent(uuid, 'console output', '[astro-node] Sending graceful stop command...');
+        const isProxy =
+            fs.existsSync(path.join(getServerDir(uuid), 'velocity.toml')) ||
+            (fs.existsSync(path.join(getServerDir(uuid), 'config.yml')) && !fs.existsSync(path.join(getServerDir(uuid), 'server.properties')));
         try {
-            m.proc.stdin?.write('stop\n');
-            m.proc.stdin?.write('end\n');
+            procRef.stdin?.write(isProxy ? 'end\n' : 'stop\n');
         } catch {}
-        const exitedClean = await waitForExit(uuid, 18_000);
-        if (!exitedClean && m.proc) {
+        const exitedClean = await waitForExit(uuid, 16_000);
+        if (!exitedClean && m.proc === procRef) {
             emitEvent(uuid, 'console output', '[astro-node] Graceful stop timed out; sending SIGTERM...');
-            try { m.proc.kill('SIGTERM'); } catch {}
-            const exitedTerm = await waitForExit(uuid, 6000);
-            if (!exitedTerm && m.proc) {
+            killProcSafe(procRef, 'SIGTERM');
+            const exitedTerm = await waitForExit(uuid, 5000);
+            if (!exitedTerm && m.proc === procRef) {
                 emitEvent(uuid, 'console output', '[astro-node] Sending SIGKILL...');
-                try { m.proc.kill('SIGKILL'); } catch {}
+                killProcSafe(procRef, 'SIGKILL');
                 await waitForExit(uuid, 3000);
             }
         }
+        if (m.proc === procRef) m.proc = null;
+        fs.rmSync(getPidFilePath(uuid), { force: true });
+        if (m.state !== 'offline') setState(uuid, 'offline');
     } else if (orphanPid) {
         emitEvent(uuid, 'console output', `[astro-node] Stopping detached process (PID ${orphanPid})...`);
         try { process.kill(orphanPid, forceKill ? 'SIGKILL' : 'SIGTERM'); } catch {}
@@ -551,14 +627,16 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             invalidateDiskCache(uuid);
         }
 
-        // Auto-install or auto-repair Minekube Connect (allow-offline-mode-players, connection-throttle: -1, enforce-secure-profile=false)
-        await ensureMinekubeAutoInstalled(
-            uuid,
-            dir,
-            sw,
-            (l) => emitEvent(uuid, 'console output', l),
-            true // CRITICAL: skipDbUpdate = true on remote agent!
-        );
+        // Ensure enforce-secure-profile=false is kept compatible with Cracked/offline clients (Minekube Connect removed)
+        try {
+            const pPath = path.join(dir, 'server.properties');
+            if (fs.existsSync(pPath)) {
+                let raw = fs.readFileSync(pPath, 'utf8');
+                if (!/^enforce-secure-profile=/m.test(raw)) {
+                    fs.writeFileSync(pPath, `${raw.trimEnd()}\nenforce-secure-profile=false\n`);
+                }
+            }
+        } catch {}
 
         // Auto-boot any saved Cloudflare Zero Trust tunnel for this remote server
         try {
@@ -577,21 +655,14 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             }
         } catch {}
 
-        // If Cracked / Offline mode is enabled, also auto-start direct Bore.pub TCP tunnel (Cracked + Premium direct IP!)
+        // If Cracked / Offline mode is enabled, also auto-start direct Bore.pub TCP tunnel (instant NAT bypass fallback!)
         const isOnlineMode = readServerOnlineMode(dir);
         if (!isOnlineMode) {
-            const mkStat = getMinekubeStatus(uuid, dir, sw);
-            if (mkStat.customName) {
-                emitEvent(
-                    uuid,
-                    'console output',
-                    `[Connect] Cracked mode active! Premium: ${mkStat.customName}.play.minekube.net | Cracked Minekube: join cracked.minekube.net -> /browser join ${mkStat.customName}`
-                );
-            }
+            emitEvent(uuid, 'console output', '[astro-node] Cracked + Online mode active (online-mode=false).');
             void startCrackedBoreTunnel(uuid, port)
                 .then((b) => {
                     if (b.endpoint) {
-                        emitEvent(uuid, 'console output', `[Direct IP] Cracked + Premium 1-click IP ready: ${b.endpoint}`);
+                        emitEvent(uuid, 'console output', `[Direct IP] Cracked + Premium instant TCP IP ready: ${b.endpoint}`);
                     }
                 })
                 .catch(() => {});
@@ -609,11 +680,20 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             emitEvent(uuid, 'console output', `[astro-node] Java auto-select note: ${(err as Error).message}; using system java`);
         }
 
-        const totalHostMb = Math.floor(os.totalmem() / (1024 * 1024));
-        // Prevent 2 "unlimited" servers from starving the host OS & triggering OOM killer!
-        const safeCapMb = Math.max(1024, Math.floor(totalHostMb * 0.65));
-        const xmxMb = memMb > 0 ? Math.min(memMb, Math.max(512, totalHostMb - 512)) : Math.min(4096, safeCapMb);
-        const xmsMb = Math.min(512, Math.max(256, Math.floor(xmxMb / 4)));
+        // Respect container cgroup v1/v2 memory limits AND reserve headroom for OS + astro-node + JVM off-heap metaspace!
+        const totalHostMb = detectHostMemoryLimitMb();
+        const hostReserveMb = Math.max(512, Math.floor(totalHostMb * 0.28));
+        const maxHostHeapMb = Math.max(384, totalHostMb - hostReserveMb);
+        const safeUnlimitedMb = Math.max(512, Math.floor(totalHostMb * 0.58));
+        const serverHeapCeiling = memMb > 0 ? Math.max(384, Math.floor(memMb * 0.82)) : Math.min(4096, safeUnlimitedMb);
+        const xmxMb = Math.min(serverHeapCeiling, maxHostHeapMb);
+        const xmsMb = Math.min(384, Math.max(192, Math.floor(xmxMb / 4)));
+        const cpuCount = Math.max(1, os.cpus()?.length || 1);
+
+        // Disable Paper's auto-start Spark background profiler on 1-2 vCPU / <=4GB VPSes (fixes SparksFly 10s freeze warnings; /spark still works manually!)
+        if (tuneLowCpuPaperSpark(dir, sw)) {
+            emitEvent(uuid, 'console output', '[astro-node] Low-CPU tuning active: disabled Spark auto-profiler on boot (/spark still works manually).');
+        }
 
         const javaArgs = [
             `-Xms${xmsMb}M`,
@@ -623,12 +703,24 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             '-XX:MaxGCPauseMillis=200',
             '-XX:+UnlockExperimentalVMOptions',
             '-XX:+DisableExplicitGC',
+            '-XX:+UseStringDeduplication',
+            '-XX:+ExitOnOutOfMemoryError',
+            ...(cpuCount <= 2 ? ['-XX:ConcGCThreads=1', `-XX:ParallelGCThreads=${Math.min(2, cpuCount)}`] : []),
+            '-Djava.awt.headless=true',
+            '-Djava.net.preferIPv4Stack=true',
             '-Dterminal.jline=false',
             '-Dterminal.ansi=true',
             '-jar',
             jar,
             ...(sw === 'velocity' || sw === 'bungeecord' ? [] : ['nogui']),
         ];
+
+        // If the user clicked Stop/Kill while Paper/Java/Minekube was still downloading, abort cleanly before spawning JVM!
+        if (m.manualStop) {
+            emitEvent(uuid, 'console output', '[astro-node] Startup cancelled because Stop was requested.');
+            setState(uuid, 'offline');
+            return;
+        }
 
         const useRunSh = !fs.existsSync(jarPath) && fs.existsSync(path.join(dir, 'run.sh'));
         const spawnCmd = useRunSh ? 'bash' : javaBin;
@@ -655,12 +747,20 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
         m.lastCpuPct = 0;
 
         if (child.pid) {
+            protectHostFromChildProcess(child.pid);
             fs.writeFileSync(getPidFilePath(uuid), String(child.pid));
         }
 
-        const handleData = (buf: Buffer) => {
-            const text = buf.toString('utf8');
-            for (const rawLine of text.split(/\r?\n/)) {
+        let stdoutCarry = '';
+        let stderrCarry = '';
+        const createChunkHandler = (isStderr: boolean) => (buf: Buffer) => {
+            const text = (isStderr ? stderrCarry : stdoutCarry) + buf.toString('utf8');
+            const lines = text.split(/\r?\n/);
+            const carry = lines.pop() || '';
+            if (isStderr) stderrCarry = carry;
+            else stdoutCarry = carry;
+
+            for (const rawLine of lines) {
                 if (!rawLine) continue;
                 emitEvent(uuid, 'console output', rawLine);
                 const plain = rawLine.replace(/\u001b\[[0-9;]*m/g, '');
@@ -681,8 +781,8 @@ async function startServerProcess(uuid: string, meta: Record<string, any>): Prom
             }
         };
 
-        child.stdout?.on('data', handleData);
-        child.stderr?.on('data', handleData);
+        child.stdout?.on('data', createChunkHandler(false));
+        child.stderr?.on('data', createChunkHandler(true));
 
         child.on('error', (err) => {
             emitEvent(uuid, 'console output', `[astro-node] Process launch error: ${err.message}`);
@@ -771,7 +871,7 @@ app.get('/health', (_req, res) => {
         version: AGENT_VERSION,
         hostname: os.hostname(),
         cpus: os.cpus().length,
-        totalMemMb: Math.round(os.totalmem() / 1024 / 1024),
+        totalMemMb: detectHostMemoryLimitMb(),
         freeMemMb: Math.round(os.freemem() / 1024 / 1024),
         activeServers: Array.from(servers.values()).filter((s) => s.state === 'running' || s.state === 'starting').length,
     });
@@ -779,9 +879,41 @@ app.get('/health', (_req, res) => {
 
 app.use('/agent', authMiddleware);
 
+// ==================== DISCOVER DISK SERVERS (ZERO-DATA-LOSS RECOVERY) ====================
+
+app.get('/agent/servers/discover', (_req: Request, res: Response) => {
+    try {
+        const roots = getStandardServerScanRoots(SERVERS_DIR);
+        const discovered = scanRootsForDiskServers(roots).map((item) => {
+            const m = servers.get(item.uuid);
+            const pid = m?.proc?.pid || detectOrphanPid(item.uuid);
+            return {
+                ...item,
+                running: Boolean(pid || m?.state === 'running' || m?.state === 'starting'),
+                inPrimaryDir: path.resolve(item.sourceRoot) === path.resolve(SERVERS_DIR),
+            };
+        });
+        res.json({ ok: true, serversDir: SERVERS_DIR, servers: discovered });
+    } catch (err) {
+        res.status(500).json({ error: (err as Error).message });
+    }
+});
+
+// Zero-copy symlink helper when recovering a server found inside a legacy directory on this remote node
+app.post('/agent/servers/link-disk', (req: Request, res: Response) => {
+    try {
+        const uuid = sanitizeUuid(String(req.body?.uuid || ''));
+        const sourceRoot = typeof req.body?.sourceRoot === 'string' ? req.body.sourceRoot : '';
+        const result = ensureServerDirLinked(SERVERS_DIR, uuid, sourceRoot);
+        res.json({ ok: true, ...result });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
+});
+
 // ==================== POWER, COMMANDS, STATS, DELETE ====================
 
-app.get('/agent/servers/:uuid/resources', (req: Request, res: Response) => {
+app.get('/agent/servers/:uuid/resources', async (req: Request, res: Response) => {
     const uuid = sanitizeUuid(req.params.uuid);
     const m = getManaged(uuid);
     const pid = m.proc?.pid || detectOrphanPid(uuid);
@@ -792,7 +924,11 @@ app.get('/agent/servers/:uuid/resources', (req: Request, res: Response) => {
     }
     const memBytes = pid ? readProcMemoryBytes(pid) : 0;
     const cpuAbsolute = pid ? readProcCpuPercent(m, pid) : 0;
-    const diskBytes = getCachedDiskBytes(uuid);
+    const diskBytes = await getCachedDiskBytesAsync(uuid, 1500);
+    const hints = getLiveServerNetworkHints(uuid, getServerDir(uuid));
+    if (hints.minekub_endpoint) {
+        pushTunnelNetworkHint(uuid, hints.minekub_endpoint, hints.bore_endpoint);
+    }
 
     res.json({
         state: m.state,
@@ -806,6 +942,9 @@ app.get('/agent/servers/:uuid/resources', (req: Request, res: Response) => {
         uptime: m.startedAt && (m.state === 'running' || m.state === 'starting') ? Date.now() - m.startedAt : 0,
         tps: m.state === 'running' ? 20.0 : 0,
         players: Array.from(m.onlinePlayers),
+        minekub_endpoint: hints.minekub_endpoint,
+        bore_endpoint: hints.bore_endpoint,
+        online_mode: hints.online_mode,
     });
 });
 
@@ -833,46 +972,23 @@ app.get('/agent/servers/:uuid/players', (req: Request, res: Response) => {
 app.post('/agent/servers/:uuid/players/action', (req: Request, res: Response) => {
     const uuid = sanitizeUuid(req.params.uuid);
     const m = getManaged(uuid);
-    const action = String(req.body?.action || '').toLowerCase();
-    const rawTarget = String(req.body?.player || req.body?.target || '').trim();
-    const reason = String(req.body?.reason || '').replace(/[\r\n]/g, ' ').slice(0, 120);
-    if (!/^[A-Za-z0-9_.:-]{1,48}$/.test(rawTarget)) {
-        res.status(400).json({ error: 'Invalid player name or IP.' });
-        return;
-    }
-    const cmdMap: Record<string, string> = {
-        op: `op ${rawTarget}`,
-        deop: `deop ${rawTarget}`,
-        kick: reason ? `kick ${rawTarget} ${reason}` : `kick ${rawTarget}`,
-        ban: reason ? `ban ${rawTarget} ${reason}` : `ban ${rawTarget}`,
-        unban: `pardon ${rawTarget}`,
-        pardon: `pardon ${rawTarget}`,
-        banip: `ban-ip ${rawTarget}`,
-        unbanip: `pardon-ip ${rawTarget}`,
-        whitelist_add: `whitelist add ${rawTarget}`,
-        whitelist_remove: `whitelist remove ${rawTarget}`,
-        gamemode_survival: `gamemode survival ${rawTarget}`,
-        gamemode_creative: `gamemode creative ${rawTarget}`,
-        gamemode_spectator: `gamemode spectator ${rawTarget}`,
-        heal: `effect give ${rawTarget} minecraft:instant_health 1 10`,
-        kill: `kill ${rawTarget}`,
-    };
-    const cmd = cmdMap[action];
-    if (!cmd) {
-        res.status(400).json({ error: `Unsupported player action: ${action}` });
-        return;
-    }
+    const action = String(req.body?.action || '').trim();
     if (!m.proc?.stdin?.writable) {
         res.status(409).json({ error: 'Server must be running to execute player actions.' });
         return;
     }
-    m.proc.stdin.write(cmd + '\n');
-    res.json({ ok: true, command: cmd });
+    try {
+        const built = playerManager.buildPlayerCommand(action, req.body || {});
+        m.proc.stdin.write(built.command + '\n');
+        res.json({ ok: true, command: built.command, summary: built.eventSummary });
+    } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+    }
 });
 
 app.post('/agent/servers/:uuid/power', async (req: Request, res: Response) => {
     const uuid = sanitizeUuid(req.params.uuid);
-    const action = String(req.body?.action || '').toLowerCase();
+    const action = String(req.body?.action || req.body?.signal || '').toLowerCase();
     const meta = req.body?.serverMeta || {};
 
     try {
@@ -1149,13 +1265,23 @@ app.post('/agent/servers/:uuid/online-mode', (req: Request, res: Response) => {
     const uuid = sanitizeUuid(req.params.uuid);
     const dir = getServerDir(uuid);
     const onlineMode = Boolean(req.body?.onlineMode);
-    const diagnostics = syncMinekubeOfflineMode(dir, onlineMode);
+    fs.mkdirSync(dir, { recursive: true });
+    const propsPath = path.join(dir, 'server.properties');
+    let raw = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, 'utf8') : '';
+    const upsert = (k: string, v: string) => {
+        const re = new RegExp(`^${k}=.*$`, 'm');
+        if (re.test(raw)) raw = raw.replace(re, `${k}=${v}`);
+        else raw = `${raw.trimEnd()}${raw.trimEnd() ? '\n' : ''}${k}=${v}\n`;
+    };
+    upsert('online-mode', onlineMode ? 'true' : 'false');
+    upsert('enforce-secure-profile', 'false');
+    fs.writeFileSync(propsPath, raw);
     const m = getManaged(uuid);
     res.json({
         ok: true,
         onlineMode,
         restartRequired: m.state === 'running' || m.state === 'starting',
-        diagnostics,
+        diagnostics: { onlineMode, enforceSecureProfile: false },
     });
 });
 
@@ -1744,14 +1870,26 @@ function startReverseTunnel(): void {
     });
     activeTunnelWs = ws;
     const tunnelSubs = new Map<string, (ev: string, data?: string) => void>();
+    const localTcpProxyMap = new Map<string, net.Socket>();
 
     let hbTimer: NodeJS.Timeout | null = null;
 
     ws.on('open', () => {
         tunnelReconnectAttempt = 0;
+        lastPushedEndpoint.clear();
         console.log(`[astro-node] Reverse WebSocket tunnel CONNECTED to ${PANEL_URL} (works behind NAT/firewalls!)`);
         try {
             ws.send(JSON.stringify({ type: 'heartbeat', agentVersion: AGENT_VERSION, system: collectSystemInfo() }));
+        } catch {}
+        // Sync active Bore.pub direct TCP endpoints for folders on this node on reconnect (Minekube removed)
+        try {
+            for (const entry of fs.readdirSync(SERVERS_DIR, { withFileTypes: true })) {
+                if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+                const hints = getLiveServerNetworkHints(entry.name, path.join(SERVERS_DIR, entry.name));
+                if (hints.bore_endpoint) {
+                    pushTunnelNetworkHint(entry.name, null, hints.bore_endpoint);
+                }
+            }
         } catch {}
         hbTimer = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -1836,6 +1974,64 @@ function startReverseTunnel(): void {
             if (managed?.proc?.stdin?.writable) {
                 managed.proc.stdin.write(String(msg.command || '') + '\n');
             }
+        } else if (msg.type === 'tcp_open' && msg.sid) {
+            // Multiplexed Minecraft TCP proxy from Panel's hostname router -> local 127.0.0.1:<port>
+            const sid = String(msg.sid);
+            const targetPort = Number(msg.port);
+            if (!isValidServerPort(targetPort) || targetPort === NODE_PORT || localTcpProxyMap.size >= 64) {
+                try {
+                    ws.send(JSON.stringify({ type: 'tcp_opened', sid, ok: false, error: 'Port unavailable or stream limit reached' }));
+                } catch {}
+                return;
+            }
+            const sock = net.connect({ host: '127.0.0.1', port: targetPort });
+            sock.setNoDelay(true);
+            localTcpProxyMap.set(sid, sock);
+            let opened = false;
+            sock.once('connect', () => {
+                opened = true;
+                if (typeof msg.b64 === 'string' && msg.b64.length > 0) {
+                    try { sock.write(Buffer.from(msg.b64, 'base64')); } catch {}
+                }
+                if (ws.readyState === WebSocket.OPEN) {
+                    try { ws.send(JSON.stringify({ type: 'tcp_opened', sid, ok: true })); } catch {}
+                }
+            });
+            sock.on('data', (chunk: Buffer) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                    try { ws.send(JSON.stringify({ type: 'tcp_data', sid, b64: chunk.toString('base64') })); } catch {}
+                }
+            });
+            const closeSock = (errMsg?: string) => {
+                if (!localTcpProxyMap.has(sid)) return;
+                localTcpProxyMap.delete(sid);
+                try { sock.destroy(); } catch {}
+                if (ws.readyState === WebSocket.OPEN) {
+                    try {
+                        ws.send(
+                            JSON.stringify(
+                                !opened
+                                    ? { type: 'tcp_opened', sid, ok: false, error: errMsg || 'Server is offline' }
+                                    : { type: 'tcp_close', sid }
+                            )
+                        );
+                    } catch {}
+                }
+            };
+            sock.once('error', (e) => closeSock(e.message));
+            sock.once('close', () => closeSock());
+        } else if (msg.type === 'tcp_data' && msg.sid && typeof msg.b64 === 'string') {
+            const sock = localTcpProxyMap.get(String(msg.sid));
+            if (sock && !sock.destroyed) {
+                try { sock.write(Buffer.from(msg.b64, 'base64')); } catch {}
+            }
+        } else if (msg.type === 'tcp_close' && msg.sid) {
+            const sid = String(msg.sid);
+            const sock = localTcpProxyMap.get(sid);
+            if (sock) {
+                localTcpProxyMap.delete(sid);
+                try { sock.end(); } catch {}
+            }
         }
     });
 
@@ -1846,6 +2042,10 @@ function startReverseTunnel(): void {
         if (hbTimer) {
             clearInterval(hbTimer);
             hbTimer = null;
+        }
+        for (const [sid, sock] of localTcpProxyMap.entries()) {
+            try { sock.destroy(); } catch {}
+            localTcpProxyMap.delete(sid);
         }
         for (const [uuid, fn] of tunnelSubs.entries()) {
             servers.get(uuid)?.subscribers.delete(fn);
@@ -1865,6 +2065,16 @@ function startReverseTunnel(): void {
         cleanupAndRetry();
     });
 }
+
+// Background CPU sampler (every 3s) so Dashboard & Console always see real CPU % immediately
+setInterval(() => {
+    for (const [uuid, m] of servers.entries()) {
+        const pid = m.proc?.pid || (m.state !== 'offline' ? detectOrphanPid(uuid) : null);
+        if (pid) {
+            readProcCpuPercent(m, pid);
+        }
+    }
+}, 3000).unref?.();
 
 // Re-hydrate any already-running Minecraft servers on startup (survives agent restarts!)
 try {

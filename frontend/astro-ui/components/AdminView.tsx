@@ -27,11 +27,13 @@ import {
     Sliders,
     Key,
     Edit3,
+    HardDrive,
 } from 'lucide-react';
 import { apiRequest, copyToClipboard } from '../api';
-import { ASTRO_THEMES, formatMb } from '../themes';
+import { ASTRO_THEMES, formatBytes, formatMb } from '../themes';
 import { ConfirmModal, useToast } from './Toast';
 import { sfx } from '../soundEngine';
+import { SuperAdminDomainsCard } from './admin/SuperAdminDomainsCard';
 
 type AdminTab = 'overview' | 'nodes' | 'locations' | 'servers' | 'users' | 'bots' | 'settings' | 'api';
 
@@ -143,6 +145,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
     const [addSrvOpen, setAddSrvOpen] = useState(false);
     const [srvForm, setSrvForm] = useState({
         name: '',
+        subdomain: '',
         owner_id: String(user?.id || 1),
         node_id: '1',
         egg_id: '1',
@@ -152,6 +155,51 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
         mc_version: 'latest',
         start_on_completion: false,
     });
+    const [srvSubManual, setSrvSubManual] = useState(false);
+    const [srvIdentityCheck, setSrvIdentityCheck] = useState<any>(null);
+    const [srvChecking, setSrvChecking] = useState(false);
+
+    // Subdomain & Built-In Minecraft Hostname Routing settings
+    const [playBaseDomain, setPlayBaseDomain] = useState('');
+    const [playTargetHost, setPlayTargetHost] = useState('');
+    const [mcRouterEnabled, setMcRouterEnabled] = useState(false);
+    const [mcRouterPort, setMcRouterPort] = useState('25565');
+    const [cfZoneId, setCfZoneId] = useState('');
+    const [cfApiToken, setCfApiToken] = useState('');
+    const [hasCfToken, setHasCfToken] = useState(false);
+    const [clearCfToken, setClearCfToken] = useState(false);
+    const [routerStatus, setRouterStatus] = useState<{ running?: boolean; port?: number; activeConnections?: number; lastError?: string | null } | null>(null);
+
+    useEffect(() => {
+        if (!addSrvOpen) {
+            setSrvIdentityCheck(null);
+            setSrvChecking(false);
+            return;
+        }
+        const n = srvForm.name.trim();
+        const s = srvForm.subdomain.trim();
+        if (!n && !s) {
+            setSrvIdentityCheck(null);
+            setSrvChecking(false);
+            return;
+        }
+        setSrvChecking(true);
+        const timer = window.setTimeout(async () => {
+            try {
+                const params = new URLSearchParams();
+                if (n) params.set('name', n);
+                if (s) params.set('subdomain', s);
+                const res = await apiRequest<any>(`/api/admin/servers/subdomain/check?${params.toString()}`);
+                setSrvIdentityCheck(res);
+                if (res?.baseDomain && !playBaseDomain) setPlayBaseDomain(res.baseDomain);
+            } catch {
+                setSrvIdentityCheck(null);
+            } finally {
+                setSrvChecking(false);
+            }
+        }, 250);
+        return () => window.clearTimeout(timer);
+    }, [addSrvOpen, srvForm.name, srvForm.subdomain]);
 
     // Create user modal
     const [addUserOpen, setAddUserOpen] = useState(false);
@@ -185,6 +233,53 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
     // Generic confirm delete
     const [confirm, setConfirm] = useState<{ title: string; message: string; run: () => Promise<void> } | null>(null);
 
+    // Multi-node disk server discovery & zero-data-loss recovery modal
+    const [discoverOpen, setDiscoverOpen] = useState(false);
+    const [discoverLoading, setDiscoverLoading] = useState(false);
+    const [discoverImporting, setDiscoverImporting] = useState(false);
+    const [discoverData, setDiscoverData] = useState<{
+        discovered: any[];
+        orphanDbServers: any[];
+        offlineNodes: Array<{ id: number; name: string; error: string }>;
+        users: any[];
+    } | null>(null);
+    const [discoverSelected, setDiscoverSelected] = useState<Record<string, boolean>>({});
+    const [discoverNames, setDiscoverNames] = useState<Record<string, string>>({});
+    const [discoverOwnerId, setDiscoverOwnerId] = useState<string>(String(user?.id || 1));
+    const [discoverMemory, setDiscoverMemory] = useState<string>('2048');
+    const [discoverDisk, setDiscoverDisk] = useState<string>('10240');
+    const [showLinkedDisk, setShowLinkedDisk] = useState(false);
+
+    const openDiscoverModal = useCallback(async () => {
+        setDiscoverOpen(true);
+        setDiscoverLoading(true);
+        try {
+            const res = await apiRequest<any>('/api/admin/servers/discover');
+            const list: any[] = res?.discovered || [];
+            setDiscoverData({
+                discovered: list,
+                orphanDbServers: res?.orphanDbServers || [],
+                offlineNodes: res?.offlineNodes || [],
+                users: res?.users || users,
+            });
+            const sel: Record<string, boolean> = {};
+            const names: Record<string, string> = {};
+            for (const item of list) {
+                const key = `${item.nodeId}:${item.uuid}`;
+                names[key] = item.suggestedName || `Recovered ${item.uuidShort}`;
+                if (!item.alreadyLinked && !item.isEmpty) {
+                    sel[key] = true;
+                }
+            }
+            setDiscoverSelected(sel);
+            setDiscoverNames(names);
+        } catch (err: any) {
+            toast.error(err?.message || 'Failed to scan nodes for disk servers.');
+        } finally {
+            setDiscoverLoading(false);
+        }
+    }, [toast, users]);
+
     const loadTab = useCallback(
         async (target: AdminTab) => {
             setLoading(true);
@@ -210,6 +305,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                         apiRequest<any>('/api/admin/nests'),
                     ]);
                     setServers(sr?.servers || sr?.data || []);
+                    if (sr?.routing?.baseDomain !== undefined) setPlayBaseDomain(sr.routing.baseDomain || '');
                     const nodeArr = nd?.nodes || nd?.data || [];
                     setNodes(nodeArr);
                     setUsers(us?.users || us?.data || []);
@@ -237,6 +333,17 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                     setDefaultTheme(s['settings:app:default_theme'] || 'aurora-borealis');
                     setRegistrationEnabled(s['settings:auth:registration_enabled'] !== 'false');
                     setApprovalRequired(s['settings:auth:approval_required'] === 'true');
+                    if (r?.routing) {
+                        setPlayBaseDomain(r.routing.baseDomain || '');
+                        setPlayTargetHost(r.routing.targetHost || '');
+                        setMcRouterEnabled(Boolean(r.routing.routerEnabled));
+                        setMcRouterPort(String(r.routing.routerPort || 25565));
+                        setCfZoneId(r.routing.cfZoneId || '');
+                        setHasCfToken(Boolean(r.routing.hasCfToken));
+                        setCfApiToken('');
+                        setClearCfToken(false);
+                    }
+                    if (r?.routerStatus) setRouterStatus(r.routerStatus);
                 } else if (target === 'api') {
                     const r = await apiRequest<any>('/api/admin/api-keys');
                     setApiKeys(r?.keys || r?.data || []);
@@ -345,11 +452,16 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
 
     const createServer = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (srvIdentityCheck && !srvIdentityCheck.ok) {
+            toast.error(srvIdentityCheck.message || 'Server name or subdomain is already taken. Choose another name.');
+            return;
+        }
         try {
-            await apiRequest('/api/admin/servers', {
+            const created = await apiRequest<any>('/api/admin/servers', {
                 method: 'POST',
                 body: JSON.stringify({
                     name: srvForm.name.trim(),
+                    subdomain: srvForm.subdomain.trim() || undefined,
                     owner_id: Number(srvForm.owner_id),
                     node_id: Number(srvForm.node_id),
                     egg_id: Number(srvForm.egg_id),
@@ -361,11 +473,26 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                 }),
             });
             setAddSrvOpen(false);
-            setSrvForm((f) => ({ ...f, name: '' }));
-            toast.success('Server created & installing!');
+            setSrvForm((f) => ({ ...f, name: '', subdomain: '' }));
+            setSrvSubManual(false);
+            setSrvIdentityCheck(null);
+            toast.success(
+                created?.subdomain_fqdn
+                    ? `Server created! Subdomain: ${created.subdomain_fqdn}`
+                    : 'Server created & installing!'
+            );
             await loadTab('servers');
         } catch (err: any) {
-            toast.error(err?.message || 'Server creation failed.');
+            const msg = err?.message || 'Server creation failed.';
+            toast.error(msg);
+            if (err?.data?.suggestion || err?.status === 409) {
+                setSrvIdentityCheck({
+                    ok: false,
+                    message: msg,
+                    suggestion: err?.data?.suggestion || undefined,
+                    conflictField: err?.data?.conflictField || 'subdomain',
+                });
+            }
         }
     };
 
@@ -455,7 +582,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
         e.preventDefault();
         const finalName = appName.trim() || window.SiteConfiguration?.name || 'Astro Cloud';
         try {
-            await apiRequest('/api/admin/settings', {
+            const res = await apiRequest<any>('/api/admin/settings', {
                 method: 'PUT',
                 body: JSON.stringify({
                     appName: finalName,
@@ -468,11 +595,32 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                     defaultTheme,
                     registrationEnabled,
                     approvalRequired,
+                    ...(isSuperAdmin
+                        ? {
+                              playBaseDomain: playBaseDomain.trim(),
+                              playTargetHost: playTargetHost.trim(),
+                              mcRouterEnabled,
+                              mcRouterPort: Number(mcRouterPort) || 25565,
+                              cfZoneId: cfZoneId.trim(),
+                              ...(cfApiToken.trim() ? { cfApiToken: cfApiToken.trim() } : {}),
+                              ...(clearCfToken ? { clearCfToken: true } : {}),
+                          }
+                        : {}),
                 }),
             });
+            if (res?.routing) {
+                setPlayBaseDomain(res.routing.baseDomain || '');
+                setPlayTargetHost(res.routing.targetHost || '');
+                setMcRouterEnabled(Boolean(res.routing.routerEnabled));
+                setMcRouterPort(String(res.routing.routerPort || 25565));
+                setHasCfToken(Boolean(res.routing.hasCfToken));
+                setCfApiToken('');
+                setClearCfToken(false);
+            }
+            if (res?.routerStatus) setRouterStatus(res.routerStatus);
             onSiteUpdated?.(finalName, appLogo.trim());
             document.title = finalName;
-            toast.success('White-label branding & panel settings applied across Web UI + Discord bots!');
+            toast.success('Branding, subdomain routing & panel settings saved!');
         } catch (err: any) {
             toast.error(err?.message || 'Failed to save settings.');
         }
@@ -574,9 +722,14 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                 <div className="ac-card">
                     <div className="ac-panel-header">
                         <h2 className="ac-h2">Cluster Nodes ({nodes.length})</h2>
-                        <button type="button" className="ac-btn ac-btn-primary ac-btn-sm" onClick={() => setAddNodeOpen(true)}>
-                            <Plus size={14} /> Add VPS Node
-                        </button>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button type="button" className="ac-btn ac-btn-sm" onClick={() => void openDiscoverModal()}>
+                                <HardDrive size={14} /> Scan &amp; Recover Servers
+                            </button>
+                            <button type="button" className="ac-btn ac-btn-primary ac-btn-sm" onClick={() => setAddNodeOpen(true)}>
+                                <Plus size={14} /> Add VPS Node
+                            </button>
+                        </div>
                     </div>
                     <div className="ac-table-wrap">
                         <table className="ac-table">
@@ -734,9 +887,14 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                 <div className="ac-card">
                     <div className="ac-panel-header">
                         <h2 className="ac-h2">All Servers ({servers.length})</h2>
-                        <button type="button" className="ac-btn ac-btn-primary ac-btn-sm" onClick={() => setAddSrvOpen(true)}>
-                            <Plus size={14} /> Create Server
-                        </button>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button type="button" className="ac-btn ac-btn-sm" onClick={() => void openDiscoverModal()}>
+                                <HardDrive size={14} /> Scan &amp; Recover Servers
+                            </button>
+                            <button type="button" className="ac-btn ac-btn-primary ac-btn-sm" onClick={() => setAddSrvOpen(true)}>
+                                <Plus size={14} /> Create Server
+                            </button>
+                        </div>
                     </div>
                     <div className="ac-table-wrap">
                         <table className="ac-table">
@@ -751,11 +909,20 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                 </tr>
                             </thead>
                             <tbody>
-                                {servers.map((s) => (
+                                {servers.map((s) => {
+                                    const joinAddr =
+                                        s.custom_domain ||
+                                        s.subdomain_fqdn ||
+                                        s.cf_tunnel_hostname ||
+                                        (s.port ? `:${s.port}` : null);
+                                    return (
                                     <tr key={s.id}>
                                         <td>
                                             <div style={{ fontWeight: 700 }}>{s.name}</div>
-                                            <div className="ac-mono" style={{ fontSize: 11, color: 'var(--ac-muted)' }}>{s.uuidShort || s.identifier}</div>
+                                            <div className="ac-mono" style={{ fontSize: 11, color: 'var(--ac-muted)', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                                <span>{s.uuidShort || s.identifier}</span>
+                                                {joinAddr && <span style={{ color: '#4ade80' }}>• {joinAddr}</span>}
+                                            </div>
                                         </td>
                                         <td style={{ fontSize: 12.5 }}>{s.owner_username || s.owner_email || `#${s.owner_id}`}</td>
                                         <td style={{ fontSize: 12.5 }}>{s.node_name || `Node #${s.node_id}`}</td>
@@ -807,7 +974,8 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                             </div>
                                         </td>
                                     </tr>
-                                ))}
+                                    );
+                                })}
                             </tbody>
                         </table>
                     </div>
@@ -1045,7 +1213,16 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
 
             {/* 6. WHITE-LABEL BRANDING & SETTINGS */}
             {tab === 'settings' && (
-                <div className="ac-grid-2" style={{ alignItems: 'start' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                    <SuperAdminDomainsCard
+                        isSuperAdmin={isSuperAdmin}
+                        defaultTargetHost={playTargetHost}
+                        onActiveDomainChanged={(dom, tgt) => {
+                            setPlayBaseDomain(dom);
+                            if (tgt !== undefined) setPlayTargetHost(tgt);
+                        }}
+                    />
+                    <div className="ac-grid-2" style={{ alignItems: 'start' }}>
                     <form onSubmit={saveSettings} className="ac-card ac-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                         <div>
                             <h2 className="ac-h2">White-Label Branding Studio</h2>
@@ -1109,8 +1286,117 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                             </div>
                             <button type="button" className={`ac-switch ${approvalRequired ? 'on' : ''}`} onClick={() => setApprovalRequired((v) => !v)} aria-label="Toggle admin approval" />
                         </div>
+                        {isSuperAdmin && (
+                        <div style={{ marginTop: 6, paddingTop: 14, borderTop: '1px solid var(--ac-border)', display: 'flex', flexDirection: 'column', gap: 11 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                <div>
+                                    <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 7 }}>
+                                        <Globe2 size={15} style={{ color: '#34d399' }} /> Advanced Hostname Router &amp; Cloudflare Auto-DNS
+                                        <span className="ac-badge" style={{ fontSize: 9.5, background: 'rgba(251,191,36,0.14)', color: '#fde68a' }}>SUPER ADMIN</span>
+                                    </div>
+                                    <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>
+                                        Auto-assigns <code className="ac-mono">&lt;server&gt;.{playBaseDomain || 'yourdomain.com'}</code> to every server and routes Java connections by hostname across Local &amp; WS Tunnel remote nodes!
+                                    </div>
+                                </div>
+                                {routerStatus && (
+                                    <span
+                                        className={`ac-badge ${routerStatus.running ? 'ac-badge-running' : mcRouterEnabled ? 'ac-badge-warn' : ''}`}
+                                        style={{ fontSize: 10.5 }}
+                                        title={routerStatus.lastError || ''}
+                                    >
+                                        {routerStatus.running
+                                            ? `Router Live :${routerStatus.port}`
+                                            : mcRouterEnabled
+                                              ? `Error: ${routerStatus.lastError || 'stopped'}`
+                                              : 'Router Off'}
+                                    </span>
+                                )}
+                            </div>
+                            <div className="ac-grid-2" style={{ gap: 10 }}>
+                                <div>
+                                    <label className="ac-label">Base Play Domain (auto-derived from panel domain)</label>
+                                    <input
+                                        className="ac-input ac-mono"
+                                        placeholder="pinehut.dpdns.org"
+                                        value={playBaseDomain}
+                                        onChange={(e) => setPlayBaseDomain(e.target.value)}
+                                    />
+                                </div>
+                                <div>
+                                    <label className="ac-label">Public Target Host / VPS IP (shown in DNS guide)</label>
+                                    <input
+                                        className="ac-input ac-mono"
+                                        placeholder="e.g. 203.0.113.10 or play.pinehut.dpdns.org"
+                                        value={playTargetHost}
+                                        onChange={(e) => setPlayTargetHost(e.target.value)}
+                                    />
+                                </div>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 10, background: 'rgba(16,185,129,0.06)', border: '1px solid rgba(52,211,153,0.25)' }}>
+                                <div>
+                                    <div style={{ fontWeight: 600, fontSize: 13 }}>Enable Built-In Minecraft Java Hostname Router</div>
+                                    <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>
+                                        Listens on TCP port {mcRouterPort || '25565'} and forwards <code className="ac-mono">hellsmp.{playBaseDomain || 'yourdomain.com'}</code> to the right local or remote NAT node automatically. (Make sure no single MC server is already bound to that same port.)
+                                    </div>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                                    <input
+                                        type="number"
+                                        className="ac-input ac-mono"
+                                        style={{ width: 88, padding: '5px 8px', fontSize: 12 }}
+                                        min={1024}
+                                        max={65535}
+                                        value={mcRouterPort}
+                                        onChange={(e) => setMcRouterPort(e.target.value)}
+                                        title="Router TCP Port (default 25565)"
+                                    />
+                                    <button type="button" className={`ac-switch ${mcRouterEnabled ? 'on' : ''}`} onClick={() => setMcRouterEnabled((v) => !v)} aria-label="Toggle Minecraft Hostname Router" />
+                                </div>
+                            </div>
+                            <div className="ac-grid-2" style={{ gap: 10 }}>
+                                <div>
+                                    <label className="ac-label">Cloudflare Zone ID (optional — auto SRV sync)</label>
+                                    <input
+                                        className="ac-input ac-mono"
+                                        placeholder="Leave blank if using wildcard *.domain A record"
+                                        value={cfZoneId}
+                                        onChange={(e) => setCfZoneId(e.target.value)}
+                                    />
+                                </div>
+                                <div>
+                                    <label className="ac-label">
+                                        Cloudflare DNS API Token {hasCfToken && !clearCfToken ? <span style={{ color: '#4ade80' }}>(Saved · Encrypted)</span> : '(optional)'}
+                                    </label>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                        <input
+                                            type="password"
+                                            className="ac-input ac-mono"
+                                            placeholder={hasCfToken && !clearCfToken ? '•••••••• (enter new to replace)' : 'Zone:DNS:Edit token'}
+                                            value={cfApiToken}
+                                            onChange={(e) => {
+                                                setCfApiToken(e.target.value);
+                                                if (e.target.value) setClearCfToken(false);
+                                            }}
+                                        />
+                                        {hasCfToken && !clearCfToken && (
+                                            <button type="button" className="ac-btn ac-btn-xs ac-btn-danger" onClick={() => setClearCfToken(true)}>
+                                                Clear
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', padding: '8px 11px', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid var(--ac-border)', lineHeight: 1.55 }}>
+                                <strong>One-Time Wildcard DNS Setup:</strong> In Cloudflare DNS for{' '}
+                                <code className="ac-mono">{playBaseDomain || 'yourdomain.com'}</code>, add{' '}
+                                <code className="ac-mono">A  *  →  {playTargetHost || 'YOUR_VPS_PUBLIC_IP'}</code> with{' '}
+                                <strong style={{ color: '#fde68a' }}>Proxy: OFF (Grey Cloud ☁️ DNS Only)</strong>. Orange Cloud blocks Minecraft TCP traffic.
+                            </div>
+                        </div>
+                        )}
+
                         <button type="submit" className="ac-btn ac-btn-primary" style={{ alignSelf: 'flex-start' }}>
-                            <Save size={14} /> Save Branding & Policy
+                            <Save size={14} /> Save All Settings
                         </button>
                     </form>
 
@@ -1134,6 +1420,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                         <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', padding: '8px 10px', borderRadius: 8, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--ac-border)' }}>
                             <strong>Multi-Hosting Tip:</strong> Running multiple Discord bots on this same VPS? Open <strong>Discord Bots → Configure / Brand</strong> on each bot to give every bot its own independent <em>Brand Name</em>, <em>Panel URL</em>, <em>Embed Color</em>, and <em>Footer</em> — or type <span className="ac-mono">!editbrand TradeHost MC</span> directly in Discord!
                         </div>
+                    </div>
                     </div>
                 </div>
             )}
@@ -1349,8 +1636,91 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                         <form onSubmit={createServer}>
                             <div className="ac-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
                                 <div>
-                                    <label className="ac-label">Server Name</label>
-                                    <input className="ac-input" required value={srvForm.name} onChange={(e) => setSrvForm({ ...srvForm, name: e.target.value })} placeholder="Survival SMP" />
+                                    <label className="ac-label">Server Name (must be unique)</label>
+                                    <input
+                                        className="ac-input"
+                                        required
+                                        value={srvForm.name}
+                                        onChange={(e) => {
+                                            const nextName = e.target.value;
+                                            const autoSlug = nextName
+                                                .toLowerCase()
+                                                .replace(/\s+/g, '')
+                                                .replace(/[^a-z0-9-]+/g, '-')
+                                                .replace(/-{2,}/g, '-')
+                                                .replace(/^-+|-+$/g, '')
+                                                .slice(0, 32);
+                                            setSrvForm((f) => ({
+                                                ...f,
+                                                name: nextName,
+                                                subdomain: srvSubManual ? f.subdomain : autoSlug,
+                                            }));
+                                        }}
+                                        placeholder="HellSMP"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="ac-label">Auto Subdomain (editable anytime by owner)</label>
+                                    <div
+                                        style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            borderRadius: 8,
+                                            overflow: 'hidden',
+                                            background: 'var(--ac-input-bg, rgba(15,23,42,0.75))',
+                                            border: `1px solid ${
+                                                srvIdentityCheck
+                                                    ? srvIdentityCheck.ok
+                                                        ? 'rgba(52,211,153,0.6)'
+                                                        : 'rgba(239,68,68,0.65)'
+                                                    : 'var(--ac-border)'
+                                            }`,
+                                        }}
+                                    >
+                                        <input
+                                            className="ac-mono"
+                                            style={{ flex: 1, border: 'none', background: 'transparent', color: 'var(--ac-text)', padding: '8px 10px', fontSize: 13, outline: 'none' }}
+                                            value={srvForm.subdomain}
+                                            maxLength={32}
+                                            placeholder="hellsmp"
+                                            onChange={(e) => {
+                                                const v = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '');
+                                                setSrvSubManual(v.length > 0);
+                                                setSrvForm((f) => ({ ...f, subdomain: v }));
+                                            }}
+                                        />
+                                        <span className="ac-mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--ac-muted)', background: 'rgba(255,255,255,0.04)', borderLeft: '1px solid var(--ac-border)', whiteSpace: 'nowrap' }}>
+                                            .{srvIdentityCheck?.baseDomain || playBaseDomain || 'domain'}
+                                        </span>
+                                    </div>
+                                    <div style={{ marginTop: 4, fontSize: 11.5, minHeight: 16 }}>
+                                        {srvChecking ? (
+                                            <span style={{ color: 'var(--ac-muted)' }}>Checking uniqueness…</span>
+                                        ) : srvIdentityCheck ? (
+                                            srvIdentityCheck.ok ? (
+                                                <span style={{ color: '#4ade80' }}>
+                                                    ✓ Available: <code className="ac-mono">{srvIdentityCheck.fqdn || srvIdentityCheck.label}</code>
+                                                </span>
+                                            ) : (
+                                                <span style={{ color: '#f87171', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                                    <span>✕ {srvIdentityCheck.message || 'Name/subdomain already exists — pick another.'}</span>
+                                                    {srvIdentityCheck.suggestion && (
+                                                        <button
+                                                            type="button"
+                                                            className="ac-btn ac-btn-xs ac-mono"
+                                                            style={{ borderColor: 'rgba(52,211,153,0.45)', color: '#6ee7b7' }}
+                                                            onClick={() => {
+                                                                setSrvSubManual(true);
+                                                                setSrvForm((f) => ({ ...f, subdomain: srvIdentityCheck.suggestion }));
+                                                            }}
+                                                        >
+                                                            Use "{srvIdentityCheck.suggestion}"
+                                                        </button>
+                                                    )}
+                                                </span>
+                                            )
+                                        ) : null}
+                                    </div>
                                 </div>
                                 <div className="ac-grid-2" style={{ gap: 10 }}>
                                     <div>
@@ -1399,7 +1769,13 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                             </div>
                             <div className="ac-modal-footer">
                                 <button type="button" className="ac-btn" onClick={() => setAddSrvOpen(false)}>Cancel</button>
-                                <button type="submit" className="ac-btn ac-btn-primary">Deploy Server</button>
+                                <button
+                                    type="submit"
+                                    className="ac-btn ac-btn-primary"
+                                    disabled={Boolean(srvIdentityCheck && !srvIdentityCheck.ok)}
+                                >
+                                    Deploy Server
+                                </button>
                             </div>
                         </form>
                     </div>
@@ -1686,6 +2062,248 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                 <button type="submit" className="ac-btn ac-btn-primary">Reset Password</button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Multi-Node Disk Server Discovery & Zero-Data-Loss Recovery Modal */}
+            {discoverOpen && (
+                <div className="ac-modal-backdrop" onClick={() => !discoverImporting && setDiscoverOpen(false)}>
+                    <div className="ac-modal" style={{ maxWidth: 820, width: '95vw' }} onClick={(e) => e.stopPropagation()}>
+                        <div className="ac-modal-header">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <HardDrive size={17} style={{ color: 'var(--ac-accent)' }} />
+                                <h3 className="ac-h2">Scan &amp; Recover Disk Servers</h3>
+                            </div>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-xs"
+                                    onClick={() => void openDiscoverModal()}
+                                    disabled={discoverLoading || discoverImporting}
+                                >
+                                    <RefreshCw size={12} className={discoverLoading ? 'ac-spin' : ''} /> Rescan
+                                </button>
+                                <button type="button" className="ac-btn ac-btn-icon ac-btn-xs" onClick={() => setDiscoverOpen(false)} disabled={discoverImporting}>
+                                    <X size={14} />
+                                </button>
+                            </div>
+                        </div>
+                        <div className="ac-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '72vh', overflowY: 'auto' }}>
+                            <p className="ac-muted" style={{ fontSize: 12.5, margin: 0 }}>
+                                Scans <strong>Local Node</strong> and every connected <strong>Remote VPS Node (WS Tunnel)</strong> for Minecraft server folders on disk that are not linked in the database. Importing preserves 100% of worlds, plugins &amp; configs and assigns a unique subdomain without modifying or deleting any files.
+                            </p>
+
+                            {discoverLoading ? (
+                                <div style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--ac-muted)' }}>
+                                    <RefreshCw size={20} className="ac-spin" style={{ marginBottom: 8 }} />
+                                    <div>Scanning Local Node &amp; remote WS tunnel nodes…</div>
+                                </div>
+                            ) : discoverData ? (
+                                <>
+                                    {discoverData.offlineNodes.length > 0 && (
+                                        <div style={{ padding: '9px 12px', borderRadius: 8, background: 'rgba(251,191,36,0.1)', border: '1px solid rgba(251,191,36,0.35)', fontSize: 12, color: '#fde68a' }}>
+                                            <AlertTriangle size={13} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }} />
+                                            Could not scan offline node(s): {discoverData.offlineNodes.map((n) => n.name).join(', ')}. Connect those nodes first to scan their disks.
+                                        </div>
+                                    )}
+
+                                    {discoverData.orphanDbServers.length > 0 && (
+                                        <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                                            <span>
+                                                <strong>{discoverData.orphanDbServers.length}</strong> database server(s) point to a deleted node, egg, or user.
+                                            </span>
+                                            <button
+                                                type="button"
+                                                className="ac-btn ac-btn-xs ac-btn-primary"
+                                                onClick={async () => {
+                                                    try {
+                                                        const r = await apiRequest<any>('/api/admin/servers/repair-links', {
+                                                            method: 'POST',
+                                                            body: JSON.stringify({ owner_id: Number(discoverOwnerId) || user?.id || 1 }),
+                                                        });
+                                                        toast.success(`Repaired ${r?.repaired || 0} broken server link(s)!`);
+                                                        await openDiscoverModal();
+                                                        await loadTab('servers');
+                                                    } catch (err: any) {
+                                                        toast.error(err?.message || 'Failed to repair links.');
+                                                    }
+                                                }}
+                                            >
+                                                Repair Broken Links
+                                            </button>
+                                        </div>
+                                    )}
+
+                                    {/* Defaults for imported servers */}
+                                    <div className="ac-grid-3" style={{ gap: 8 }}>
+                                        <div>
+                                            <label className="ac-label">Assign Owner</label>
+                                            <select className="ac-input ac-input-sm" value={discoverOwnerId} onChange={(e) => setDiscoverOwnerId(e.target.value)}>
+                                                {(discoverData.users || []).map((u: any) => (
+                                                    <option key={u.id} value={String(u.id)}>
+                                                        {u.username} ({u.email})
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label className="ac-label">Default RAM (MB)</label>
+                                            <input className="ac-input ac-input-sm ac-mono" type="number" min={256} value={discoverMemory} onChange={(e) => setDiscoverMemory(e.target.value)} />
+                                        </div>
+                                        <div>
+                                            <label className="ac-label">Default Disk Limit (MB)</label>
+                                            <input className="ac-input ac-input-sm ac-mono" type="number" min={1024} value={discoverDisk} onChange={(e) => setDiscoverDisk(e.target.value)} />
+                                        </div>
+                                    </div>
+
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+                                        <span className="ac-muted">
+                                            Found <strong>{discoverData.discovered.filter((d) => !d.alreadyLinked).length}</strong> unlinked folder(s) •{' '}
+                                            {discoverData.discovered.filter((d) => d.alreadyLinked).length} already linked
+                                        </span>
+                                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', color: 'var(--ac-muted)' }}>
+                                            <input type="checkbox" checked={showLinkedDisk} onChange={(e) => setShowLinkedDisk(e.target.checked)} />
+                                            Show already linked folders
+                                        </label>
+                                    </div>
+
+                                    {(() => {
+                                        const visible = discoverData.discovered.filter((d) => showLinkedDisk || !d.alreadyLinked);
+                                        if (visible.length === 0) {
+                                            return (
+                                                <div style={{ padding: '28px 16px', textAlign: 'center', borderRadius: 10, border: '1px dashed var(--ac-border)', color: 'var(--ac-muted)', fontSize: 12.5 }}>
+                                                    All detected server folders on connected nodes are already linked in the database!
+                                                    <div style={{ marginTop: 6, fontSize: 11.5 }}>
+                                                        If older servers live in a different directory on your VPS, run <code className="ac-mono">find / -name server.jar</code> to locate them.
+                                                    </div>
+                                                </div>
+                                            );
+                                        }
+                                        return (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                                {visible.map((item) => {
+                                                    const key = `${item.nodeId}:${item.uuid}`;
+                                                    const checked = Boolean(discoverSelected[key]);
+                                                    return (
+                                                        <div
+                                                            key={key}
+                                                            style={{
+                                                                padding: '10px 12px',
+                                                                borderRadius: 10,
+                                                                border: `1px solid ${checked ? 'var(--ac-accent)' : 'var(--ac-border)'}`,
+                                                                background: item.alreadyLinked ? 'rgba(255,255,255,0.015)' : checked ? 'rgba(16,185,129,0.07)' : 'rgba(255,255,255,0.025)',
+                                                                display: 'flex',
+                                                                alignItems: 'flex-start',
+                                                                gap: 10,
+                                                                opacity: item.alreadyLinked ? 0.65 : 1,
+                                                            }}
+                                                        >
+                                                            <input
+                                                                type="checkbox"
+                                                                style={{ marginTop: 4 }}
+                                                                disabled={item.alreadyLinked}
+                                                                checked={checked}
+                                                                onChange={(e) => setDiscoverSelected((prev) => ({ ...prev, [key]: e.target.checked }))}
+                                                            />
+                                                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                                                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                                                    {item.alreadyLinked ? (
+                                                                        <strong style={{ fontSize: 13.5 }}>{item.linkedServer?.name || item.suggestedName}</strong>
+                                                                    ) : (
+                                                                        <input
+                                                                            className="ac-input ac-input-sm"
+                                                                            style={{ maxWidth: 260, fontWeight: 600 }}
+                                                                            value={discoverNames[key] ?? item.suggestedName}
+                                                                            onChange={(e) => setDiscoverNames((prev) => ({ ...prev, [key]: e.target.value }))}
+                                                                            placeholder="Server display name"
+                                                                        />
+                                                                    )}
+                                                                    <span className="ac-badge" style={{ fontSize: 10 }}>{item.nodeName}</span>
+                                                                    <span className="ac-badge" style={{ fontSize: 10, textTransform: 'uppercase' }}>{item.software}</span>
+                                                                    <span className="ac-mono" style={{ fontSize: 11.5, color: 'var(--ac-text)' }}>
+                                                                        {formatBytes(item.sizeBytes || 0, 1)}
+                                                                    </span>
+                                                                    {item.alreadyLinked && (
+                                                                        <span className="ac-badge ac-badge-running" style={{ fontSize: 10 }}>Linked</span>
+                                                                    )}
+                                                                    {item.isEmpty && !item.alreadyLinked && (
+                                                                        <span className="ac-badge ac-badge-offline" style={{ fontSize: 10 }}>Empty folder</span>
+                                                                    )}
+                                                                </div>
+                                                                <div className="ac-mono" style={{ fontSize: 11, color: 'var(--ac-muted)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                                                                    <span>UUID: {item.uuid}</span>
+                                                                    <span>Port: :{item.port}</span>
+                                                                    <span>{item.onlineMode ? 'Online' : 'Cracked'}</span>
+                                                                    {item.hasWorld && <span style={{ color: '#4ade80' }}>World OK</span>}
+                                                                    {item.hasJar && <span>{item.jarFile || 'run.sh'}</span>}
+                                                                    {item.pluginCount > 0 && <span>{item.pluginCount} plugin(s)</span>}
+                                                                </div>
+                                                                {item.inPrimaryDir === false && (
+                                                                    <div style={{ fontSize: 11, color: '#fde68a' }}>
+                                                                        Note: located in alternate folder <code className="ac-mono">{item.sourceRoot}</code> — move it into the node&apos;s primary servers directory if needed after importing.
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        );
+                                    })()}
+                                </>
+                            ) : null}
+                        </div>
+                        <div className="ac-modal-footer">
+                            <button type="button" className="ac-btn" onClick={() => setDiscoverOpen(false)} disabled={discoverImporting}>
+                                Close
+                            </button>
+                            <button
+                                type="button"
+                                className="ac-btn ac-btn-primary"
+                                disabled={
+                                    discoverLoading ||
+                                    discoverImporting ||
+                                    !discoverData ||
+                                    !discoverData.discovered.some((d) => !d.alreadyLinked && discoverSelected[`${d.nodeId}:${d.uuid}`])
+                                }
+                                onClick={async () => {
+                                    if (!discoverData) return;
+                                    const chosen = discoverData.discovered
+                                        .filter((d) => !d.alreadyLinked && discoverSelected[`${d.nodeId}:${d.uuid}`])
+                                        .map((d) => ({
+                                            ...d,
+                                            name: (discoverNames[`${d.nodeId}:${d.uuid}`] || d.suggestedName || `Recovered ${d.uuidShort}`).trim(),
+                                        }));
+                                    if (chosen.length === 0) return;
+                                    setDiscoverImporting(true);
+                                    try {
+                                        const r = await apiRequest<any>('/api/admin/servers/import-disk', {
+                                            method: 'POST',
+                                            body: JSON.stringify({
+                                                owner_id: Number(discoverOwnerId) || user?.id || 1,
+                                                memory: Number(discoverMemory) || 2048,
+                                                disk: Number(discoverDisk) || 10240,
+                                                items: chosen,
+                                            }),
+                                        });
+                                        const cnt = r?.imported?.length || 0;
+                                        toast.success(`Recovered & linked ${cnt} server(s) with 0% data loss!`);
+                                        setDiscoverOpen(false);
+                                        await loadTab(tab === 'servers' ? 'servers' : 'nodes');
+                                    } catch (err: any) {
+                                        toast.error(err?.message || 'Import failed.');
+                                    } finally {
+                                        setDiscoverImporting(false);
+                                    }
+                                }}
+                            >
+                                <HardDrive size={14} />
+                                {discoverImporting
+                                    ? 'Importing…'
+                                    : `Import Selected (${discoverData ? discoverData.discovered.filter((d) => !d.alreadyLinked && discoverSelected[`${d.nodeId}:${d.uuid}`]).length : 0})`}
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}

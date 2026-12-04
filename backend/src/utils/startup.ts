@@ -339,3 +339,60 @@ export function validateEggVariableValue(value: string, rulesStr: string): strin
 
     return null;
 }
+
+/**
+ * Lowers OS CPU scheduling priority (`nice +10`) and raises Linux `oom_score_adj` (`500`)
+ * on a spawned Minecraft child process so the Astro Cloud Panel, reverse WS tunnel,
+ * Discord bot, cloudflared, and SSH NEVER freeze or get OOM-killed before Java.
+ */
+export function protectHostFromChildProcess(pid: number | undefined): void {
+    if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+    try {
+        // Higher nice value = lower CPU priority when host is saturated (still gets 100% CPU when idle!)
+        os.setPriority(pid, 10);
+    } catch {
+        // ignore if unsupported or lacking permissions
+    }
+    if (process.platform === 'linux') {
+        try {
+            fs.writeFileSync(`/proc/${pid}/oom_score_adj`, '500');
+        } catch {
+            // ignore in unprivileged containers
+        }
+    }
+}
+
+/**
+ * Prevents Paper's bundled Spark background profiler from hanging the main tick thread
+ * (`SparksFly.executeMainThreadTasks` / 10s watchdog thread dump) on 1-2 vCPU or <= 4 GB VPSes.
+ * Admins can still run `/spark profiler start` manually whenever needed.
+ */
+export function tuneLowCpuPaperSpark(serverDir: string, software?: string): boolean {
+    const sw = String(software || 'paper').toLowerCase();
+    if (!['paper', 'purpur', 'leaf', 'pufferfish', 'folia', 'spigot', 'bukkit'].includes(sw)) return false;
+    const cpuCount = Math.max(1, os.cpus()?.length || 1);
+    const hostMb = detectHostMemoryLimitMb();
+    if (cpuCount > 2 && hostMb > 4096) return false;
+
+    const cfgDir = `${serverDir}/config`;
+    const paperGlobal = `${cfgDir}/paper-global.yml`;
+    try {
+        if (!fs.existsSync(paperGlobal)) {
+            fs.mkdirSync(cfgDir, { recursive: true });
+            fs.writeFileSync(
+                paperGlobal,
+                '# Auto-tuned by Astro Cloud for smooth low-CPU VPS startup (/spark still works on demand)\nspark:\n  enable-immediately: false\n  enabled: true\n'
+            );
+            return true;
+        }
+        const raw = fs.readFileSync(paperGlobal, 'utf8');
+        if (/^(\s*)enable-immediately:\s*true\b/m.test(raw)) {
+            fs.writeFileSync(paperGlobal, raw.replace(/^(\s*)enable-immediately:\s*true\b/m, '$1enable-immediately: false'));
+            return true;
+        }
+    } catch {
+        // non-fatal
+    }
+    return false;
+}
+
