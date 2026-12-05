@@ -19,6 +19,7 @@ import { db } from './backend/src/database/connection';
 import { runMigrations } from './backend/src/database/migrate';
 import { runSeeders } from './backend/src/database/seed';
 import { attachSessionUser, csrfProtection, formatApiError } from './backend/src/middleware/auth';
+import { clearBootRecoveryTimers, scheduleLocalBootRecovery } from './backend/src/processes/bootRecovery';
 import { processManager } from './backend/src/processes/ServerProcessManager';
 import { stopMcRouter, syncMcRouterFromSettings } from './backend/src/network/mcSubdomainRouter';
 import { ensureInitialPlayDomain } from './backend/src/network/playDomains';
@@ -207,11 +208,12 @@ async function bootstrap() {
     sessionCleanupTimer.unref?.();
 
     httpServer.listen(config.port, config.host, () => {
-        logger.info(`Astro Cloud v4.0 Panel listening on http://${config.host}:${config.port}`, {
+        logger.info(`Astro Cloud v4.3 Panel listening on http://${config.host}:${config.port}`, {
             db: db.getDriver(),
             mode: 'multi-node',
             detachOnShutdown: config.detachServersOnShutdown,
         });
+        scheduleLocalBootRecovery(5000);
     });
 
     let shuttingDown = false;
@@ -220,6 +222,7 @@ async function bootstrap() {
         shuttingDown = true;
         logger.info('Graceful shutdown initiated...', { detachServers: config.detachServersOnShutdown });
         clearInterval(sessionCleanupTimer);
+        clearBootRecoveryTimers();
         stopScheduler();
         await stopMcRouter();
         processManager.stopMonitor();

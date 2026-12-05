@@ -16,6 +16,7 @@ import { config } from '../config/index';
 import { db } from '../database/connection';
 import * as fileManager from '../files/fileManager';
 import { PathTraversalError } from '../files/pathSafety';
+import { markServerDesiredState, setServerAutoStart } from '../processes/bootRecovery';
 import { getMcRouterStatus, invalidateMcRouterCache } from '../network/mcSubdomainRouter';
 import { computeServerCustomDomainTarget, getActivePlayDomainMeta } from '../network/playDomains';
 import {
@@ -556,18 +557,6 @@ router.get('/servers/:server/resources', requireServerAccess(), async (req: Requ
             const stats = await callRemoteNode<any>(node!, 'GET', `/agent/servers/${server.uuid}/resources`, undefined, {
                 timeoutMs: 4500,
             });
-            const detectedEp =
-                typeof stats.minekub_endpoint === 'string' && stats.minekub_endpoint.trim()
-                    ? stats.minekub_endpoint.trim().toLowerCase().slice(0, 190)
-                    : null;
-            if (detectedEp && detectedEp !== server.minekub_endpoint) {
-                void db
-                    .execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
-                        detectedEp,
-                        server.uuid,
-                    ])
-                    .catch(() => {});
-            }
             const liveBore =
                 typeof stats.bore_endpoint === 'string' && stats.bore_endpoint.trim()
                     ? stats.bore_endpoint.trim().toLowerCase()
@@ -721,6 +710,16 @@ router.post('/servers/:server/power', requireServerAccess(), async (req: Request
         return;
     }
     try {
+        // Security fix (v4.3): enforce suspended & installing guards on BOTH local AND remote nodes
+        if (server.status === 'suspended' && (signal === 'start' || signal === 'restart')) {
+            res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Server is suspended.'));
+            return;
+        }
+        if (server.status === 'installing') {
+            res.status(409).json(formatApiError(409, 'ConflictHttpException', 'Server is currently installing.'));
+            return;
+        }
+        const desiredRunning = signal === 'start' || signal === 'restart';
         const node = await getNodeForServer(server.node_id);
         if (isRemoteNode(node)) {
             const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
@@ -748,15 +747,9 @@ router.post('/servers/:server/power', requireServerAccess(), async (req: Request
                     image: server.image || 'java:auto',
                 },
             });
+            await markServerDesiredState(server.id, desiredRunning);
         } else {
-            if (server.status === 'suspended') {
-                res.status(403).json(formatApiError(403, 'AccessDeniedHttpException', 'Server is suspended.'));
-                return;
-            }
-            if (server.status === 'installing') {
-                res.status(409).json(formatApiError(409, 'ConflictHttpException', 'Server is currently installing.'));
-                return;
-            }
+            await markServerDesiredState(server.id, desiredRunning);
             if (signal === 'kill') {
                 await processManager.handlePowerAction(server.id, 'kill');
             } else {
@@ -1852,6 +1845,9 @@ router.get('/servers/:server/startup', requireServerAccess('startup.read'), asyn
             startup_command: transformed.attributes.invocation,
             raw_startup_command: server.startup,
             docker_images: dockerImages,
+            auto_start: server.auto_start === undefined || server.auto_start === null ? true : Boolean(Number(server.auto_start)),
+            was_running: Boolean(Number(server.was_running || 0)),
+            restart_policy: server.restart_policy || 'on-failure',
         },
     });
 });
@@ -1898,7 +1894,39 @@ router.put('/servers/:server/startup/variable', requireServerAccess('startup.upd
         meta: {
             startup_command: transformed.attributes.invocation,
             raw_startup_command: server.startup,
+            auto_start: server.auto_start === undefined || server.auto_start === null ? true : Boolean(Number(server.auto_start)),
+            was_running: Boolean(Number(server.was_running || 0)),
+            restart_policy: server.restart_policy || 'on-failure',
         },
+    });
+});
+
+router.put('/servers/:server/settings/auto-start', requireServerAccess('startup.update'), async (req: Request, res: Response) => {
+    const autoStart = Boolean(req.body?.auto_start ?? req.body?.autoStart ?? true);
+    const rawPolicy = req.body?.restart_policy ?? req.body?.restartPolicy;
+    const allowedPolicies = new Set(['on-failure', 'always', 'never']);
+    let restartPolicy: 'on-failure' | 'always' | 'never' | undefined;
+    if (rawPolicy !== undefined) {
+        const normalized = String(rawPolicy).trim().toLowerCase();
+        if (!allowedPolicies.has(normalized)) {
+            res.status(422).json(formatApiError(422, 'ValidationException', 'restart_policy must be on-failure, always, or never.'));
+            return;
+        }
+        restartPolicy = normalized as 'on-failure' | 'always' | 'never';
+    }
+    await setServerAutoStart(req.server!.id, autoStart, restartPolicy);
+    await logActivity({
+        event: 'server:settings.auto_start',
+        actorId: req.user!.id,
+        subjectType: 'server',
+        subjectId: req.server!.id,
+        ip: req.ip,
+        properties: { auto_start: autoStart, restart_policy: restartPolicy || req.server!.restart_policy || 'on-failure' },
+    });
+    res.json({
+        ok: true,
+        auto_start: autoStart,
+        restart_policy: restartPolicy || req.server!.restart_policy || 'on-failure',
     });
 });
 

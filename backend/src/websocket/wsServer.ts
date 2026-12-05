@@ -13,6 +13,7 @@ import {
     sendRemoteAgentWsCommand,
     subscribeRemoteAgentConsole,
 } from '../nodes/nodeBridge';
+import { scheduleRemoteNodeBootRecovery } from '../processes/bootRecovery';
 import { processManager } from '../processes/ServerProcessManager';
 import { safeEqual } from '../utils/crypto';
 import { logger } from '../utils/logger';
@@ -117,6 +118,7 @@ export function attachWebSocketServer(httpServer: HttpServer): WebSocketServer {
                             .catch(() => {});
                         registerAgentTunnel(nodeRow.id, ws);
                         logger.info('Remote node reverse tunnel connected', { nodeId: nodeRow.id, name: nodeRow.name });
+                        scheduleRemoteNodeBootRecovery(nodeRow.id, nodeRow.name);
                     });
                 })
                 .catch(() => socket.destroy());

@@ -646,11 +646,55 @@ export function inspectServerDirectory(serverDir: string, uuid: string, sourceRo
 }
 
 /**
- * Standard + legacy server storage directories checked during zero-data-loss recovery
- * on both the main panel VPS (Local Node) and remote worker VPSes (`astro-node`).
+ * OS system directories blocked from admin-supplied custom scan roots.
  */
-export function getStandardServerScanRoots(primaryDir: string, cwd = process.cwd()): string[] {
-    const candidates = [
+const FORBIDDEN_SCAN_ROOTS = new Set([
+    '/',
+    '/bin',
+    '/boot',
+    '/dev',
+    '/etc',
+    '/lib',
+    '/lib64',
+    '/proc',
+    '/run',
+    '/sbin',
+    '/sys',
+    '/usr',
+    '/var',
+]);
+
+/**
+ * Validates an admin-supplied custom folder path for disk server scanning/recovery.
+ * Blocks critical OS directories, null bytes, and relative traversal tricks.
+ */
+export function sanitizeExtraScanRoot(raw?: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('\0') || trimmed.length > 300) return null;
+    if (!path.isAbsolute(trimmed)) return null;
+    const abs = path.resolve(trimmed);
+    if (FORBIDDEN_SCAN_ROOTS.has(abs)) return null;
+    if (abs.startsWith('/proc/') || abs.startsWith('/sys/') || abs.startsWith('/dev/') || abs.startsWith('/etc/')) {
+        return null;
+    }
+    return abs;
+}
+
+export function isValidDiskServerFolderName(name: string): boolean {
+    return (
+        typeof name === 'string' &&
+        !name.startsWith('.') &&
+        !name.includes('..') &&
+        /^[a-zA-Z0-9._-]{2,64}$/.test(name)
+    );
+}
+
+/**
+ * Standard roots scanned on both the main panel VPS (Local Node) and remote worker VPSes (`astro-node`).
+ */
+export function getStandardServerScanRoots(primaryDir: string, cwd = process.cwd(), extraRoot?: string | null): string[] {
+    const candidates: string[] = [
         primaryDir,
         path.resolve(cwd, 'storage', 'servers'),
         path.resolve(cwd, 'storage', 'node-servers'),
@@ -662,13 +706,60 @@ export function getStandardServerScanRoots(primaryDir: string, cwd = process.cwd
         '/root/ptero-js/storage/servers',
         '/root/ptero-js/storage/node-servers',
         '/root/ptero-js/volumes',
+        '/root/panel/storage/servers',
+        '/root/panel/storage/node-servers',
+        '/root/servers',
+        '/root/minecraft',
+        '/root/mc',
+        '/root/mc-servers',
         '/opt/astro-cloud/storage/servers',
         '/opt/astro-cloud/storage/node-servers',
         '/opt/ptero-js/storage/servers',
         '/opt/ptero-js/storage/node-servers',
+        '/srv/astro-cloud/storage/servers',
+        '/srv/astro-cloud/storage/node-servers',
+        '/srv/ptero-js/storage/servers',
+        '/srv/servers',
+        '/var/lib/astro-cloud/servers',
+        '/var/lib/ptero-js/servers',
         '/var/lib/pterodactyl/volumes',
+        '/data/servers',
+        '/mnt/servers',
         '/home/ptero-js/storage/servers',
     ];
+
+    // Also include optional env-configured extra scan roots (comma or colon separated)
+    const envExtra = String(process.env.EXTRA_SERVER_SCAN_DIRS || '').trim();
+    if (envExtra) {
+        for (const part of envExtra.split(/[,:]+/)) {
+            const safe = sanitizeExtraScanRoot(part);
+            if (safe) candidates.push(safe);
+        }
+    }
+
+    // Safely include common `/home/<user>/{astro-cloud,ptero-js}/storage/{servers,node-servers}` folders
+    try {
+        if (fs.existsSync('/home')) {
+            for (const entry of fs.readdirSync('/home', { withFileTypes: true })) {
+                if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+                candidates.push(
+                    `/home/${entry.name}/astro-cloud/storage/servers`,
+                    `/home/${entry.name}/astro-cloud/storage/node-servers`,
+                    `/home/${entry.name}/ptero-js/storage/servers`,
+                    `/home/${entry.name}/ptero-js/storage/node-servers`,
+                    `/home/${entry.name}/servers`
+                );
+            }
+        }
+    } catch {
+        // Ignore restricted /home permissions
+    }
+
+    const safeExtra = sanitizeExtraScanRoot(extraRoot);
+    if (safeExtra) {
+        candidates.push(safeExtra);
+    }
+
     const unique: string[] = [];
     const seen = new Set<string>();
     for (const c of candidates) {
@@ -682,17 +773,18 @@ export function getStandardServerScanRoots(primaryDir: string, cwd = process.cwd
 }
 
 /**
- * Safely symlinks a recovered server folder found in a trusted legacy scan root
+ * Safely symlinks a recovered server folder found in a trusted legacy (or admin-verified custom) scan root
  * into the active `primaryDir/<uuid>` with ZERO file copy and ZERO data deletion.
  */
 export function ensureServerDirLinked(
     primaryDir: string,
     uuid: string,
-    sourceRoot?: string | null
+    sourceRoot?: string | null,
+    extraTrustedRoot?: string | null
 ): { linked: boolean; targetDir: string; reason?: string } {
     const cleanPrimary = path.resolve(primaryDir);
     const targetDir = path.join(cleanPrimary, uuid);
-    if (!/^[a-zA-Z0-9-]{6,64}$/.test(uuid)) {
+    if (!isValidDiskServerFolderName(uuid)) {
         return { linked: false, targetDir, reason: 'invalid_uuid' };
     }
     if (fs.existsSync(targetDir)) {
@@ -705,8 +797,8 @@ export function ensureServerDirLinked(
     if (cleanSourceRoot === cleanPrimary) {
         return { linked: false, targetDir, reason: 'same_root' };
     }
-    // Strict allowlist check so only known panel/node server directories can ever be linked
-    const allowed = new Set(getStandardServerScanRoots(cleanPrimary).map((r) => path.resolve(r)));
+    // Allowlist: known panel/node server directories + explicit admin-validated custom root
+    const allowed = new Set(getStandardServerScanRoots(cleanPrimary, process.cwd(), extraTrustedRoot).map((r) => path.resolve(r)));
     if (!allowed.has(cleanSourceRoot)) {
         return { linked: false, targetDir, reason: 'untrusted_root' };
     }
@@ -749,8 +841,7 @@ export function scanRootsForDiskServers(roots: string[]): DiscoveredDiskServer[]
         }
         for (const e of entries) {
             if (!e.isDirectory() && !e.isSymbolicLink()) continue;
-            // Match UUID or hex/alphanumeric server folder names (skip hidden/system dirs)
-            if (e.name.startsWith('.') || !/^[a-zA-Z0-9-]{6,64}$/.test(e.name)) continue;
+            if (!isValidDiskServerFolderName(e.name)) continue;
             const full = path.join(root, e.name);
             try {
                 if (!fs.statSync(full).isDirectory()) continue;
@@ -758,6 +849,12 @@ export function scanRootsForDiskServers(roots: string[]): DiscoveredDiskServer[]
                 continue;
             }
             const info = inspectServerDirectory(full, e.name, root);
+            const isClassicId = /^[a-zA-Z0-9-]{6,64}$/.test(e.name);
+            // For short or custom folder names (containing '_' or '.'), only list if Minecraft files actually exist!
+            const hasPropsFile = fs.existsSync(path.join(full, 'server.properties')) || fs.existsSync(path.join(full, 'eula.txt'));
+            if (!isClassicId && info.isEmpty && !info.hasWorld && !hasPropsFile && !info.hasJar) {
+                continue;
+            }
             const prev = seen.get(info.uuid);
             // Prefer primary (first-listed) root when sizes match; otherwise prefer larger populated folder
             if (!prev || info.sizeBytes > prev.sizeBytes) {

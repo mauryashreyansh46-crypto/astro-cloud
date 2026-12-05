@@ -33,8 +33,10 @@ import {
     getStandardServerScanRoots,
     ingestMinekubeLogLine,
     installMinekubeConnect,
+    isValidDiskServerFolderName,
     readServerOnlineMode,
     removeMinekubeConnect,
+    sanitizeExtraScanRoot,
     saveMinekubeToken,
     scanRootsForDiskServers,
     startCrackedBoreTunnel,
@@ -51,15 +53,23 @@ import { safeEqual } from './backend/src/utils/crypto';
 import { isValidServerPort, safeFetchBuffer, sanitizeJarFilename } from './backend/src/utils/networkSafety';
 import { detectHostMemoryLimitMb, protectHostFromChildProcess, tuneLowCpuPaperSpark } from './backend/src/utils/startup';
 
+// Load dedicated .env.node first so PM2 restarts & VPS reboots ALWAYS keep remote node tokens!
+const NODE_ENV_FILE = path.resolve(process.cwd(), '.env.node');
+if (fs.existsSync(NODE_ENV_FILE)) {
+    dotenv.config({ path: NODE_ENV_FILE });
+}
 dotenv.config();
 
-const AGENT_VERSION = '4.0.0-astro-node';
+const AGENT_VERSION = '4.3.0-astro-node';
 const PANEL_URL = (process.env.PANEL_URL || '').replace(/\/+$/, '');
 const NODE_TOKEN_ID = process.env.NODE_TOKEN_ID || '';
 const NODE_TOKEN = process.env.NODE_TOKEN || '';
 const NODE_PORT = Number(process.env.NODE_PORT || 8080);
 const NODE_HOST = process.env.NODE_HOST || '0.0.0.0';
 const DETACH_ON_SHUTDOWN = process.env.DETACH_SERVERS_ON_SHUTDOWN === 'true';
+const SELF_HEAL_SERVERS = String(process.env.NODE_SELF_HEAL_SERVERS ?? 'true').toLowerCase() !== 'false';
+const SELF_HEAL_DELAY_SEC = Math.max(1, Math.min(60, Math.floor(Number(process.env.NODE_SELF_HEAL_DELAY_SEC || 6))));
+const NODE_STATE_FILE = path.resolve(process.cwd(), 'storage', 'node-state.json');
 
 const SERVERS_DIR = path.resolve(process.cwd(), process.env.NODE_SERVERS_DIR || 'storage/node-servers');
 const BACKUPS_DIR = path.resolve(process.cwd(), process.env.NODE_BACKUPS_DIR || 'storage/node-backups');
@@ -112,10 +122,58 @@ const diskCache = new Map<string, { bytes: number; at: number; pending?: boolean
 
 function sanitizeUuid(uuid: string): string {
     const clean = String(uuid || '').trim();
-    if (!/^[a-zA-Z0-9-]{4,64}$/.test(clean)) {
+    if (!isValidDiskServerFolderName(clean)) {
         throw new Error('Invalid server UUID.');
     }
     return clean;
+}
+
+interface NodeDesiredServer {
+    meta: Record<string, any>;
+    updatedAt: string;
+}
+
+function readNodeDesiredState(): Record<string, NodeDesiredServer> {
+    try {
+        if (!fs.existsSync(NODE_STATE_FILE)) return {};
+        const parsed = JSON.parse(fs.readFileSync(NODE_STATE_FILE, 'utf8'));
+        if (parsed && typeof parsed.running === 'object' && parsed.running !== null) {
+            return parsed.running as Record<string, NodeDesiredServer>;
+        }
+    } catch {
+        // Ignore corrupted state file
+    }
+    return {};
+}
+
+function writeNodeDesiredState(running: Record<string, NodeDesiredServer>): void {
+    try {
+        fs.mkdirSync(path.dirname(NODE_STATE_FILE), { recursive: true });
+        const tmp = `${NODE_STATE_FILE}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), running }, null, 2), {
+            mode: 0o600,
+        });
+        fs.renameSync(tmp, NODE_STATE_FILE);
+    } catch (err) {
+        console.warn('[astro-node] Failed to persist node-state.json:', (err as Error).message);
+    }
+}
+
+function saveDesiredRunningServer(uuid: string, meta?: Record<string, any>): void {
+    const state = readNodeDesiredState();
+    state[uuid] = {
+        meta: meta && typeof meta === 'object' ? { ...meta } : state[uuid]?.meta || {},
+        updatedAt: new Date().toISOString(),
+    };
+    writeNodeDesiredState(state);
+}
+
+function clearDesiredRunningServer(uuid: string): void {
+    const state = readNodeDesiredState();
+    if (uuid in state) {
+        delete state[uuid];
+        writeNodeDesiredState(state);
+    }
 }
 
 function getServerDir(uuid: string): string {
@@ -317,6 +375,12 @@ function invalidateDiskCache(uuid: string): void {
 
 async function computeDirBytesAsync(dir: string): Promise<number> {
     let total = 0;
+    const visitedDirs = new Set<string>();
+    try {
+        visitedDirs.add(await fs.promises.realpath(dir));
+    } catch {
+        visitedDirs.add(path.resolve(dir));
+    }
     const stack = [dir];
     let visited = 0;
     while (stack.length > 0 && visited < 150_000) {
@@ -331,7 +395,19 @@ async function computeDirBytesAsync(dir: string): Promise<number> {
             visited += 1;
             const full = path.join(current, e.name);
             try {
-                if (e.isSymbolicLink()) continue;
+                if (e.isSymbolicLink()) {
+                    const st = await fs.promises.stat(full);
+                    if (st.isDirectory()) {
+                        const real = await fs.promises.realpath(full);
+                        if (!visitedDirs.has(real)) {
+                            visitedDirs.add(real);
+                            stack.push(full);
+                        }
+                    } else if (st.isFile()) {
+                        total += st.size;
+                    }
+                    continue;
+                }
                 if (e.isDirectory()) {
                     stack.push(full);
                 } else if (e.isFile()) {
@@ -339,7 +415,7 @@ async function computeDirBytesAsync(dir: string): Promise<number> {
                     total += st.size;
                 }
             } catch {
-                // skip transient files
+                // skip transient or broken symlink files
             }
         }
     }
@@ -881,9 +957,10 @@ app.use('/agent', authMiddleware);
 
 // ==================== DISCOVER DISK SERVERS (ZERO-DATA-LOSS RECOVERY) ====================
 
-app.get('/agent/servers/discover', (_req: Request, res: Response) => {
+app.get('/agent/servers/discover', (req: Request, res: Response) => {
     try {
-        const roots = getStandardServerScanRoots(SERVERS_DIR);
+        const extraPath = sanitizeExtraScanRoot(typeof req.query?.extraPath === 'string' ? req.query.extraPath : null);
+        const roots = getStandardServerScanRoots(SERVERS_DIR, process.cwd(), extraPath);
         const discovered = scanRootsForDiskServers(roots).map((item) => {
             const m = servers.get(item.uuid);
             const pid = m?.proc?.pid || detectOrphanPid(item.uuid);
@@ -893,18 +970,19 @@ app.get('/agent/servers/discover', (_req: Request, res: Response) => {
                 inPrimaryDir: path.resolve(item.sourceRoot) === path.resolve(SERVERS_DIR),
             };
         });
-        res.json({ ok: true, serversDir: SERVERS_DIR, servers: discovered });
+        res.json({ ok: true, serversDir: SERVERS_DIR, extraPath: extraPath || null, servers: discovered });
     } catch (err) {
         res.status(500).json({ error: (err as Error).message });
     }
 });
 
-// Zero-copy symlink helper when recovering a server found inside a legacy directory on this remote node
+// Zero-copy symlink helper when recovering a server found inside a legacy or custom admin-scanned directory
 app.post('/agent/servers/link-disk', (req: Request, res: Response) => {
     try {
         const uuid = sanitizeUuid(String(req.body?.uuid || ''));
         const sourceRoot = typeof req.body?.sourceRoot === 'string' ? req.body.sourceRoot : '';
-        const result = ensureServerDirLinked(SERVERS_DIR, uuid, sourceRoot);
+        const extraRoot = sanitizeExtraScanRoot(typeof req.body?.extraRoot === 'string' ? req.body.extraRoot : null);
+        const result = ensureServerDirLinked(SERVERS_DIR, uuid, sourceRoot, extraRoot);
         res.json({ ok: true, ...result });
     } catch (err) {
         res.status(400).json({ error: (err as Error).message });
@@ -926,8 +1004,8 @@ app.get('/agent/servers/:uuid/resources', async (req: Request, res: Response) =>
     const cpuAbsolute = pid ? readProcCpuPercent(m, pid) : 0;
     const diskBytes = await getCachedDiskBytesAsync(uuid, 1500);
     const hints = getLiveServerNetworkHints(uuid, getServerDir(uuid));
-    if (hints.minekub_endpoint) {
-        pushTunnelNetworkHint(uuid, hints.minekub_endpoint, hints.bore_endpoint);
+    if (hints.bore_endpoint) {
+        pushTunnelNetworkHint(uuid, null, hints.bore_endpoint);
     }
 
     res.json({
@@ -993,14 +1071,18 @@ app.post('/agent/servers/:uuid/power', async (req: Request, res: Response) => {
 
     try {
         if (action === 'start') {
+            saveDesiredRunningServer(uuid, meta);
             void startServerProcess(uuid, meta).catch((e) =>
                 emitEvent(uuid, 'console output', `[astro-node] Start error: ${(e as Error).message}`)
             );
         } else if (action === 'stop') {
+            clearDesiredRunningServer(uuid);
             void stopServerGracefully(uuid, false);
         } else if (action === 'kill') {
+            clearDesiredRunningServer(uuid);
             await stopServerGracefully(uuid, true);
         } else if (action === 'restart') {
+            saveDesiredRunningServer(uuid, meta);
             void (async () => {
                 await stopServerGracefully(uuid, false);
                 await new Promise((r) => setTimeout(r, 800));
@@ -1884,9 +1966,15 @@ function startReverseTunnel(): void {
     const localTcpProxyMap = new Map<string, net.Socket>();
 
     let hbTimer: NodeJS.Timeout | null = null;
+    let isAlive = true;
+
+    ws.on('pong', () => {
+        isAlive = true;
+    });
 
     ws.on('open', () => {
         tunnelReconnectAttempt = 0;
+        isAlive = true;
         lastPushedEndpoint.clear();
         console.log(`[astro-node] Reverse WebSocket tunnel CONNECTED to ${PANEL_URL} (works behind NAT/firewalls!)`);
         try {
@@ -1895,7 +1983,7 @@ function startReverseTunnel(): void {
         // Sync active Bore.pub direct TCP endpoints for folders on this node on reconnect (Minekube removed)
         try {
             for (const entry of fs.readdirSync(SERVERS_DIR, { withFileTypes: true })) {
-                if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+                if ((!entry.isDirectory() && !entry.isSymbolicLink()) || entry.name.startsWith('.')) continue;
                 const hints = getLiveServerNetworkHints(entry.name, path.join(SERVERS_DIR, entry.name));
                 if (hints.bore_endpoint) {
                     pushTunnelNetworkHint(entry.name, null, hints.bore_endpoint);
@@ -1903,11 +1991,17 @@ function startReverseTunnel(): void {
             }
         } catch {}
         hbTimer = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-                try {
-                    ws.send(JSON.stringify({ type: 'heartbeat', agentVersion: AGENT_VERSION, system: collectSystemInfo() }));
-                } catch {}
+            if (ws.readyState !== WebSocket.OPEN) return;
+            if (!isAlive) {
+                console.warn('[astro-node] Reverse WS tunnel heartbeat timeout (stale socket) — forcing reconnect...');
+                try { ws.terminate(); } catch {}
+                return;
             }
+            isAlive = false;
+            try {
+                ws.ping();
+                ws.send(JSON.stringify({ type: 'heartbeat', agentVersion: AGENT_VERSION, system: collectSystemInfo() }));
+            } catch {}
         }, 20_000);
     });
 
@@ -2113,11 +2207,52 @@ httpServer.listen(NODE_PORT, NODE_HOST, () => {
     console.log(`[astro-node] Astro Cloud v${AGENT_VERSION} listening on http://${NODE_HOST}:${NODE_PORT}`);
     console.log(`[astro-node] Servers directory: ${SERVERS_DIR}`);
     console.log(`[astro-node] Backups directory: ${BACKUPS_DIR}`);
+    if (fs.existsSync(NODE_ENV_FILE)) {
+        console.log(`[astro-node] Loaded persistent credentials from .env.node`);
+    }
     if (PANEL_URL) {
         console.log(`[astro-node] Connecting to Panel: ${PANEL_URL}`);
         void sendHeartbeat();
         setInterval(() => void sendHeartbeat(), 20_000);
         startReverseTunnel();
+    } else {
+        console.warn('[astro-node] WARN: PANEL_URL is empty! Run the Connect command from Admin -> Nodes to write .env.node.');
+    }
+
+    // Standalone self-healing boot auto-restart: restores previously running servers even if Panel VPS is temporarily down!
+    if (SELF_HEAL_SERVERS) {
+        const healTimer = setTimeout(() => {
+            void (async () => {
+                const desired = readNodeDesiredState();
+                const entries = Object.entries(desired);
+                if (entries.length === 0) return;
+                console.log(`[astro-node] Self-heal check: ${entries.length} server(s) marked running before reboot/crash.`);
+                for (let i = 0; i < entries.length; i++) {
+                    const [uuid, entry] = entries[i];
+                    if (shuttingDown) break;
+                    try {
+                        sanitizeUuid(uuid);
+                    } catch {
+                        continue;
+                    }
+                    const dir = getServerDir(uuid);
+                    if (!fs.existsSync(dir)) continue;
+                    const m = servers.get(uuid);
+                    const pid = m?.proc?.pid || detectOrphanPid(uuid);
+                    if (pid || m?.state === 'running' || m?.state === 'starting' || startingLocks.has(uuid)) {
+                        continue;
+                    }
+                    console.log(`[astro-node] Self-heal auto-starting server ${uuid}...`);
+                    void startServerProcess(uuid, entry.meta || {}).catch((err) => {
+                        console.warn(`[astro-node] Self-heal start error for ${uuid}:`, (err as Error).message);
+                    });
+                    if (i < entries.length - 1) {
+                        await new Promise((r) => setTimeout(r, SELF_HEAL_DELAY_SEC * 1000));
+                    }
+                }
+            })();
+        }, 8000);
+        healTimer.unref?.();
     }
 });
 

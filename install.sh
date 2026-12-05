@@ -1828,9 +1828,10 @@ case "${1:-}" in
     start)     export_runtime_path; start_panel_pm2 "$(get_env_port)" ;;
     stop)      export_runtime_path; "$(find_pm2_bin)" stop "$PM2_APP_NAME" && ok "Stopped." ;;
     restart)   export_runtime_path; "$(find_pm2_bin)" restart "$PM2_APP_NAME" && ok "Restarted." ;;
+    autostart) export_runtime_path; bash "${APP_DIR}/scripts/setup-autostart.sh" "${2:---auto}" ;;
     version)   get_local_version ;;
     *)
-        echo "Usage: bash install.sh [menu|install|update|admin|cloudflare|uninstall [--purge]|status|start|stop|restart|version]"
+        echo "Usage: bash install.sh [menu|install|update|admin|cloudflare|autostart [--panel|--node|--both]|uninstall [--purge]|status|start|stop|restart|version]"
         exit 1
         ;;
 esac

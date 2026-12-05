@@ -87,6 +87,12 @@ export async function computeDirectorySizeAsync(dirPath: string): Promise<number
     }
 
     let total = 0;
+    const visitedDirs = new Set<string>();
+    try {
+        visitedDirs.add(await fs.promises.realpath(dirPath));
+    } catch {
+        visitedDirs.add(path.resolve(dirPath));
+    }
     const stack: string[] = [dirPath];
 
     while (stack.length > 0) {
@@ -105,6 +111,21 @@ export async function computeDirectorySizeAsync(dirPath: string): Promise<number
                 stack.push(full);
             } else if (entry.isFile()) {
                 filePaths.push(full);
+            } else if (entry.isSymbolicLink()) {
+                try {
+                    const st = await fs.promises.stat(full);
+                    if (st.isDirectory()) {
+                        const real = await fs.promises.realpath(full);
+                        if (!visitedDirs.has(real)) {
+                            visitedDirs.add(real);
+                            stack.push(full);
+                        }
+                    } else if (st.isFile()) {
+                        total += st.size;
+                    }
+                } catch {
+                    // Broken symlink — skip cleanly
+                }
             }
         }
 

@@ -6,9 +6,16 @@ import { Request, Response, Router } from 'express';
 import { config } from '../config/index';
 import { db } from '../database/connection';
 import { discoverJavaRuntimes } from '../minecraft/java';
-import { ensureServerDirLinked, getStandardServerScanRoots, scanRootsForDiskServers } from '../minecraft/minekub';
+import {
+    ensureServerDirLinked,
+    getStandardServerScanRoots,
+    isValidDiskServerFolderName,
+    sanitizeExtraScanRoot,
+    scanRootsForDiskServers,
+} from '../minecraft/minekub';
 import { formatApiError, getRequestHost, isHttpsRequest, isSuperAdminUser, requireAdmin, requireSuperAdmin } from '../middleware/auth';
 import { buildNodeBaseUrl, callRemoteNode, disconnectAgentTunnel, hasActiveAgentTunnel, isRemoteNode } from '../nodes/nodeBridge';
+import { clampDelaySeconds, getBootRecoverySummary, runAllNodesBootRecovery } from '../processes/bootRecovery';
 import { processManager } from '../processes/ServerProcessManager';
 import { logActivity } from '../services/activityService';
 import { botManager } from '../services/botManager';
@@ -77,9 +84,16 @@ function buildPanelOrigin(req: Request): string {
 }
 
 function buildJoinCommand(panelUrl: string, node: any): string {
-    // Sanitize values to single-quote safe shell arguments (prevents command injection)
+    // Save credentials into .env.node (chmod 600), start PM2 astro-node, and enable OS boot auto-restart + watchdog
     const sq = (s: string) => `'${String(s).replace(/'/g, "'\\''")}'`;
-    return `PANEL_URL=${sq(panelUrl)} NODE_TOKEN_ID=${sq(node.daemon_token_id)} NODE_TOKEN=${sq(node.daemon_token)} NODE_PORT=${sq(String(node.daemonListen || 8080))} pm2 start "npx tsx astro-node.ts" --name astro-node && pm2 save`;
+    const envLines = [
+        `PANEL_URL=${panelUrl}`,
+        `NODE_TOKEN_ID=${node.daemon_token_id}`,
+        `NODE_TOKEN=${node.daemon_token}`,
+        `NODE_PORT=${node.daemonListen || 8080}`,
+        `NODE_SELF_HEAL_SERVERS=true`,
+    ].join('\\n');
+    return `printf ${sq(envLines + '\\n')} > .env.node && chmod 600 .env.node && (pm2 delete astro-node 2>/dev/null || true) && pm2 start ecosystem.config.cjs --only astro-node && pm2 save --force && bash scripts/setup-autostart.sh --node`;
 }
 
 router.get('/overview', async (_req: Request, res: Response) => {
@@ -596,7 +610,20 @@ router.get('/servers/subdomain/check', async (req: Request, res: Response) => {
 });
 
 // Scan Local Node + all connected Remote WS Nodes for unlinked server folders on disk (zero-data-loss recovery!)
-router.get('/servers/discover', async (_req: Request, res: Response) => {
+router.get('/servers/discover', async (req: Request, res: Response) => {
+    const rawExtraPath = typeof req.query?.extraPath === 'string' ? req.query.extraPath.trim() : '';
+    const extraPath = sanitizeExtraScanRoot(rawExtraPath);
+    if (rawExtraPath && !extraPath) {
+        res.status(422).json(
+            formatApiError(
+                422,
+                'ValidationException',
+                'Custom scan path must be a safe absolute directory path (system dirs like /, /etc, /proc, /sys are blocked).'
+            )
+        );
+        return;
+    }
+
     const [existingRows, nodes, eggs, users] = await Promise.all([
         db.query<any>('SELECT id, uuid, uuidShort, name, node_id, owner_id, egg_id FROM servers'),
         db.query<any>('SELECT * FROM nodes ORDER BY id ASC'),
@@ -619,11 +646,12 @@ router.get('/servers/discover', async (_req: Request, res: Response) => {
     const discovered: any[] = [];
     const offlineNodes: Array<{ id: number; name: string; error: string }> = [];
 
-    // 1. Scan Local Node storage roots
+    // 1. Scan Local Node storage roots (+ optional custom extraPath)
     const localNode = nodes.find((n) => Number(n.id) === 1) || nodes[0];
     const localNodeId = Number(localNode?.id || 1);
     const localNodeName = localNode?.name || 'Local Node';
-    const localRoots = getStandardServerScanRoots(config.paths.serversDir);
+    const localRoots = getStandardServerScanRoots(config.paths.serversDir, process.cwd(), extraPath);
+    const existingLocalRoots = localRoots.filter((r) => fs.existsSync(r));
     for (const item of scanRootsForDiskServers(localRoots)) {
         const linked = byUuid.get(item.uuid.toLowerCase()) || null;
         discovered.push({
@@ -638,6 +666,7 @@ router.get('/servers/discover', async (_req: Request, res: Response) => {
     }
 
     // 2. Scan every Remote Node over Reverse WS Tunnel / HTTP agent
+    const remoteQuery = extraPath ? `?extraPath=${encodeURIComponent(extraPath)}` : '';
     const remoteNodes = nodes.filter((n) => isRemoteNode(n));
     await Promise.all(
         remoteNodes.map(async (node) => {
@@ -645,7 +674,7 @@ router.get('/servers/discover', async (_req: Request, res: Response) => {
                 const resp = await callRemoteNode<{ servers?: any[]; serversDir?: string }>(
                     node,
                     'GET',
-                    '/agent/servers/discover',
+                    `/agent/servers/discover${remoteQuery}`,
                     undefined,
                     { timeoutMs: 15_000 }
                 );
@@ -674,6 +703,8 @@ router.get('/servers/discover', async (_req: Request, res: Response) => {
         unlinkedCount: discovered.filter((d) => !d.alreadyLinked && !d.isEmpty).length,
         orphanDbServers,
         offlineNodes,
+        extraPath: extraPath || null,
+        scannedLocalRoots: existingLocalRoots,
         users,
         nodes: nodes.map((n) => ({ id: n.id, name: n.name, node_type: n.node_type })),
     });
@@ -706,8 +737,8 @@ router.post('/servers/import-disk', async (req: Request, res: Response) => {
 
     for (const raw of items) {
         const uuid = String(raw?.uuid || '').trim();
-        if (!/^[a-zA-Z0-9-]{6,64}$/.test(uuid)) {
-            skipped.push({ uuid: uuid || 'invalid', reason: 'Invalid UUID folder name' });
+        if (!isValidDiskServerFolderName(uuid)) {
+            skipped.push({ uuid: uuid || 'invalid', reason: 'Invalid folder name' });
             continue;
         }
         const exists = await db.queryOne<any>('SELECT id, name FROM servers WHERE uuid = ?', [uuid]);
@@ -770,13 +801,20 @@ router.post('/servers/import-disk', async (req: Request, res: Response) => {
                 ? raw.minekubEndpoint.trim().toLowerCase().slice(0, 190)
                 : null;
 
-        // If discovered in a legacy folder outside the primary servers dir, create a zero-copy symlink so world/plugins load immediately!
+        // If discovered in a legacy or custom admin-scanned folder outside primary servers dir, create a zero-copy symlink so world/plugins load immediately!
         const sourceRoot = typeof raw?.sourceRoot === 'string' && raw.sourceRoot.trim() ? raw.sourceRoot.trim() : null;
-        if (sourceRoot) {
+        const safeSourceRoot = sanitizeExtraScanRoot(sourceRoot);
+        if (safeSourceRoot) {
             if (isRemoteNode(node)) {
-                await callRemoteNode(node, 'POST', '/agent/servers/link-disk', { uuid, sourceRoot }, { timeoutMs: 8000 }).catch(() => {});
+                await callRemoteNode(
+                    node,
+                    'POST',
+                    '/agent/servers/link-disk',
+                    { uuid, sourceRoot: safeSourceRoot, extraRoot: safeSourceRoot },
+                    { timeoutMs: 8000 }
+                ).catch(() => {});
             } else {
-                ensureServerDirLinked(config.paths.serversDir, uuid, sourceRoot);
+                ensureServerDirLinked(config.paths.serversDir, uuid, safeSourceRoot, safeSourceRoot);
             }
         }
 
@@ -1080,9 +1118,21 @@ router.post('/servers/:id/suspend', async (req: Request, res: Response) => {
         } else {
             await processManager.stopServer(server.id, true);
         }
-        await db.execute("UPDATE servers SET status = 'suspended' WHERE id = ?", [server.id]);
+        await db.execute("UPDATE servers SET status = 'suspended', was_running = 0 WHERE id = ?", [server.id]);
         res.json({ ok: true, suspended: true });
     }
+});
+
+// Trigger manual boot-recovery check across Local Node and all online Remote Nodes
+router.post('/servers/boot-recovery/run', async (req: Request, res: Response) => {
+    const result = await runAllNodesBootRecovery();
+    await logActivity({
+        event: 'admin:servers.boot_recovery_run',
+        actorId: req.user!.id,
+        ip: req.ip,
+        properties: { startedCount: result.started.length, skipped: result.skipped, started: result.started },
+    });
+    res.json({ ok: true, ...result });
 });
 
 router.delete('/servers/:id', async (req: Request, res: Response) => {
@@ -1246,9 +1296,10 @@ router.delete('/domains/:id', requireSuperAdmin, async (req: Request, res: Respo
 router.get('/settings', async (req: Request, res: Response) => {
     const superAdmin = isSuperAdminUser(req.user);
     await ensureInitialPlayDomain(getRequestHost(req));
-    const [rows, routing] = await Promise.all([
+    const [rows, routing, bootRecovery] = await Promise.all([
         db.query<{ key: string; value: string }>('SELECT `key`, value FROM settings'),
         getRoutingSettings(true, getRequestHost(req)),
+        getBootRecoverySummary(),
     ]);
     const settings: Record<string, string> = {};
     for (const r of rows) {
@@ -1259,6 +1310,7 @@ router.get('/settings', async (req: Request, res: Response) => {
     res.json({
         settings,
         isSuperAdmin: superAdmin,
+        bootRecovery,
         routing: {
             baseDomain: routing.baseDomain,
             targetHost: routing.targetHost,
@@ -1297,6 +1349,15 @@ router.put('/settings', async (req: Request, res: Response) => {
             : {}),
         ...(req.body?.approvalRequired !== undefined
             ? { 'settings:auth:approval_required': req.body.approvalRequired ? 'true' : 'false' }
+            : {}),
+        ...(req.body?.autoRestartServers !== undefined
+            ? { 'settings:panel:auto_restart_servers': req.body.autoRestartServers ? 'true' : 'false' }
+            : {}),
+        ...(req.body?.autoRestartDelaySec !== undefined
+            ? { 'settings:panel:auto_restart_delay_sec': String(clampDelaySeconds(req.body.autoRestartDelaySec)) }
+            : {}),
+        ...(req.body?.autoRecoverOnConnect !== undefined
+            ? { 'settings:panel:auto_recover_on_connect': req.body.autoRecoverOnConnect ? 'true' : 'false' }
             : {}),
     };
     for (const [k, v] of Object.entries(updates)) {

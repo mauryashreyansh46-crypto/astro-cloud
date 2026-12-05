@@ -95,6 +95,15 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
     const [defaultTheme, setDefaultTheme] = useState('aurora-borealis');
     const [registrationEnabled, setRegistrationEnabled] = useState(true);
     const [approvalRequired, setApprovalRequired] = useState(false);
+    const [autoRestartServers, setAutoRestartServers] = useState(true);
+    const [autoRestartDelaySec, setAutoRestartDelaySec] = useState('6');
+    const [autoRecoverOnConnect, setAutoRecoverOnConnect] = useState(false);
+    const [bootRecoveryStats, setBootRecoveryStats] = useState<{
+        totalServers: number;
+        autoStartEnabledCount: number;
+        armedForBootCount: number;
+    } | null>(null);
+    const [bootRecoveryBusy, setBootRecoveryBusy] = useState(false);
 
     // Inline node FQDN edit modal
     const [editNodeFqdn, setEditNodeFqdn] = useState<{ id: number; name: string; fqdn: string } | null>(null);
@@ -248,14 +257,19 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
     const [discoverOwnerId, setDiscoverOwnerId] = useState<string>(String(user?.id || 1));
     const [discoverMemory, setDiscoverMemory] = useState<string>('2048');
     const [discoverDisk, setDiscoverDisk] = useState<string>('10240');
+    const [discoverExtraPath, setDiscoverExtraPath] = useState<string>('');
+    const [discoverScannedRoots, setDiscoverScannedRoots] = useState<string[]>([]);
     const [showLinkedDisk, setShowLinkedDisk] = useState(false);
 
-    const openDiscoverModal = useCallback(async () => {
+    const openDiscoverModal = useCallback(async (customPathOverride?: string) => {
+        const extra = (customPathOverride !== undefined ? customPathOverride : discoverExtraPath).trim();
         setDiscoverOpen(true);
         setDiscoverLoading(true);
         try {
-            const res = await apiRequest<any>('/api/admin/servers/discover');
+            const qs = extra ? `?extraPath=${encodeURIComponent(extra)}` : '';
+            const res = await apiRequest<any>(`/api/admin/servers/discover${qs}`);
             const list: any[] = res?.discovered || [];
+            setDiscoverScannedRoots(Array.isArray(res?.scannedLocalRoots) ? res.scannedLocalRoots : []);
             setDiscoverData({
                 discovered: list,
                 orphanDbServers: res?.orphanDbServers || [],
@@ -278,7 +292,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
         } finally {
             setDiscoverLoading(false);
         }
-    }, [toast, users]);
+    }, [discoverExtraPath, toast, users]);
 
     const loadTab = useCallback(
         async (target: AdminTab) => {
@@ -333,6 +347,16 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                     setDefaultTheme(s['settings:app:default_theme'] || 'aurora-borealis');
                     setRegistrationEnabled(s['settings:auth:registration_enabled'] !== 'false');
                     setApprovalRequired(s['settings:auth:approval_required'] === 'true');
+                    setAutoRestartServers(s['settings:panel:auto_restart_servers'] !== 'false');
+                    setAutoRestartDelaySec(String(s['settings:panel:auto_restart_delay_sec'] || r?.bootRecovery?.config?.delaySeconds || 6));
+                    setAutoRecoverOnConnect(s['settings:panel:auto_recover_on_connect'] === 'true');
+                    if (r?.bootRecovery) {
+                        setBootRecoveryStats({
+                            totalServers: Number(r.bootRecovery.totalServers || 0),
+                            autoStartEnabledCount: Number(r.bootRecovery.autoStartEnabledCount || 0),
+                            armedForBootCount: Number(r.bootRecovery.armedForBootCount || 0),
+                        });
+                    }
                     if (r?.routing) {
                         setPlayBaseDomain(r.routing.baseDomain || '');
                         setPlayTargetHost(r.routing.targetHost || '');
@@ -595,6 +619,9 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                     defaultTheme,
                     registrationEnabled,
                     approvalRequired,
+                    autoRestartServers,
+                    autoRestartDelaySec: Math.max(1, Math.min(60, Math.floor(Number(autoRestartDelaySec) || 6))),
+                    autoRecoverOnConnect,
                     ...(isSuperAdmin
                         ? {
                               playBaseDomain: playBaseDomain.trim(),
@@ -1395,6 +1422,104 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                         </div>
                         )}
 
+                        {/* VPS Crash / Reboot Auto-Restart & Self-Healing */}
+                        <div style={{ marginTop: 6, paddingTop: 14, borderTop: '1px solid var(--ac-border)', display: 'flex', flexDirection: 'column', gap: 11 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                <div>
+                                    <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 7 }}>
+                                        <RefreshCw size={15} style={{ color: 'var(--ac-accent)' }} /> VPS Crash &amp; Reboot Auto-Restart
+                                        <span className={`ac-badge ${autoRestartServers ? 'ac-badge-success' : 'ac-badge-muted'}`} style={{ fontSize: 9.5 }}>
+                                            {autoRestartServers ? 'SELF-HEALING ON' : 'PAUSED'}
+                                        </span>
+                                    </div>
+                                    <div style={{ fontSize: 12, color: 'var(--ac-muted)', marginTop: 2 }}>
+                                        Automatically boots previously-running Minecraft servers when the Panel VPS restarts or a Remote Node VPS reconnects after a crash/reboot.
+                                        {bootRecoveryStats ? (
+                                            <span>
+                                                {' '}• <strong>{bootRecoveryStats.autoStartEnabledCount}/{bootRecoveryStats.totalServers}</strong> enabled ·{' '}
+                                                <strong>{bootRecoveryStats.armedForBootCount}</strong> armed
+                                            </span>
+                                        ) : null}
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-xs"
+                                    disabled={bootRecoveryBusy}
+                                    onClick={async () => {
+                                        setBootRecoveryBusy(true);
+                                        try {
+                                            const r = await apiRequest<any>('/api/admin/servers/boot-recovery/run', { method: 'POST' });
+                                            const started = Array.isArray(r?.started) ? r.started : [];
+                                            if (started.length > 0) {
+                                                toast.success(`Auto-started ${started.length} server(s): ${started.join(', ')}`);
+                                            } else {
+                                                toast.info('Recovery check complete — all armed servers are already running or none were marked active.');
+                                            }
+                                        } catch (err: any) {
+                                            toast.error(err?.message || 'Boot recovery check failed.');
+                                        } finally {
+                                            setBootRecoveryBusy(false);
+                                        }
+                                    }}
+                                >
+                                    <RefreshCw size={12} className={bootRecoveryBusy ? 'ac-spin' : ''} /> Run Recovery Check Now
+                                </button>
+                            </div>
+
+                            <div className="ac-grid-2" style={{ gap: 10 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 10, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--ac-border)' }}>
+                                    <div>
+                                        <div style={{ fontWeight: 600, fontSize: 13 }}>Auto-Restart Servers After Reboot</div>
+                                        <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>Staggered boot for local &amp; remote nodes on reconnect.</div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className={`ac-switch ${autoRestartServers ? 'on' : ''}`}
+                                        onClick={() => setAutoRestartServers((v) => !v)}
+                                        aria-label="Toggle automatic server restart after VPS reboot"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="ac-label">Stagger Delay Between Servers (sec)</label>
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        max={60}
+                                        className="ac-input ac-mono"
+                                        value={autoRestartDelaySec}
+                                        onChange={(e) => setAutoRestartDelaySec(e.target.value)}
+                                    />
+                                </div>
+                            </div>
+
+                            <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(99,102,241,0.08)', border: '1px solid rgba(99,102,241,0.28)', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                <div style={{ fontWeight: 600, color: 'var(--ac-text)' }}>
+                                    OS-Level Boot Watchdog (systemd + cron <code className="ac-mono">@reboot</code> + every-2-min auto-revive):
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                    <code className="ac-mono" style={{ fontSize: 11, color: '#c7d2fe' }}>bash scripts/setup-autostart.sh --panel</code>
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs"
+                                        onClick={() => void copyToClipboard('bash scripts/setup-autostart.sh --panel').then(() => toast.success('Copied Panel VPS autostart command!'))}
+                                    >
+                                        <Copy size={11} /> Copy Panel Cmd
+                                    </button>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                    <code className="ac-mono" style={{ fontSize: 11, color: '#c7d2fe' }}>bash scripts/setup-autostart.sh --node</code>
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs"
+                                        onClick={() => void copyToClipboard('bash scripts/setup-autostart.sh --node').then(() => toast.success('Copied Remote Node VPS autostart command!'))}
+                                    >
+                                        <Copy size={11} /> Copy Node Cmd
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
                         <button type="submit" className="ac-btn ac-btn-primary" style={{ alignSelf: 'flex-start' }}>
                             <Save size={14} /> Save All Settings
                         </button>
@@ -2093,6 +2218,52 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                             <p className="ac-muted" style={{ fontSize: 12.5, margin: 0 }}>
                                 Scans <strong>Local Node</strong> and every connected <strong>Remote VPS Node (WS Tunnel)</strong> for Minecraft server folders on disk that are not linked in the database. Importing preserves 100% of worlds, plugins &amp; configs and assigns a unique subdomain without modifying or deleting any files.
                             </p>
+
+                            {/* Optional Custom Extra Folder Path for servers stored outside default roots */}
+                            <form
+                                onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void openDiscoverModal(discoverExtraPath);
+                                }}
+                                style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', padding: '9px 11px', borderRadius: 9, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--ac-border)' }}
+                            >
+                                <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+                                    <label className="ac-label" style={{ marginBottom: 4 }}>Custom Folder Path (optional — scanned on Local &amp; Remote nodes)</label>
+                                    <input
+                                        className="ac-input ac-input-sm ac-mono"
+                                        placeholder="e.g. /root/old-panel/storage/servers or /var/lib/pterodactyl/volumes"
+                                        value={discoverExtraPath}
+                                        onChange={(e) => setDiscoverExtraPath(e.target.value)}
+                                        disabled={discoverLoading || discoverImporting}
+                                    />
+                                </div>
+                                <button
+                                    type="submit"
+                                    className="ac-btn ac-btn-sm ac-btn-primary"
+                                    disabled={discoverLoading || discoverImporting}
+                                >
+                                    <RefreshCw size={12} className={discoverLoading ? 'ac-spin' : ''} /> Scan Path
+                                </button>
+                                {discoverExtraPath.trim() && (
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-sm"
+                                        disabled={discoverLoading || discoverImporting}
+                                        onClick={() => {
+                                            setDiscoverExtraPath('');
+                                            void openDiscoverModal('');
+                                        }}
+                                    >
+                                        Clear
+                                    </button>
+                                )}
+                            </form>
+                            {discoverScannedRoots.length > 0 && (
+                                <div style={{ fontSize: 11, color: 'var(--ac-muted)' }}>
+                                    Active local directories scanned:{' '}
+                                    <span className="ac-mono">{discoverScannedRoots.join(', ')}</span>
+                                </div>
+                            )}
 
                             {discoverLoading ? (
                                 <div style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--ac-muted)' }}>

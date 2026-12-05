@@ -588,10 +588,17 @@ export const DashboardView: React.FC<Props> = ({
                                             </div>
                                         </div>
                                     </div>
-                                    <span className={`ac-badge ${badgeClass}`} style={{ textTransform: 'uppercase', fontSize: 10 }}>
-                                        <span className={`ac-dot ${isRunning ? 'ac-dot-pulse' : ''}`} />
-                                        {state}
-                                    </span>
+                                    {st?.node_offline ? (
+                                        <span className="ac-badge ac-badge-warn" style={{ textTransform: 'uppercase', fontSize: 10, whiteSpace: 'nowrap' }} title="Remote VPS agent (astro-node) is currently disconnected">
+                                            <AlertTriangle size={10} />
+                                            NODE OFFLINE
+                                        </span>
+                                    ) : (
+                                        <span className={`ac-badge ${badgeClass}`} style={{ textTransform: 'uppercase', fontSize: 10 }}>
+                                            <span className={`ac-dot ${isRunning ? 'ac-dot-pulse' : ''}`} />
+                                            {state}
+                                        </span>
+                                    )}
                                 </div>
 
                                 {/* Clickable Real Server Join Address (Domain / Subdomain / Bore) */}
@@ -719,9 +726,10 @@ export const DashboardView: React.FC<Props> = ({
 
                                 {/* Footer Actions */}
                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.05)' }}>
-                                    <span style={{ fontSize: 11.5, color: 'var(--ac-muted)' }} className="ac-mono">
-                                        Disk {st ? formatBytes(st.disk_bytes, 1) : '—'}
-                                        {st?.tps !== undefined && isRunning ? ` • ${st.tps.toFixed(1)} TPS` : ''}
+                                    <span style={{ fontSize: 11.5, color: st?.node_offline ? '#fde68a' : 'var(--ac-muted)' }} className="ac-mono">
+                                        {st?.node_offline
+                                            ? 'Node offline · stats paused'
+                                            : `Disk ${st ? formatBytes(st.disk_bytes, 1) : '—'}${st?.tps !== undefined && isRunning ? ` • ${st.tps.toFixed(1)} TPS` : ''}`}
                                     </span>
                                     <div style={{ display: 'flex', gap: 6 }}>
                                         {srv.is_suspended ? (

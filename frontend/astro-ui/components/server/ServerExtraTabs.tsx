@@ -1240,18 +1240,43 @@ export const StartupSettingsTab: React.FC<{
     const [vars, setVars] = useState<any[]>([]);
     const [name, setName] = useState(serverName);
     const [desc, setDesc] = useState(serverDesc);
+    const [autoStart, setAutoStart] = useState<boolean>(true);
+    const [restartPolicy, setRestartPolicy] = useState<'on-failure' | 'always' | 'never'>('on-failure');
+    const [autoBusy, setAutoBusy] = useState(false);
     const [reinstallOpen, setReinstallOpen] = useState(false);
     const [busy, setBusy] = useState(false);
 
     const load = useCallback(async () => {
         try {
             const res = await apiRequest<any>(`/api/client/servers/${serverId}/startup`);
-            setStartup(res?.meta || {});
+            const meta = res?.meta || {};
+            setStartup(meta);
+            if (typeof meta.auto_start === 'boolean') setAutoStart(meta.auto_start);
+            if (meta.restart_policy === 'always' || meta.restart_policy === 'never' || meta.restart_policy === 'on-failure') {
+                setRestartPolicy(meta.restart_policy);
+            }
             setVars((res?.data || []).map((d: any) => d.attributes || d));
         } catch (err: any) {
             toast.error(err?.message || 'Failed to load startup settings.');
         }
     }, [serverId, toast]);
+
+    const saveAutoStart = async (nextAuto: boolean, nextPolicy: 'on-failure' | 'always' | 'never') => {
+        setAutoBusy(true);
+        try {
+            await apiRequest(`/api/client/servers/${serverId}/settings/auto-start`, {
+                method: 'PUT',
+                body: JSON.stringify({ auto_start: nextAuto, restart_policy: nextPolicy }),
+            });
+            setAutoStart(nextAuto);
+            setRestartPolicy(nextPolicy);
+            toast.success(`Boot auto-restart ${nextAuto ? 'enabled' : 'disabled'} (${nextPolicy}).`);
+        } catch (err: any) {
+            toast.error(err?.message || 'Failed to save auto-restart setting.');
+        } finally {
+            setAutoBusy(false);
+        }
+    };
 
     useEffect(() => {
         void load();
@@ -1351,6 +1376,53 @@ export const StartupSettingsTab: React.FC<{
                     ))}
                 </div>
             )}
+
+            <div className="ac-card ac-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <RotateCcw size={16} style={{ color: 'var(--ac-accent)' }} />
+                        <div>
+                            <h2 className="ac-h2" style={{ margin: 0 }}>VPS Reboot &amp; Crash Auto-Restart</h2>
+                            <div style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
+                                Automatically restarts this server if the VPS crashes, stops, or reboots (and when a remote node reconnects).
+                            </div>
+                        </div>
+                    </div>
+                    <span className={`ac-badge ${autoStart ? 'ac-badge-success' : 'ac-badge-muted'}`} style={{ fontSize: 10.5 }}>
+                        {autoStart ? 'AUTO-START ON' : 'MANUAL ONLY'}
+                    </span>
+                </div>
+                <div className="ac-grid-2" style={{ gap: 12, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 10, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--ac-border)' }}>
+                        <div>
+                            <div style={{ fontWeight: 600, fontSize: 13 }}>Auto-Start on VPS Boot</div>
+                            <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>
+                                Restores server automatically if it was running prior to shutdown/crash.
+                            </div>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={autoBusy}
+                            className={`ac-switch ${autoStart ? 'on' : ''}`}
+                            onClick={() => void saveAutoStart(!autoStart, restartPolicy)}
+                            aria-label="Toggle server auto-start on VPS boot"
+                        />
+                    </div>
+                    <div>
+                        <label className="ac-label">Restart Policy</label>
+                        <select
+                            className="ac-select"
+                            disabled={autoBusy}
+                            value={restartPolicy}
+                            onChange={(e) => void saveAutoStart(autoStart, e.target.value as 'on-failure' | 'always' | 'never')}
+                        >
+                            <option value="on-failure">On Crash / Reboot (recommended — respects manual Stop)</option>
+                            <option value="always">Always Running (auto-start on every boot even if stopped)</option>
+                            <option value="never">Never Auto-Restart on Java Crash</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
 
             <div className="ac-grid-2">
                 <form onSubmit={rename} className="ac-card ac-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
