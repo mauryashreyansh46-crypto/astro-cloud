@@ -190,7 +190,14 @@ const ShellApp: React.FC = () => {
     }
 
     const serverMatch = path.match(/^\/server\/([^/]+)/);
-    const activeServerId = serverMatch ? decodeURIComponent(serverMatch[1]) : null;
+    let activeServerId: string | null = null;
+    if (serverMatch) {
+        try {
+            activeServerId = decodeURIComponent(serverMatch[1]);
+        } catch {
+            activeServerId = serverMatch[1];
+        }
+    }
     const isAdminRoute = path.startsWith('/admin') && isAdmin;
     const isAccountRoute = path.startsWith('/account');
 
@@ -216,7 +223,7 @@ const ShellApp: React.FC = () => {
                         <AstroLogoMark size={32} logoUrl={siteLogo} />
                         <div style={{ minWidth: 0, flex: 1 }}>
                             <div className="ac-brand-title">{siteName}</div>
-                            <div className="ac-brand-tag">v4.0 OBSIDIAN</div>
+                            <div className="ac-brand-tag">{window.SiteConfiguration?.tagline || 'v4.2 OBSIDIAN'}</div>
                         </div>
                         <button
                             type="button"

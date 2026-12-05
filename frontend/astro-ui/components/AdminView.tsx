@@ -2068,9 +2068,9 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
 
             {/* Multi-Node Disk Server Discovery & Zero-Data-Loss Recovery Modal */}
             {discoverOpen && (
-                <div className="ac-modal-backdrop" onClick={() => !discoverImporting && setDiscoverOpen(false)}>
+                <div className="ac-modal-overlay" onClick={() => !discoverImporting && setDiscoverOpen(false)}>
                     <div className="ac-modal" style={{ maxWidth: 820, width: '95vw' }} onClick={(e) => e.stopPropagation()}>
-                        <div className="ac-modal-header">
+                        <div className="ac-panel-header">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                 <HardDrive size={17} style={{ color: 'var(--ac-accent)' }} />
                                 <h3 className="ac-h2">Scan &amp; Recover Disk Servers</h3>

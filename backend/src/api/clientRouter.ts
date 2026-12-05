@@ -32,16 +32,12 @@ import {
     getLiveServerNetworkHints,
     getMinekubeDiagnostics,
     getMinekubeStatus,
-    installMinekubeConnect,
-    readServerOnlineMode,
     removeMinekubeConnect,
     saveCustomDomain,
-    saveMinekubeToken,
     startCrackedBoreTunnel,
     startServerCfTunnel,
     stopCrackedBoreTunnel,
     stopServerCfTunnel,
-    syncMinekubeOfflineMode,
 } from '../minecraft/minekub';
 import { installModrinthProject, searchModrinthProjects } from '../minecraft/modrinth';
 import { playerManager } from '../minecraft/playerManager';
@@ -2717,118 +2713,21 @@ router.delete('/servers/:server/minekube/bore', requireServerAccess('file.update
     res.status(204).end();
 });
 
-router.post('/servers/:server/minekube', requireServerAccess('file.create'), async (req: Request, res: Response) => {
-    const server = req.server!;
-    const egg = await db.queryOne<any>('SELECT software_type FROM eggs WHERE id = ?', [server.egg_id]);
-    const sw = egg?.software_type || 'paper';
-    const customEndpoint = String(req.body?.customEndpoint || '').trim();
-    const token = req.body?.token !== undefined ? String(req.body.token) : undefined;
-    const onlineMode = typeof req.body?.onlineMode === 'boolean' ? req.body.onlineMode : undefined;
-    const node = await getNodeForServer(server.node_id);
-
-    try {
-        if (isRemoteNode(node)) {
-            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube`, {
-                software: sw,
-                customEndpoint,
-                token,
-                onlineMode,
-            });
-            await db.execute(
-                'UPDATE servers SET minekub_enabled = 1, minekub_endpoint = COALESCE(?, minekub_endpoint) WHERE uuid = ?',
-                [out?.endpointHint || null, server.uuid]
-            );
-            res.json({ ok: true, ...out });
-            return;
-        }
-        const serverDir = processManager.getServerDir(server.uuid);
-        const out = await installMinekubeConnect(server.uuid, serverDir, sw, customEndpoint, { token, onlineMode });
-        processManager.invalidateDiskCache(server.uuid);
-        res.json({ ok: true, ...out });
-    } catch (err) {
-        res.status(500).json(formatApiError(500, 'MinekubeInstallException', (err as Error).message));
-    }
-});
-
-// Save or clear official Minekube Connect `plugins/connect/token.json` + optional endpoint name
-router.post('/servers/:server/minekube/token', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const server = req.server!;
-    const hasTokenField = req.body?.token !== undefined;
-    const token = String(req.body?.token ?? '');
-    const clearToken = Boolean(req.body?.clearToken);
-    const shouldWriteToken = clearToken || (hasTokenField && token.trim().length > 0);
-    const customEndpoint = String(req.body?.customEndpoint || '').trim();
-    const cleanName = customEndpoint
-        .toLowerCase()
-        .replace(/\.play\.minekube\.net$/i, '')
-        .replace(/[^a-z0-9-]/g, '')
-        .slice(0, 32);
-    const node = await getNodeForServer(server.node_id);
-
-    try {
-        if (isRemoteNode(node)) {
-            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/token`, {
-                ...(shouldWriteToken ? { token: clearToken ? '' : token } : {}),
-                clearToken,
-                customEndpoint: cleanName || undefined,
-            });
-            if (cleanName) {
-                await db.execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
-                    `${cleanName}.play.minekube.net`,
-                    server.uuid,
-                ]);
-            }
-            res.json({ ok: true, ...out, endpointHint: cleanName ? `${cleanName}.play.minekube.net` : null });
-            return;
-        }
-        const serverDir = processManager.getServerDir(server.uuid);
-        let result: { hasToken?: boolean } = {};
-        if (shouldWriteToken) {
-            result = saveMinekubeToken(serverDir, clearToken ? '' : token);
-        }
-        const currentOnline = readServerOnlineMode(serverDir);
-        const diagnostics = syncMinekubeOfflineMode(serverDir, currentOnline, cleanName || undefined);
-        if (cleanName) {
-            await db.execute('UPDATE servers SET minekub_enabled = 1, minekub_endpoint = ? WHERE uuid = ?', [
-                `${cleanName}.play.minekube.net`,
-                server.uuid,
-            ]);
-        }
-        res.json({
-            ok: true,
-            hasToken: result.hasToken ?? diagnostics.hasToken,
-            diagnostics,
-            endpointHint: cleanName ? `${cleanName}.play.minekube.net` : null,
-            restartRequired: processManager.getState(server.uuid) !== 'offline',
-        });
-    } catch (err) {
-        res.status(400).json(formatApiError(400, 'MinekubeTokenException', (err as Error).message));
-    }
-});
-
-// 1-click config repair for Minekube Connect (fixes allow-offline-mode-players, enforce-secure-profile=false, connection-throttle: -1)
-router.post('/servers/:server/minekube/repair', requireServerAccess('file.update'), async (req: Request, res: Response) => {
-    const server = req.server!;
-    const onlineMode = typeof req.body?.onlineMode === 'boolean' ? req.body.onlineMode : undefined;
-    const node = await getNodeForServer(server.node_id);
-    if (isRemoteNode(node)) {
-        try {
-            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/repair`, { onlineMode });
-            res.json({ ok: true, ...out });
-        } catch (err) {
-            res.status(502).json(formatApiError(502, 'RemoteNodeException', `Remote node "${node!.name}" is offline: ${(err as Error).message}`));
-        }
-        return;
-    }
-    const serverDir = processManager.getServerDir(server.uuid);
-    const effectiveOnline = onlineMode !== undefined ? onlineMode : readServerOnlineMode(serverDir);
-    const diagnostics = syncMinekubeOfflineMode(serverDir, effectiveOnline);
-    res.json({
-        ok: true,
-        diagnostics,
-        restartRequired: processManager.getState(server.uuid) !== 'offline',
-    });
-});
+// Legacy Minekube Connect install/token/repair endpoints removed in v4.1+
+// (DELETE /servers/:server/minekube & DELETE /servers/:server/network/legacy-minekube remain
+// available for optional manual cleanup of old plugins/connect*.jar files without touching worlds.)
+const minekubeRemovedResponse = (_req: Request, res: Response) => {
+    res.status(410).json(
+        formatApiError(
+            410,
+            'MinekubeRemovedException',
+            'Minekube Connect has been removed. Use Auto Subdomains, Custom Domains, or Direct TCP inside Network & Domains.'
+        )
+    );
+};
+router.post('/servers/:server/minekube', requireServerAccess('file.create'), minekubeRemovedResponse);
+router.post('/servers/:server/minekube/token', requireServerAccess('file.update'), minekubeRemovedResponse);
+router.post('/servers/:server/minekube/repair', requireServerAccess('file.update'), minekubeRemovedResponse);
 
 router.delete('/servers/:server/minekube', requireServerAccess('file.delete'), async (req: Request, res: Response) => {
     const server = req.server!;

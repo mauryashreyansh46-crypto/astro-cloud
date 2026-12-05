@@ -7,7 +7,6 @@ import { db } from '../database/connection';
 import { ensureJavaRuntime } from '../minecraft/java';
 import {
     bootSavedCfTunnel,
-    ensureMinekubeAutoInstalled,
     ingestMinekubeLogLine,
     startCrackedBoreTunnel,
     stopCrackedBoreTunnel,

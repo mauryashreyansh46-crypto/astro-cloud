@@ -315,7 +315,7 @@ export const ConsoleTab: React.FC<Props> = ({
                                     </div>
                                     <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', marginTop: 2 }}>
                                         {isCracked
-                                            ? 'Synced: online-mode=false, enforce-secure-profile=false, throttle=-1, allow-offline-mode-players: true.'
+                                            ? 'Active: online-mode=false, enforce-secure-profile=false (server.properties). Restart to apply changes.'
                                             : 'Turn OFF & restart so both cracked (TLauncher/SKlauncher) and premium Minecraft players can join.'}
                                     </div>
                                 </div>
@@ -447,7 +447,7 @@ export const ConsoleTab: React.FC<Props> = ({
                                         style={{ marginLeft: 'auto', fontSize: 11 }}
                                         onClick={onOpenNetwork}
                                     >
-                                        Network & Cloudflare →
+                                        Network &amp; Domains →
                                     </button>
                                 )}
                             </div>

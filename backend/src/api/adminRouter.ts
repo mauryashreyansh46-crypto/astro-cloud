@@ -25,6 +25,8 @@ async function renderAdmin(req: Request, res: Response, template: string, data: 
     if (flashError) res.clearCookie('pterodactyl_flash_error');
     if (flashSuccess) res.clearCookie('pterodactyl_flash_success');
 
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline');
     res.render(`admin/${template}`, {
         csrfToken,
         siteName: siteSetting?.value || config.appName,

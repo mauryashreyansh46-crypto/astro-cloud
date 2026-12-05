@@ -96,6 +96,11 @@ export const SuperAdminDomainsCard: React.FC<Props> = ({
     const [verifyById, setVerifyById] = useState<Record<number, VerifyPayload>>({});
     const [activatingId, setActivatingId] = useState<number | null>(null);
     const [deletingId, setDeletingId] = useState<number | null>(null);
+    const [confirmModal, setConfirmModal] = useState<
+        | { kind: 'activate'; domain: PlayDomainItem }
+        | { kind: 'delete'; domain: PlayDomainItem }
+        | null
+    >(null);
 
     // Inline target IP/label edit
     const [editingId, setEditingId] = useState<number | null>(null);
@@ -189,17 +194,13 @@ export const SuperAdminDomainsCard: React.FC<Props> = ({
         }
     };
 
-    const handleActivate = async (d: PlayDomainItem) => {
+    const handleActivate = (d: PlayDomainItem) => {
         if (d.is_active) return;
-        const warnUnverified =
-            d.status !== 'verified'
-                ? `\n\nNote: DNS for "${d.domain}" is currently "${d.status.toUpperCase()}". You can still switch now while DNS finishes propagating.`
-                : '';
-        const ok = window.confirm(
-            `Switch ALL server subdomains to *.${d.domain}?\n\n• Every server subdomain updates immediately (e.g. hellsmp.${d.domain}).\n• ${stats.customDomainServers} user custom domain target(s) will be auto-updated to the new domain/IP.\n• Previous domains remain routable in the built-in MC router so players don't get cut off.${warnUnverified}`
-        );
-        if (!ok) return;
+        setConfirmModal({ kind: 'activate', domain: d });
+    };
 
+    const executeActivate = async (d: PlayDomainItem) => {
+        setConfirmModal(null);
         setActivatingId(d.id);
         try {
             const res = await apiRequest<any>(`/api/admin/domains/${d.id}/activate`, { method: 'POST' });
@@ -251,12 +252,16 @@ export const SuperAdminDomainsCard: React.FC<Props> = ({
         }
     };
 
-    const handleDelete = async (d: PlayDomainItem) => {
+    const handleDelete = (d: PlayDomainItem) => {
         if (d.is_active) {
             toast.error('Switch another domain to Active before deleting this one.');
             return;
         }
-        if (!window.confirm(`Remove "${d.domain}" from your saved domains list?`)) return;
+        setConfirmModal({ kind: 'delete', domain: d });
+    };
+
+    const executeDelete = async (d: PlayDomainItem) => {
+        setConfirmModal(null);
         setDeletingId(d.id);
         try {
             await apiRequest(`/api/admin/domains/${d.id}`, { method: 'DELETE' });
@@ -803,6 +808,78 @@ export const SuperAdminDomainsCard: React.FC<Props> = ({
                         </div>
                     )}
                 </>
+            )}
+
+            {confirmModal && (
+                <div className="ac-modal-overlay" onClick={() => setConfirmModal(null)}>
+                    <div className="ac-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+                        <div className="ac-panel-header">
+                            <div style={{ fontWeight: 700, fontSize: 14.5 }}>
+                                {confirmModal.kind === 'activate'
+                                    ? `Switch Active Domain to ${confirmModal.domain.domain}?`
+                                    : `Remove ${confirmModal.domain.domain}?`}
+                            </div>
+                        </div>
+                        <div className="ac-modal-body" style={{ fontSize: 13, lineHeight: 1.55, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                            {confirmModal.kind === 'activate' ? (
+                                <>
+                                    <ul style={{ margin: '0 0 0 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                                        <li>
+                                            Every server subdomain switches immediately to{' '}
+                                            <span className="ac-mono">*.{confirmModal.domain.domain}</span>.
+                                        </li>
+                                        <li>
+                                            <strong>{stats.customDomainServers}</strong> user custom domain target(s) will be auto-synced to the new active domain/IP.
+                                        </li>
+                                        <li>
+                                            Previous domains stay routable in the built-in MC router so active players are not cut off.
+                                        </li>
+                                    </ul>
+                                    {confirmModal.domain.status !== 'verified' && (
+                                        <div
+                                            style={{
+                                                padding: '8px 10px',
+                                                borderRadius: 8,
+                                                background: 'rgba(245,158,11,0.12)',
+                                                border: '1px solid rgba(245,158,11,0.35)',
+                                                color: '#fde68a',
+                                                fontSize: 12,
+                                            }}
+                                        >
+                                            DNS status is currently <strong>{confirmModal.domain.status.toUpperCase()}</strong>. You can still switch now while DNS propagates.
+                                        </div>
+                                    )}
+                                </>
+                            ) : (
+                                <p style={{ margin: 0, color: 'var(--ac-muted)' }}>
+                                    Remove <strong className="ac-mono" style={{ color: 'var(--ac-text)' }}>{confirmModal.domain.domain}</strong> from your saved domains list? Your active domain and server files will not be affected.
+                                </p>
+                            )}
+                        </div>
+                        <div className="ac-modal-footer">
+                            <button type="button" className="ac-btn ac-btn-sm" onClick={() => setConfirmModal(null)}>
+                                Cancel
+                            </button>
+                            {confirmModal.kind === 'activate' ? (
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-primary ac-btn-sm"
+                                    onClick={() => void executeActivate(confirmModal.domain)}
+                                >
+                                    Switch Active Domain
+                                </button>
+                            ) : (
+                                <button
+                                    type="button"
+                                    className="ac-btn ac-btn-danger ac-btn-sm"
+                                    onClick={() => void executeDelete(confirmModal.domain)}
+                                >
+                                    Remove Domain
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                </div>
             )}
         </div>
     );

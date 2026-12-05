@@ -591,17 +591,25 @@ html.ac-perf-mode .ac-modal {
     white-space: nowrap;
 }
 
-.ac-badge-running {
+.ac-badge-running,
+.ac-badge-success {
     background: rgba(34, 197, 94, 0.13);
     border-color: rgba(34, 197, 94, 0.36);
     color: #86efac;
 }
-.ac-badge-starting {
+.ac-badge-starting,
+.ac-badge-warn {
     background: rgba(245, 158, 11, 0.14);
     border-color: rgba(245, 158, 11, 0.38);
     color: #fde68a;
 }
-.ac-badge-offline {
+.ac-badge-info {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.38);
+    color: #bae6fd;
+}
+.ac-badge-offline,
+.ac-badge-muted {
     background: rgba(148, 163, 184, 0.11);
     border-color: rgba(148, 163, 184, 0.25);
     color: #cbd5e1;
@@ -783,7 +791,8 @@ html.ac-perf-mode .ac-modal {
 }
 
 /* Modals */
-.ac-modal-overlay {
+.ac-modal-overlay,
+.ac-modal-backdrop {
     position: fixed;
     inset: 0;
     z-index: 90;
@@ -794,6 +803,15 @@ html.ac-perf-mode .ac-modal {
     justify-content: center;
     padding: 16px;
     animation: acFadeIn 0.14s ease;
+}
+
+.ac-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--ac-border);
 }
 
 .ac-modal {

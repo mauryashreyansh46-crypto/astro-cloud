@@ -20,5 +20,5 @@ CREATE TABLE IF NOT EXISTS `play_domains` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 ALTER TABLE `servers`
-    ADD COLUMN IF NOT EXISTS `custom_domain_target` VARCHAR(255) NULL DEFAULT NULL,
-    ADD COLUMN IF NOT EXISTS `custom_domain_target_updated_at` DATETIME NULL DEFAULT NULL;
+    ADD COLUMN `custom_domain_target` VARCHAR(255) NULL DEFAULT NULL,
+    ADD COLUMN `custom_domain_target_updated_at` DATETIME NULL DEFAULT NULL;

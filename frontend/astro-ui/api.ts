@@ -19,11 +19,13 @@ function getCookie(name: string): string {
 export class ApiError extends Error {
     status: number;
     code?: string;
-    constructor(message: string, status: number, code?: string) {
+    data?: any;
+    constructor(message: string, status: number, code?: string, data?: any) {
         super(message);
         this.name = 'ApiError';
         this.status = status;
         this.code = code;
+        this.data = data;
     }
 }
 
@@ -83,7 +85,7 @@ export async function apiRequest<T = any>(
             (typeof payload === 'string' && payload.trim().slice(0, 220)) ||
             `Request failed (${res.status})`;
         const errCode = typeof payload === 'object' ? payload?.errors?.[0]?.code : undefined;
-        throw new ApiError(errDetail, res.status, errCode);
+        throw new ApiError(errDetail, res.status, errCode, payload);
     }
 
     return payload as T;

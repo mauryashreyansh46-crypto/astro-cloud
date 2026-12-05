@@ -25,6 +25,7 @@ import { ensureInitialPlayDomain } from './backend/src/network/playDomains';
 import { backfillExistingServerSubdomains } from './backend/src/network/subdomains';
 import { startScheduler, stopScheduler } from './backend/src/scheduler/schedulerEngine';
 import { botManager } from './backend/src/services/botManager';
+import { createGzipMiddleware } from './backend/src/utils/gzipMiddleware';
 import { logger } from './backend/src/utils/logger';
 import { attachWebSocketServer } from './backend/src/websocket/wsServer';
 
@@ -68,57 +69,15 @@ async function bootstrap() {
         next();
     });
 
-    // Lightweight zero-dependency gzip compression for JS/CSS/JSON/HTML (> 1 KB) — cuts bundle ~506KB -> ~135KB!
-    app.use((req, res, next) => {
-        const ae = String(req.headers['accept-encoding'] || '');
-        if (!/\bgzip\b/i.test(ae) || req.method === 'HEAD') {
-            next();
-            return;
-        }
-        // Skip already-compressed binary download/stream endpoints
-        if (/\/(download|backups\/[^/]+\/download|upload)/.test(req.path)) {
-            next();
-            return;
-        }
-        const origSend = res.send.bind(res);
-        res.send = ((body?: any) => {
-            if (res.headersSent || res.getHeader('Content-Encoding')) {
-                return origSend(body);
-            }
-            const ct = String(res.getHeader('Content-Type') || '');
-            const compressible =
-                !ct ||
-                /^(text\/|application\/(json|javascript|xml|xhtml\+xml)|image\/svg\+xml)/i.test(ct) ||
-                typeof body === 'string';
-            if (!compressible || body === undefined || body === null) {
-                return origSend(body);
-            }
-            const buf = Buffer.isBuffer(body)
-                ? body
-                : typeof body === 'string'
-                  ? Buffer.from(body, 'utf8')
-                  : null;
-            if (!buf || buf.length < 1024) {
-                return origSend(body);
-            }
-            try {
-                const gz = zlib.gzipSync(buf, { level: 6 });
-                res.setHeader('Content-Encoding', 'gzip');
-                res.setHeader('Vary', 'Accept-Encoding');
-                res.setHeader('Content-Length', String(gz.length));
-                return origSend(gz);
-            } catch {
-                return origSend(body);
-            }
-        }) as Response['send'];
-        next();
-    });
+    // Lightweight zero-dependency gzip compression for JS/CSS/JSON/HTML (> 1 KB)
+    // Preserves Content-Type: text/html; charset=utf-8 on untyped res.render() HTML strings
+    app.use(createGzipMiddleware(1024));
 
     // Pre-compress static Astro UI JS/CSS with an in-memory gzip cache keyed by mtime (instant loads over Cloudflare Tunnel!)
     const staticGzCache = new Map<string, { mtimeMs: number; gz: Buffer; ct: string }>();
     app.get(/^\/astro\/astro-cloud\.(js|css)$/, (req, res, next) => {
         const ae = String(req.headers['accept-encoding'] || '');
-        if (!/\bgzip\b/i.test(ae)) {
+        if (req.method === 'HEAD' || !/\bgzip\b/i.test(ae)) {
             next();
             return;
         }
@@ -198,6 +157,10 @@ async function bootstrap() {
     app.use(applicationRouter);
     app.use(daemonRouter);
     app.use('/admin-classic', adminRouter);
+    // Clean JSON 404 for unknown API paths instead of Express's default HTML 404
+    app.use('/api', (_req, res) => {
+        res.status(404).json(formatApiError(404, 'NotFoundHttpException', 'API endpoint not found.'));
+    });
     app.use(spaRouter);
 
     // Global Express 4 error middleware so no route rejection ever hangs or leaks stack traces
@@ -221,7 +184,7 @@ async function bootstrap() {
         if (req.originalUrl.startsWith('/api/') || req.xhr || req.headers.accept?.includes('application/json')) {
             res.status(status).json(formatApiError(status, err?.code || 'ServerError', message));
         } else {
-            res.status(status).send(message);
+            res.status(status).type('text/plain; charset=utf-8').send(message);
         }
     });
 

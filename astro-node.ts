@@ -1,16 +1,17 @@
 /**
- * Astro Cloud v4.0 — Remote Node Agent (`astro-node`)
+ * Astro Cloud v4.2 — Remote Node Agent (`astro-node`)
  * Run on any secondary Linux VPS (Node 22+, zero Docker, zero systemd needed).
  *
  * Features:
  * - Outbound Reverse WebSocket Tunnel to Panel (works seamlessly behind NAT / CGNAT / firewalls / Cloudflare!)
+ * - Built-in raw TCP stream forwarding (`tcp_*`) for Panel Multi-Domain Minecraft Subdomain Routing
  * - Real Linux /proc telemetry: CPU %, RAM (VmRSS), cached async Disk usage, Uptime, PID
  * - Full File Manager parity: list, read, write, mkdir, rename, copy, chmod, delete, compress, decompress, pull, upload, download
  * - Full Backup Manager parity: create, list, restore, delete, download (SHA-1 verified)
- * - Minekube Connect v4 integration: official `allow-offline-mode-players`, `token.json`, `connection-throttle: -1`, `enforce-secure-profile=false`
  * - Crash-recovery auto-restart (`on-failure`), `.astro.pid` orphan detection & clean Stop/Restart
  * - Symlink-safe path sandboxing (`resolveServerPath`), SSRF-safe downloads, zip-bomb limits, timing-safe auth
  */
+import './backend/src/utils/installAsyncPatch';
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -20,13 +21,12 @@ import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import dotenv from 'dotenv';
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import * as tar from 'tar';
 import { WebSocket, WebSocketServer } from 'ws';
 import { formatModeString, normalizePosixPath, resolveServerPath } from './backend/src/files/pathSafety';
 import { ensureJavaRuntime } from './backend/src/minecraft/java';
 import {
-    ensureMinekubeAutoInstalled,
     ensureServerDirLinked,
     getLiveServerNetworkHints,
     getMinekubeStatus,
@@ -1770,6 +1770,17 @@ app.delete('/agent/servers/:uuid/backups/:backupUuid', async (req: Request, res:
     } catch (err) {
         res.status(500).json({ error: (err as Error).message });
     }
+});
+
+// Global Express 4 error middleware so async route rejections return JSON instead of hanging tunnel calls
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const status = Number(err?.status || err?.statusCode || 500);
+    const message = status >= 400 && status < 500 ? err?.message || 'Bad request.' : 'Internal remote node error.';
+    if (status >= 500) {
+        console.error('[astro-node] Unhandled route error:', err?.stack || err);
+    }
+    res.status(status).json({ error: message });
 });
 
 // ==================== HTTP & DIRECT WS SERVER ====================

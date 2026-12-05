@@ -425,7 +425,7 @@ export const NetworkDomainsTab: React.FC<Props> = ({
     if (loading || !info) {
         return (
             <div className="ac-card" style={{ padding: 36, textAlign: 'center', color: 'var(--ac-muted)' }}>
-                <RefreshCw size={22} style={{ animation: 'spin 1s linear infinite', marginBottom: 10 }} />
+                <RefreshCw size={22} className="ac-spin" style={{ marginBottom: 10 }} />
                 <div>Loading Network &amp; Domains…</div>
             </div>
         );

@@ -172,6 +172,8 @@ async function renderSpa(req: Request, res: Response) {
         },
     };
 
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline');
     res.render('wrapper', {
         appName: siteSettings.name,
         csrfToken,
