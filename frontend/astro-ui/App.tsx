@@ -337,8 +337,8 @@ const ShellApp: React.FC = () => {
                                 title="Quick Command Palette (Ctrl+K)"
                             >
                                 <Command size={13} />
-                                <span style={{ fontSize: 12 }}>Jump…</span>
-                                <span className="ac-kbd">Ctrl K</span>
+                                <span className="ac-hide-xs" style={{ fontSize: 12 }}>Jump…</span>
+                                <span className="ac-kbd ac-hide-xs">Ctrl K</span>
                             </button>
                             <ThemeBar
                                 themeId={themeId}

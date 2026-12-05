@@ -115,34 +115,9 @@ async function main() {
                 break;
             }
             case 'repair-minekube': {
-                const fsMod = await import('node:fs');
-                const pathMod = await import('node:path');
-                const { config: cfg } = await import('../backend/src/config/index');
-                const { readServerOnlineMode, syncMinekubeOfflineMode } = await import('../backend/src/minecraft/minekub');
-                const dirs = [
-                    cfg.paths.serversDir,
-                    pathMod.resolve(process.cwd(), 'storage', 'node-servers'),
-                    pathMod.resolve(process.cwd(), 'volumes'),
-                ];
-                let scanned = 0;
-                let repaired = 0;
-                for (const root of dirs) {
-                    if (!fsMod.existsSync(root)) continue;
-                    for (const entry of fsMod.readdirSync(root, { withFileTypes: true })) {
-                        if (!entry.isDirectory()) continue;
-                        const sDir = pathMod.join(root, entry.name);
-                        const hasConnect =
-                            fsMod.existsSync(pathMod.join(sDir, 'plugins', 'connect-spigot.jar')) ||
-                            fsMod.existsSync(pathMod.join(sDir, 'plugins', 'connect', 'config.yml')) ||
-                            fsMod.existsSync(pathMod.join(sDir, 'mods', 'connect-fabric.jar'));
-                        if (!hasConnect) continue;
-                        scanned++;
-                        const onlineMode = readServerOnlineMode(sDir);
-                        syncMinekubeOfflineMode(sDir, onlineMode);
-                        repaired++;
-                    }
-                }
-                console.log(`Minekube auto-repair complete: ${repaired}/${scanned} server(s) verified & synced.`);
+                console.log(
+                    'Minekube Connect was removed in Astro Cloud v4.1+. Manage Auto Subdomains, Custom Domains, and Direct TCP inside the panel under Network & Domains (existing server files are never auto-deleted).'
+                );
                 break;
             }
             case 'recover-servers': {
@@ -253,7 +228,7 @@ async function main() {
             }
             default:
                 console.error(
-                    'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin|create-superadmin|remove-superadmin|repair-minekube|recover-servers>'
+                    'Usage: tsx scripts/cli.ts <migrate|seed|db-backup|db-restore|java-check|java-install|create-admin|create-superadmin|remove-superadmin|recover-servers>'
                 );
                 process.exitCode = 1;
         }

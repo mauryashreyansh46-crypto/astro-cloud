@@ -1049,7 +1049,7 @@ export const NetworkDomainsTab: React.FC<Props> = ({
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {info.subdomain_fqdn && (
+                                    {info.subdomain_fqdn && info.subdomain_fqdn.includes('.') && (
                                         <tr>
                                             <td><span className="ac-badge ac-badge-success">CNAME ★</span></td>
                                             <td>
@@ -1097,7 +1097,7 @@ export const NetworkDomainsTab: React.FC<Props> = ({
                                                 {guideTarget} <Copy size={10} />
                                             </button>
                                         </td>
-                                        <td className="ac-muted">Auto / 300s {info.subdomain_fqdn ? '(use either CNAME ★ or this)' : ''}</td>
+                                        <td className="ac-muted">Auto / 300s {info.subdomain_fqdn && info.subdomain_fqdn.includes('.') ? '(use either CNAME ★ or this)' : ''}</td>
                                         {guideProvider === 'cloudflare' && (
                                             <td><span style={{ color: '#cbd5e1', fontWeight: 600 }}>☁️ DNS Only (Grey)</span></td>
                                         )}

@@ -168,6 +168,9 @@ html.ac-perf-mode .ac-modal {
     letter-spacing: 0.06em;
     color: var(--ac-accent);
     text-transform: uppercase;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .ac-nav {
@@ -296,7 +299,8 @@ html.ac-perf-mode .ac-modal {
 }
 
 .ac-menu-btn {
-    display: none;
+    display: none !important;
+    flex-shrink: 0;
 }
 
 .ac-mobile-scrim {
@@ -314,7 +318,7 @@ html.ac-perf-mode .ac-modal {
         margin-left: 0;
     }
     .ac-menu-btn {
-        display: inline-flex;
+        display: inline-flex !important;
     }
     .ac-mobile-scrim.open {
         display: block;
@@ -329,6 +333,12 @@ html.ac-perf-mode .ac-modal {
     }
     .ac-topbar {
         padding: 0 14px;
+    }
+}
+
+@media (max-width: 540px) {
+    .ac-hide-xs {
+        display: none !important;
     }
 }
 
@@ -465,6 +475,7 @@ html.ac-perf-mode .ac-modal {
     width: 34px;
     height: 34px;
     padding: 0;
+    flex-shrink: 0;
 }
 
 .ac-btn-primary {

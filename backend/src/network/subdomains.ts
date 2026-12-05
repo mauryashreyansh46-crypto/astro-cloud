@@ -184,16 +184,33 @@ export async function getRoutingSettings(forceFresh = false, reqHost?: string | 
         // fallback to env
     }
 
+    let activePlayDomain = '';
+    let activePlayTarget = '';
+    try {
+        const activeRow = await db.queryOne<{ domain: string; target_host: string | null }>(
+            'SELECT domain, target_host FROM play_domains WHERE is_active = 1 ORDER BY id ASC LIMIT 1'
+        );
+        if (activeRow?.domain) {
+            activePlayDomain = extractHostOnly(activeRow.domain);
+            activePlayTarget = extractHostOnly(activeRow.target_host || '');
+        }
+    } catch {
+        // play_domains table may not exist yet before migration 008
+    }
+
     const configuredBase = extractHostOnly(map['settings:network:base_domain'] || process.env.PLAY_BASE_DOMAIN || '');
     const derivedBase =
         configuredBase ||
+        activePlayDomain ||
         deriveBaseDomainFromHost(map['settings:app:url']) ||
         deriveBaseDomainFromHost(map['settings:bot:panel_url']) ||
         deriveBaseDomainFromHost(config.appUrl) ||
         deriveBaseDomainFromHost(reqHost) ||
         '';
 
-    const targetHost = extractHostOnly(map['settings:network:target_host'] || process.env.PLAY_TARGET_HOST || '');
+    const targetHost = extractHostOnly(
+        map['settings:network:target_host'] || activePlayTarget || process.env.PLAY_TARGET_HOST || ''
+    );
     const routerEnabledRaw = map['settings:network:router_enabled'] ?? process.env.MC_ROUTER_ENABLED ?? 'false';
     const routerEnabled = String(routerEnabledRaw).toLowerCase() === 'true' || routerEnabledRaw === '1';
     const parsedPort = Number(map['settings:network:router_port'] || process.env.MC_ROUTER_PORT || 25565);

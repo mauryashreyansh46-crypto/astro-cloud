@@ -246,7 +246,7 @@ export const AuthView: React.FC<Props> = ({
                     <AstroLogoMark size={38} logoUrl={siteLogo} />
                     <div>
                         <div className="ac-brand-title" style={{ fontSize: 19 }}>{siteName}</div>
-                        <div className="ac-brand-tag">OBSIDIAN CRAFT • v4.0</div>
+                        <div className="ac-brand-tag">OBSIDIAN CRAFT • v4.2</div>
                     </div>
                 </div>
 
@@ -316,7 +316,7 @@ export const AuthView: React.FC<Props> = ({
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--ac-muted)' }}>
-                    <span>{siteName} • v4.0</span>
+                    <span>{siteName} • v4.2</span>
                     <span className="ac-mono">Pterodactyl API Compatible</span>
                 </div>
             </div>
@@ -401,6 +401,7 @@ export const AuthView: React.FC<Props> = ({
                             <div>
                                 <label className="ac-label">Username or Email</label>
                                 <input
+                                    type="text"
                                     className="ac-input"
                                     autoFocus
                                     autoComplete="username"
