@@ -1133,23 +1133,43 @@ start_cloudflare_pm2_token() {
     "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
     rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
 
-    TUNNEL_TOKEN="$parsed_token" "$pm2_bin" start "$cf_bin" \
-        --interpreter none \
-        --name "$CF_PM2_APP_NAME" \
-        --update-env \
-        -- tunnel --no-autoupdate run
-    "$pm2_bin" save >/dev/null 2>&1 || true
+    # Persist token in a 0600 file and launch via wrapper script so PM2 NEVER drops TUNNEL_TOKEN
+    # on restarts / dump.pm2 resurrect, while keeping the secret hidden from `ps aux`!
+    local cf_token_file="${APP_DIR}/storage/.cf-tunnel-token"
+    local cf_runner="${APP_DIR}/storage/.cf-tunnel-run.sh"
+    mkdir -p "${APP_DIR}/storage"
+    umask 077
+    printf '%s' "$parsed_token" > "$cf_token_file"
+    chmod 600 "$cf_token_file"
+    cat > "$cf_runner" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+TOKEN_FILE="${cf_token_file}"
+if [[ ! -s "\${TOKEN_FILE}" ]]; then
+    echo "[cloudflared] ERROR: Missing tunnel token file \${TOKEN_FILE}" >&2
+    exit 1
+fi
+export TUNNEL_TOKEN="\$(tr -d '\r\n[:space:]' < "\${TOKEN_FILE}")"
+exec "${cf_bin}" tunnel --no-autoupdate --protocol "\${CF_TUNNEL_PROTOCOL:-http2}" run
+EOF
+    chmod 700 "$cf_runner"
+    umask 022
+
+    "$pm2_bin" start "$cf_runner" \
+        --interpreter bash \
+        --name "$CF_PM2_APP_NAME"
+    "$pm2_bin" save --force >/dev/null 2>&1 || true
 
     if is_systemd_active; then
         "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
-        "$pm2_bin" save >/dev/null 2>&1 || true
+        "$pm2_bin" save --force >/dev/null 2>&1 || true
     fi
 
-    sleep 2
+    sleep 3
     local live_state
     live_state="$(get_pm2_status_label "$CF_PM2_APP_NAME")"
     if [[ "$live_state" == "online" ]]; then
-        ok "Cloudflare Token Tunnel '${CF_PM2_APP_NAME}' is online under PM2!"
+        ok "Cloudflare Token Tunnel '${CF_PM2_APP_NAME}' is online under PM2 (HTTP/2 mode, persistent token file)!"
         log "In Cloudflare Zero Trust -> Public Hostname, point service URL to: http://127.0.0.1:${panel_port}"
     else
         warn "Cloudflare tunnel status is '${live_state}'. Recent logs:"
@@ -1224,29 +1244,100 @@ action_cloudflare_pm2() {
             ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}'."
             ;;
         5)
-            local custom_dom cf_bin tunnel_name
+            local custom_dom cf_bin host_slug tunnel_name tunnel_id cred_file cfg_file create_out
             cf_bin="$(find_cloudflared_bin 2>/dev/null || true)"
             if [[ -z "$cf_bin" ]]; then
                 err "cloudflared binary not found."
                 return 1
             fi
             read -r -p "${C_YELLOW}Enter your Custom Domain (e.g. panel.hellsmp.dpdns.org): ${C_RESET}" custom_dom
+            custom_dom="$(printf '%s' "$custom_dom" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##')"
             if [[ -z "$custom_dom" ]]; then
                 err "Domain is required."
                 return 1
             fi
+            mkdir -p "${HOME}/.cloudflared"
             if [[ ! -f "${HOME}/.cloudflared/cert.pem" ]]; then
                 step "Open the link below in your browser and Authorize your Cloudflare domain:"
                 "$cf_bin" tunnel login
             fi
-            tunnel_name="astro-panel"
-            "$cf_bin" tunnel create "$tunnel_name" >/dev/null 2>&1 || true
-            step "Routing DNS ${custom_dom} -> ${tunnel_name}..."
+            if [[ ! -f "${HOME}/.cloudflared/cert.pem" ]]; then
+                err "Cloudflare authorization failed (${HOME}/.cloudflared/cert.pem not found)."
+                return 1
+            fi
+
+            host_slug="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | cut -c1-20)"
+            [[ -z "$host_slug" ]] && host_slug="vps"
+            tunnel_name="astro-panel-${host_slug}"
+
+            # Check if a tunnel with this name already exists AND whether its credentials JSON exists on THIS VPS.
+            # (If it exists only on another/old VPS, pick a fresh unique name so we get a valid local .json file!)
+            tunnel_id="$("$cf_bin" tunnel list 2>/dev/null | awk -v name="$tunnel_name" '$2 == name {print $1; exit}' || true)"
+            if [[ -n "$tunnel_id" && -s "${HOME}/.cloudflared/${tunnel_id}.json" ]]; then
+                ok "Reusing existing local tunnel '${tunnel_name}' (${tunnel_id})."
+            else
+                if [[ -n "$tunnel_id" ]]; then
+                    warn "Tunnel '${tunnel_name}' already exists on another VPS (no local credentials JSON here). Creating a fresh tunnel for this VPS..."
+                    tunnel_name="astro-panel-${host_slug}-$(date +%m%d%H%M)"
+                fi
+                step "Creating Cloudflare tunnel '${tunnel_name}'..."
+                if ! create_out="$("$cf_bin" tunnel create "$tunnel_name" 2>&1)"; then
+                    err "Failed to create tunnel '${tunnel_name}':"
+                    echo "$create_out"
+                    return 1
+                fi
+                tunnel_id="$(printf '%s\n' "$create_out" | grep -Eo '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1 || true)"
+                if [[ -z "$tunnel_id" ]]; then
+                    tunnel_id="$("$cf_bin" tunnel list 2>/dev/null | awk -v name="$tunnel_name" '$2 == name {print $1; exit}' || true)"
+                fi
+            fi
+
+            cred_file="${HOME}/.cloudflared/${tunnel_id}.json"
+            if [[ -z "$tunnel_id" || ! -s "$cred_file" ]]; then
+                err "Tunnel credentials file missing (${cred_file:-unknown}). Run: ${cf_bin} tunnel list"
+                return 1
+            fi
+            chmod 600 "$cred_file" 2>/dev/null || true
+
+            cfg_file="${HOME}/.cloudflared/${tunnel_name}.yml"
+            cat > "$cfg_file" <<EOF
+tunnel: ${tunnel_id}
+credentials-file: ${cred_file}
+protocol: http2
+ingress:
+  - hostname: ${custom_dom}
+    service: http://127.0.0.1:${panel_port}
+  - service: http_status:404
+EOF
+            chmod 600 "$cfg_file" 2>/dev/null || true
+
+            step "Routing DNS ${custom_dom} -> ${tunnel_name} (${tunnel_id})..."
             "$cf_bin" tunnel route dns -f "$tunnel_name" "$custom_dom"
+
             "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
-            "$pm2_bin" start "$cf_bin" --interpreter none --name "$CF_PM2_APP_NAME" -- tunnel --no-autoupdate run --url "http://127.0.0.1:${panel_port}" "$tunnel_name"
-            "$pm2_bin" save >/dev/null 2>&1 || true
-            ok "Custom Domain Tunnel is LIVE at https://${custom_dom} -> http://127.0.0.1:${panel_port}"
+            rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
+            "$pm2_bin" start "$cf_bin" \
+                --interpreter none \
+                --name "$CF_PM2_APP_NAME" \
+                -- tunnel --no-autoupdate --config "$cfg_file" --protocol http2 run "$tunnel_id"
+            "$pm2_bin" save --force >/dev/null 2>&1 || true
+
+            if is_systemd_active; then
+                "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
+                "$pm2_bin" save --force >/dev/null 2>&1 || true
+            fi
+
+            sleep 4
+            local cf_live
+            cf_live="$(get_pm2_status_label "$CF_PM2_APP_NAME")"
+            if [[ "$cf_live" == "online" ]]; then
+                ok "Custom Domain Tunnel is LIVE at https://${custom_dom} -> http://127.0.0.1:${panel_port}"
+                ok "Config saved: ${cfg_file} (HTTP/2 TCP mode, survives reboots!)"
+            else
+                err "Cloudflare tunnel failed to stay online (status: ${cf_live}). Logs:"
+                "$pm2_bin" logs "$CF_PM2_APP_NAME" --lines 20 --nostream || true
+                return 1
+            fi
             ;;
         0|q|Q|"")
             return 0

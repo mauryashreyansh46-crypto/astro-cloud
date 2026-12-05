@@ -119,10 +119,37 @@ ensure_panel() {
         fi
     fi
 
-    # Also ensure Cloudflare tunnel PM2 process stays online if registered
-    if pm2_has_app "ptero-js-cloudflare" && ! pm2_is_online "ptero-js-cloudflare"; then
-        log_msg "ptero-js-cloudflare not online — restarting"
-        "${PM2_BIN}" restart ptero-js-cloudflare >> "${LOG_FILE}" 2>&1 || true
+    # Also ensure Cloudflare tunnel PM2 process stays online (revive from persistent runner if missing)
+    local cf_app=""
+    if pm2_has_app "ptero-js-cloudflared"; then
+        cf_app="ptero-js-cloudflared"
+    elif pm2_has_app "ptero-js-cloudflare"; then
+        cf_app="ptero-js-cloudflare"
+    elif [[ -x "${APP_DIR}/storage/.cf-tunnel-run.sh" ]] && [[ -s "${APP_DIR}/storage/.cf-tunnel-token" ]]; then
+        log_msg "ptero-js-cloudflared missing from PM2 — starting from storage/.cf-tunnel-run.sh"
+        "${PM2_BIN}" start "${APP_DIR}/storage/.cf-tunnel-run.sh" --interpreter bash --name ptero-js-cloudflared >> "${LOG_FILE}" 2>&1 || true
+        "${PM2_BIN}" save --force >/dev/null 2>&1 || true
+        return
+    else
+        # Fallback for Browser-Authorized named tunnels saved in ~/.cloudflared/astro-panel-*.yml
+        local latest_yml
+        latest_yml="$(ls -1t "${HOME}/.cloudflared/"astro-panel-*.yml 2>/dev/null | head -n 1 || true)"
+        local cf_bin
+        cf_bin="$(command -v cloudflared 2>/dev/null || echo /usr/local/bin/cloudflared)"
+        if [[ -n "${latest_yml}" && -x "${cf_bin}" ]]; then
+            local tid
+            tid="$(grep -E '^tunnel:' "${latest_yml}" | head -n 1 | awk '{print $2}' | tr -d "\"'[:space:]" || true)"
+            if [[ -n "${tid}" ]]; then
+                log_msg "ptero-js-cloudflared missing from PM2 — reviving from ${latest_yml}"
+                "${PM2_BIN}" start "${cf_bin}" --interpreter none --name ptero-js-cloudflared -- tunnel --no-autoupdate --config "${latest_yml}" --protocol http2 run "${tid}" >> "${LOG_FILE}" 2>&1 || true
+                "${PM2_BIN}" save --force >/dev/null 2>&1 || true
+                return
+            fi
+        fi
+    fi
+    if [[ -n "${cf_app}" ]] && ! pm2_is_online "${cf_app}"; then
+        log_msg "${cf_app} not online — restarting"
+        "${PM2_BIN}" restart "${cf_app}" >> "${LOG_FILE}" 2>&1 || true
     fi
 }
 

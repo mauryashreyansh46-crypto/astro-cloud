@@ -65,6 +65,21 @@ else
 fi
 
 # 2. ALWAYS install duplicate-free @reboot + every-2-minute crash watchdog crontab
+#    On minimal container VPSes without cron pre-installed, auto-install cron when running as root.
+if ! command -v crontab >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "[setup-autostart] Installing cron automatically for @reboot & 2-min watchdog..."
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cron >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q cronie >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q cronie >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache dcron >/dev/null 2>&1 || true
+    fi
+fi
+
 CRON_OK="false"
 if command -v crontab >/dev/null 2>&1; then
     TAG="# astro-cloud-autostart"
@@ -82,15 +97,51 @@ if command -v crontab >/dev/null 2>&1; then
         systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
     elif command -v service >/dev/null 2>&1; then
         service cron start >/dev/null 2>&1 || service crond start >/dev/null 2>&1 || true
+    elif command -v cron >/dev/null 2>&1; then
+        pgrep -x cron >/dev/null 2>&1 || cron >/dev/null 2>&1 || true
+    elif command -v crond >/dev/null 2>&1; then
+        pgrep -x crond >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
     fi
     echo "[setup-autostart] ✓ Cron @reboot + 2-min self-healing watchdog installed (mode=${MODE})"
 else
-    echo "[setup-autostart] ! crontab not installed (install with: apt-get install -y cron)"
+    echo "[setup-autostart] ! crontab not installed (install manually: apt-get update && apt-get install -y cron)"
 fi
 
-# 3. Also add a safe fallback hook in /etc/rc.local if present/executable on OpenVZ/LXC
+# 3. Extra container-safe fallback: /etc/rc.local (if root) & non-blocking background hook
+RCLOCAL_OK="false"
+if [[ "${SYSTEMD_OK}" == "false" ]] && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    if [[ -d /etc ]]; then
+        RC_TAG="# astro-cloud-autostart"
+        RC_LINE="/usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} >/dev/null 2>&1 & ${RC_TAG}"
+        if [[ ! -f /etc/rc.local ]]; then
+            printf '#!/bin/sh\n%s\nexit 0\n' "${RC_LINE}" > /etc/rc.local
+            chmod +x /etc/rc.local
+            RCLOCAL_OK="true"
+        elif ! grep -q "${RC_TAG}" /etc/rc.local 2>/dev/null; then
+            sed -i "/^exit 0/i ${RC_LINE}" /etc/rc.local 2>/dev/null || printf '\n%s\n' "${RC_LINE}" >> /etc/rc.local
+            chmod +x /etc/rc.local
+            RCLOCAL_OK="true"
+        else
+            RCLOCAL_OK="true"
+        fi
+    fi
+    # Also ensure container entrypoint / first shell login auto-starts watchdog if stopped
+    PROFILE_HOOK="/etc/profile.d/astro-cloud-autostart.sh"
+    cat > "${PROFILE_HOOK}" <<EOF
+# Auto-revive Astro Cloud if container restarted without systemd/cron daemon
+if [ -x "${APP_DIR}/scripts/watchdog.sh" ] && ! pgrep -f "server.ts|astro-node.ts" >/dev/null 2>&1; then
+    (nohup /usr/bin/env bash "${APP_DIR}/scripts/watchdog.sh" ${MODE} >/dev/null 2>&1 &)
+fi
+EOF
+    chmod 644 "${PROFILE_HOOK}" 2>/dev/null || true
+    # Ensure cron daemon runs on container boot via background loop fallback if neither systemd nor cron is PID 1
+    if [[ "${CRON_OK}" == "true" ]]; then
+        echo "[setup-autostart] ✓ Added /etc/rc.local + /etc/profile.d safety hooks for container VPS"
+    fi
+fi
+
 if [[ "${SYSTEMD_OK}" == "false" ]] && [[ "${CRON_OK}" == "false" ]]; then
-    echo "[setup-autostart] WARN: Neither systemd nor cron was available. Install cron (apt-get install -y cron) and re-run."
+    echo "[setup-autostart] WARN: Neither systemd nor cron was available. Added /etc/rc.local + /etc/profile.d fallback."
 fi
 
 echo ""
@@ -99,5 +150,6 @@ echo "  Astro Cloud Auto-Restart Ready (mode=${MODE})"
 echo "  • PM2 dump saved : ${RUN_HOME}/.pm2/dump.pm2"
 echo "  • systemd boot   : ${SYSTEMD_OK}"
 echo "  • cron @reboot   : ${CRON_OK} (plus every-2-min watchdog)"
+echo "  • rc.local hook  : ${RCLOCAL_OK}"
 echo "  • Watchdog log   : ${APP_DIR}/storage/watchdog.log"
 echo "================================================================"
