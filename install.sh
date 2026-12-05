@@ -545,15 +545,21 @@ start_panel_pm2() {
         --interpreter "$node_bin" \
         --name "$PM2_APP_NAME" \
         --cwd "$APP_DIR" \
+        --exp-backoff-restart-delay 2000 \
+        --max-restarts 1000000 \
+        --min-uptime 5000 \
         -- server.ts
-    "$pm2_bin" save >/dev/null 2>&1 || true
+    "$pm2_bin" save --force >/dev/null 2>&1 || true
 
-    if is_systemd_active; then
+    if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
+        chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
+        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel || true
+    elif is_systemd_active; then
         "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
-        "$pm2_bin" save >/dev/null 2>&1 || true
+        "$pm2_bin" save --force >/dev/null 2>&1 || true
     fi
 
-    ok "Started PM2 process '${PM2_APP_NAME}'."
+    ok "Started PM2 process '${PM2_APP_NAME}' (with infinite backoff restart & 24/7 watchdog)."
 }
 
 verify_panel() {
@@ -944,8 +950,20 @@ action_uninstall() {
 # Menu Option 5: Cloudflare Tunnel via PM2
 # ------------------------------------------------------------------------------
 extract_trycloudflare_url() {
+    if [[ -s "${APP_DIR}/storage/.cf-tunnel-quick-url" ]]; then
+        local saved
+        saved="$(tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-tunnel-quick-url")"
+        if [[ "$saved" =~ ^https://[a-zA-Z0-9-]+\.trycloudflare\.com$ ]]; then
+            echo "$saved"
+            return 0
+        fi
+    fi
     local pm2_home="${PM2_HOME:-${HOME}/.pm2}"
-    local log_files=("${pm2_home}/logs/${CF_PM2_APP_NAME}-out.log" "${pm2_home}/logs/${CF_PM2_APP_NAME}-error.log")
+    local log_files=(
+        "${APP_DIR}/storage/.cf-quick-capture.log"
+        "${pm2_home}/logs/${CF_PM2_APP_NAME}-out.log"
+        "${pm2_home}/logs/${CF_PM2_APP_NAME}-error.log"
+    )
     local url=""
     for lf in "${log_files[@]}"; do
         if [[ -f "$lf" ]]; then
@@ -971,40 +989,54 @@ start_cloudflare_pm2_quick() {
         return 1
     fi
 
-    step "Starting Cloudflare Quick Tunnel under PM2 (${CF_PM2_APP_NAME})..."
+    step "Starting 24/7 Self-Healing Cloudflare Quick Tunnel under PM2 (${CF_PM2_APP_NAME})..."
     "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
-    rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
+    rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log \
+          "${APP_DIR}/storage/.cf-tunnel-quick-url" \
+          "${APP_DIR}/storage/.cf-quick-capture.log" 2>/dev/null || true
 
-    "$pm2_bin" start "$cf_bin" \
-        --interpreter none \
+    mkdir -p "${APP_DIR}/storage"
+    printf 'quick' > "${APP_DIR}/storage/.cf-tunnel-mode"
+    printf '%s' "$target_url" > "${APP_DIR}/storage/.cf-tunnel-target"
+    printf 'http2' > "${APP_DIR}/storage/.cf-tunnel-protocol"
+    chmod +x "${APP_DIR}/scripts/cf-tunnel-runner.sh" 2>/dev/null || true
+
+    "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
+        --interpreter bash \
         --name "$CF_PM2_APP_NAME" \
-        -- tunnel --no-autoupdate --url "$target_url"
-    "$pm2_bin" save >/dev/null 2>&1 || true
+        --exp-backoff-restart-delay 3000 \
+        --max-restarts 1000000 \
+        --min-uptime 10000
+    "$pm2_bin" save --force >/dev/null 2>&1 || true
 
-    if is_systemd_active; then
+    if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
+        chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
+        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel >/dev/null 2>&1 || true
+    elif is_systemd_active; then
         "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
-        "$pm2_bin" save >/dev/null 2>&1 || true
+        "$pm2_bin" save --force >/dev/null 2>&1 || true
     fi
 
-    log "Waiting for TryCloudflare public URL..."
+    log "Waiting for TryCloudflare public URL (with 24/7 keep-alive + zombie auto-restart)..."
     local cf_url=""
-    for _ in $(seq 1 15); do
+    for _ in $(seq 1 20); do
         cf_url="$(extract_trycloudflare_url)"
         [[ -n "$cf_url" ]] && break
         sleep 1
     done
 
     printf "\n%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_GREEN}" "${C_RESET}"
-    printf "%s║%s  %sCloudflare Quick Tunnel Running via PM2%s                      %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_WHITE}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
+    printf "%s║%s  %sCloudflare Quick Tunnel Running 24/7 (Self-Healing)%s         %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_WHITE}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
     printf "%s╠══════════════════════════════════════════════════════════════╣%s\n" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  PM2 App      : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$CF_PM2_APP_NAME" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  Target       : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$target_url" "${C_GREEN}" "${C_RESET}"
     if [[ -n "$cf_url" ]]; then
         printf "%s║%s  Public URL   : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$cf_url" "${C_GREEN}" "${C_RESET}"
     else
-        printf "%s║%s  Public URL   : Check -> pm2 logs %-28s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$CF_PM2_APP_NAME" "${C_GREEN}" "${C_RESET}"
+        printf "%s║%s  Public URL   : Check -> bash install.sh cloudflare status   %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
     fi
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n" "${C_GREEN}" "${C_RESET}"
+    log "Note: If Cloudflare drops a free Quick Tunnel, astro-watchdog auto-restarts it & updates the URL in storage/.cf-tunnel-quick-url (for a FIXED URL that never changes, use Option [2] or [5])."
 }
 
 parse_cloudflare_token() {
@@ -1133,43 +1165,65 @@ start_cloudflare_pm2_token() {
     "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
     rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
 
-    # Persist token in a 0600 file and launch via wrapper script so PM2 NEVER drops TUNNEL_TOKEN
-    # on restarts / dump.pm2 resurrect, while keeping the secret hidden from `ps aux`!
+    # Persist token in a 0600 file and launch via unified scripts/cf-tunnel-runner.sh
+    # so PM2 NEVER drops TUNNEL_TOKEN, exposes 127.0.0.1:20241/ready for 24/7 Error-1033 healing,
+    # uses IPv4 HTTP/2 with automatic QUIC failover, and NEVER stops restarting after 15 tries!
     local cf_token_file="${APP_DIR}/storage/.cf-tunnel-token"
-    local cf_runner="${APP_DIR}/storage/.cf-tunnel-run.sh"
+    local zt_domain=""
+    if [[ -t 0 ]]; then
+        read -r -p "${C_WHITE}Public Hostname for 24/7 Error-1033 health probe${C_RESET} ${C_DIM}[optional, e.g. panel.yourdomain.com, Enter to skip]${C_RESET}: " zt_domain || true
+        zt_domain="$(printf '%s' "$zt_domain" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##')"
+    fi
+
     mkdir -p "${APP_DIR}/storage"
     umask 077
     printf '%s' "$parsed_token" > "$cf_token_file"
     chmod 600 "$cf_token_file"
-    cat > "$cf_runner" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-TOKEN_FILE="${cf_token_file}"
-if [[ ! -s "\${TOKEN_FILE}" ]]; then
-    echo "[cloudflared] ERROR: Missing tunnel token file \${TOKEN_FILE}" >&2
-    exit 1
-fi
-export TUNNEL_TOKEN="\$(tr -d '\r\n[:space:]' < "\${TOKEN_FILE}")"
-exec "${cf_bin}" tunnel --no-autoupdate --protocol "\${CF_TUNNEL_PROTOCOL:-http2}" run
-EOF
-    chmod 700 "$cf_runner"
+    printf 'token' > "${APP_DIR}/storage/.cf-tunnel-mode"
+    printf 'http2' > "${APP_DIR}/storage/.cf-tunnel-protocol"
+    if [[ -n "$zt_domain" ]]; then
+        printf '%s' "$zt_domain" > "${APP_DIR}/storage/.cf-tunnel-domain"
+    else
+        rm -f "${APP_DIR}/storage/.cf-tunnel-domain" 2>/dev/null || true
+    fi
     umask 022
+    chmod +x "${APP_DIR}/scripts/cf-tunnel-runner.sh" 2>/dev/null || true
 
-    "$pm2_bin" start "$cf_runner" \
+    "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
         --interpreter bash \
-        --name "$CF_PM2_APP_NAME"
+        --name "$CF_PM2_APP_NAME" \
+        --exp-backoff-restart-delay 3000 \
+        --max-restarts 1000000 \
+        --min-uptime 10000
     "$pm2_bin" save --force >/dev/null 2>&1 || true
 
-    if is_systemd_active; then
+    if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
+        chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
+        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel >/dev/null 2>&1 || true
+    elif is_systemd_active; then
         "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
         "$pm2_bin" save --force >/dev/null 2>&1 || true
     fi
 
-    sleep 3
+    step "Waiting for Cloudflare edge connection (/ready probe)..."
+    local cf_ready="false" maddr="127.0.0.1:20241"
+    for _ in $(seq 1 15); do
+        [[ -s "${APP_DIR}/storage/.cf-metrics-addr" ]] && maddr="$(tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-metrics-addr")"
+        if curl -fsS --max-time 2 "http://${maddr}/ready" >/dev/null 2>&1; then
+            cf_ready="true"
+            break
+        fi
+        sleep 1
+    done
+
     local live_state
     live_state="$(get_pm2_status_label "$CF_PM2_APP_NAME")"
     if [[ "$live_state" == "online" ]]; then
-        ok "Cloudflare Token Tunnel '${CF_PM2_APP_NAME}' is online under PM2 (HTTP/2 mode, persistent token file)!"
+        if [[ "$cf_ready" == "true" ]]; then
+            ok "Cloudflare Token Tunnel '${CF_PM2_APP_NAME}' is CONNECTED & 24/7 watchdog-protected!"
+        else
+            ok "Cloudflare Token Tunnel '${CF_PM2_APP_NAME}' is online (still handshaking edge — astro-watchdog will keep it connected 24/7)."
+        fi
         log "In Cloudflare Zero Trust -> Public Hostname, point service URL to: http://127.0.0.1:${panel_port}"
     else
         warn "Cloudflare tunnel status is '${live_state}'. Recent logs:"
@@ -1202,12 +1256,19 @@ action_cloudflare_pm2() {
             stop)
                 "$pm2_bin" stop "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
                 "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
-                "$pm2_bin" save >/dev/null 2>&1 || true
+                rm -f "${APP_DIR}/storage/.cf-tunnel-mode" "${APP_DIR}/storage/.cf-tunnel-target" "${APP_DIR}/storage/.cf-tunnel-quick-url" 2>/dev/null || true
+                "$pm2_bin" save --force >/dev/null 2>&1 || true
                 ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}'."
                 return 0
                 ;;
             status)
                 "$pm2_bin" status "$CF_PM2_APP_NAME" || true
+                local live_q
+                live_q="$(extract_trycloudflare_url)"
+                [[ -n "$live_q" ]] && ok "Active Quick Tunnel URL: ${live_q}"
+                local ma="127.0.0.1:20241"
+                [[ -s "${APP_DIR}/storage/.cf-metrics-addr" ]] && ma="$(tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-metrics-addr")"
+                echo "Readiness (${ma}/ready): $(curl -sS --max-time 2 "http://${ma}/ready" 2>/dev/null || echo 'unreachable')"
                 "$pm2_bin" logs "$CF_PM2_APP_NAME" --lines 20 --nostream || true
                 return 0
                 ;;
@@ -1240,7 +1301,8 @@ action_cloudflare_pm2() {
         4)
             "$pm2_bin" stop "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
             "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
-            "$pm2_bin" save >/dev/null 2>&1 || true
+            rm -f "${APP_DIR}/storage/.cf-tunnel-mode" "${APP_DIR}/storage/.cf-tunnel-target" "${APP_DIR}/storage/.cf-tunnel-quick-url" 2>/dev/null || true
+            "$pm2_bin" save --force >/dev/null 2>&1 || true
             ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}'."
             ;;
         5)
@@ -1303,7 +1365,11 @@ action_cloudflare_pm2() {
             cat > "$cfg_file" <<EOF
 tunnel: ${tunnel_id}
 credentials-file: ${cred_file}
-protocol: http2
+originRequest:
+  connectTimeout: 15s
+  tcpKeepAlive: 30s
+  keepAliveConnections: 16
+  keepAliveTimeout: 90s
 ingress:
   - hostname: ${custom_dom}
     service: http://127.0.0.1:${panel_port}
@@ -1311,28 +1377,56 @@ ingress:
 EOF
             chmod 600 "$cfg_file" 2>/dev/null || true
 
+            # Persist pointers so cf-tunnel-runner.sh + 24/7 astro-watchdog monitor & heal this exact domain!
+            mkdir -p "${APP_DIR}/storage"
+            printf 'config' > "${APP_DIR}/storage/.cf-tunnel-mode"
+            printf '%s' "$cfg_file" > "${APP_DIR}/storage/.cf-tunnel-config"
+            printf '%s' "$custom_dom" > "${APP_DIR}/storage/.cf-tunnel-domain"
+            printf 'http2' > "${APP_DIR}/storage/.cf-tunnel-protocol"
+            chmod +x "${APP_DIR}/scripts/cf-tunnel-runner.sh" 2>/dev/null || true
+
             step "Routing DNS ${custom_dom} -> ${tunnel_name} (${tunnel_id})..."
             "$cf_bin" tunnel route dns -f "$tunnel_name" "$custom_dom"
 
             "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
             rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
-            "$pm2_bin" start "$cf_bin" \
-                --interpreter none \
+            "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
+                --interpreter bash \
                 --name "$CF_PM2_APP_NAME" \
-                -- tunnel --no-autoupdate --config "$cfg_file" --protocol http2 run "$tunnel_id"
+                --exp-backoff-restart-delay 3000 \
+                --max-restarts 1000000 \
+                --min-uptime 10000
             "$pm2_bin" save --force >/dev/null 2>&1 || true
 
-            if is_systemd_active; then
+            step "Enabling 24/7 self-healing watchdog (auto-fixes Error 1033, crashes & reboots)..."
+            if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
+                chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
+                bash "${APP_DIR}/scripts/setup-autostart.sh" --panel || true
+            elif is_systemd_active; then
                 "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
                 "$pm2_bin" save --force >/dev/null 2>&1 || true
             fi
 
-            sleep 4
+            step "Verifying live Cloudflare edge readiness (/ready probe)..."
+            local ready_ok="false" maddr5="127.0.0.1:20241"
+            for _ in $(seq 1 15); do
+                [[ -s "${APP_DIR}/storage/.cf-metrics-addr" ]] && maddr5="$(tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-metrics-addr")"
+                if curl -fsS --max-time 2 "http://${maddr5}/ready" >/dev/null 2>&1; then
+                    ready_ok="true"
+                    break
+                fi
+                sleep 1
+            done
+
             local cf_live
             cf_live="$(get_pm2_status_label "$CF_PM2_APP_NAME")"
             if [[ "$cf_live" == "online" ]]; then
-                ok "Custom Domain Tunnel is LIVE at https://${custom_dom} -> http://127.0.0.1:${panel_port}"
-                ok "Config saved: ${cfg_file} (HTTP/2 TCP mode, survives reboots!)"
+                if [[ "$ready_ok" == "true" ]]; then
+                    ok "Custom Domain Tunnel is CONNECTED & LIVE at https://${custom_dom} -> http://127.0.0.1:${panel_port}"
+                else
+                    ok "Custom Domain Tunnel started at https://${custom_dom} (connecting to edge — astro-watchdog monitors every 25s)."
+                fi
+                ok "Config: ${cfg_file} | Auto-heal: astro-watchdog (http2 <-> quic failover + DNS self-repair)"
             else
                 err "Cloudflare tunnel failed to stay online (status: ${cf_live}). Logs:"
                 "$pm2_bin" logs "$CF_PM2_APP_NAME" --lines 20 --nostream || true

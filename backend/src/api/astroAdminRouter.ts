@@ -1307,10 +1307,23 @@ router.get('/settings', async (req: Request, res: Response) => {
         if (r.key === 'settings:network:cf_api_token') continue;
         settings[r.key] = r.value;
     }
+    let watchdogStatus: Record<string, unknown> | null = null;
+    try {
+        const wsPath = path.resolve(process.cwd(), 'storage', 'watchdog-status.json');
+        if (fs.existsSync(wsPath)) {
+            const parsed = JSON.parse(fs.readFileSync(wsPath, 'utf8'));
+            if (parsed && typeof parsed === 'object') {
+                watchdogStatus = parsed as Record<string, unknown>;
+            }
+        }
+    } catch {
+        watchdogStatus = null;
+    }
     res.json({
         settings,
         isSuperAdmin: superAdmin,
         bootRecovery,
+        watchdogStatus,
         routing: {
             baseDomain: routing.baseDomain,
             targetHost: routing.targetHost,

@@ -191,17 +191,54 @@ write_runner_and_boot_hook() {
 
     cat > "$RUNNER" <<RUNNER_EOF
 #!/usr/bin/env bash
-set -Eeuo pipefail
-exec "${cloudflared_bin}" tunnel run --token-file "${TOKEN_FILE}"
+set -u
+export GOGC=50
+export GOMEMLIMIT=96MiB
+PROTO="http2"
+STREAK=0
+STOP="false"
+CPID=""
+trap 'STOP="true"; [[ -n "\$CPID" ]] && kill -TERM "\$CPID" 2>/dev/null || true; exit 0' SIGTERM SIGINT SIGHUP
+while [[ "\$STOP" == "false" ]]; do
+    "${cloudflared_bin}" tunnel --no-autoupdate --metrics 127.0.0.1:20245 --edge-ip-version 4 --protocol "\$PROTO" --retries 5 run --token-file "${TOKEN_FILE}" &
+    CPID=\$!
+    START=\$(date +%s)
+    STRIKES=0
+    HEALTHY="false"
+    while [[ "\$STOP" == "false" ]] && kill -0 "\$CPID" 2>/dev/null; do
+        sleep 20 &
+        wait \$! 2>/dev/null || true
+        [[ \$((\$(date +%s) - START)) -lt 35 ]] && continue
+        CODE=\$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:20245/ready" 2>/dev/null || echo 000)
+        if [[ "\$CODE" == "503" ]]; then
+            STRIKES=\$((STRIKES + 1))
+            if [[ "\$STRIKES" -ge 2 ]]; then
+                kill -TERM "\$CPID" 2>/dev/null || true; sleep 2; kill -KILL "\$CPID" 2>/dev/null || true; break
+            fi
+        elif [[ "\$CODE" == "200" ]]; then
+            STRIKES=0; STREAK=0; HEALTHY="true"
+        fi
+    done
+    wait "\$CPID" 2>/dev/null || true
+    [[ "\$STOP" == "true" ]] && break
+    if [[ "\$HEALTHY" == "false" ]]; then
+        STREAK=\$((STREAK + 1))
+        if [[ \$((STREAK % 3)) -eq 0 ]]; then
+            [[ "\$PROTO" == "http2" ]] && PROTO="quic" || PROTO="http2"
+        fi
+    fi
+    sleep 3 &
+    wait \$! 2>/dev/null || true
+done
 RUNNER_EOF
     chmod 0755 "$RUNNER"
 
-    # PM2 will restore its saved process list through cron's @reboot hook.
-    # The distro's normal boot process must start cron; this script starts it now too.
+    # PM2 will restore its saved process list through cron's @reboot hook + every-1-min watchdog.
     cat > "$CRON_FILE" <<EOF_CRON
 SHELL=/bin/bash
 PATH=${pm2_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-@reboot root /bin/bash -c 'sleep 15; export PM2_HOME=/root/.pm2; ${PM2_BIN} resurrect' >> ${BOOT_LOG} 2>&1
+@reboot root /bin/bash -c 'sleep 10; export PM2_HOME=/root/.pm2; ${PM2_BIN} resurrect' >> ${BOOT_LOG} 2>&1
+* * * * * root /bin/bash -c 'export PM2_HOME=/root/.pm2; ${PM2_BIN} describe ${APP_NAME} >/dev/null 2>&1 || ${PM2_BIN} resurrect' >> ${BOOT_LOG} 2>&1
 EOF_CRON
     chmod 0644 "$CRON_FILE"
     touch "$BOOT_LOG"
@@ -253,9 +290,9 @@ start_cloudflare() {
     if pm2_has_app; then
         pm2_cmd restart "$APP_NAME" --update-env
     else
-        pm2_cmd start "$RUNNER" --name "$APP_NAME" --interpreter bash
+        pm2_cmd start "$RUNNER" --name "$APP_NAME" --interpreter bash --exp-backoff-restart-delay 3000 --max-restarts 1000000 --min-uptime 10000
     fi
-    pm2_cmd save
+    pm2_cmd save --force
     green "Cloudflare PM2 process '${APP_NAME}' is running and saved."
     verify_tunnel_connection || true
 }

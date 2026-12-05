@@ -103,6 +103,19 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
         autoStartEnabledCount: number;
         armedForBootCount: number;
     } | null>(null);
+    const [watchdogStatus, setWatchdogStatus] = useState<{
+        updatedAt?: string;
+        panelOk?: boolean | null;
+        tunnelMode?: string | null;
+        tunnelOk?: boolean | null;
+        tunnelReadyConnections?: number;
+        tunnelProtocol?: string;
+        publicDomain?: string | null;
+        quickUrl?: string | null;
+        publicHttpCode?: number;
+        restartsTotal?: number;
+        lastAction?: string;
+    } | null>(null);
     const [bootRecoveryBusy, setBootRecoveryBusy] = useState(false);
 
     // Inline node FQDN edit modal
@@ -357,6 +370,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                             armedForBootCount: Number(r.bootRecovery.armedForBootCount || 0),
                         });
                     }
+                    setWatchdogStatus(r?.watchdogStatus || null);
                     if (r?.routing) {
                         setPlayBaseDomain(r.routing.baseDomain || '');
                         setPlayTargetHost(r.routing.targetHost || '');
@@ -1494,9 +1508,47 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                             </div>
 
                             <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(99,102,241,0.08)', border: '1px solid rgba(99,102,241,0.28)', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                <div style={{ fontWeight: 600, color: 'var(--ac-text)' }}>
-                                    OS-Level Boot Watchdog (systemd + cron <code className="ac-mono">@reboot</code> + every-2-min auto-revive):
+                                <div style={{ fontWeight: 600, color: 'var(--ac-text)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                                    <span>24/7 Watchdog &amp; Boot Auto-Heal (PM2 25s daemon + systemd + cron + Error 1033 auto-fix):</span>
+                                    {watchdogStatus ? (
+                                        <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                                            <span className={`ac-badge ${watchdogStatus.panelOk ? 'ac-badge-success' : 'ac-badge-danger'}`} style={{ fontSize: 9.5 }}>
+                                                PANEL {watchdogStatus.panelOk ? 'OK' : 'CHECK'}
+                                            </span>
+                                            {watchdogStatus.tunnelOk !== null && watchdogStatus.tunnelOk !== undefined && (
+                                                <span className={`ac-badge ${watchdogStatus.tunnelOk ? 'ac-badge-success' : 'ac-badge-warn'}`} style={{ fontSize: 9.5 }}>
+                                                    TUNNEL {watchdogStatus.tunnelMode ? `[${watchdogStatus.tunnelMode.toUpperCase()}] ` : ''}
+                                                    {watchdogStatus.tunnelOk ? 'READY' : 'HEALING'}
+                                                    {typeof watchdogStatus.tunnelReadyConnections === 'number' && watchdogStatus.tunnelReadyConnections >= 0
+                                                        ? ` (${watchdogStatus.tunnelReadyConnections} conns · ${(watchdogStatus.tunnelProtocol || 'http2').toUpperCase()})`
+                                                        : ''}
+                                                </span>
+                                            )}
+                                            {typeof watchdogStatus.publicHttpCode === 'number' && watchdogStatus.publicHttpCode > 0 && (
+                                                <span className={`ac-badge ${watchdogStatus.publicHttpCode === 200 ? 'ac-badge-info' : 'ac-badge-warn'}`} style={{ fontSize: 9.5 }}>
+                                                    HTTP {watchdogStatus.publicHttpCode}
+                                                </span>
+                                            )}
+                                            <span className="ac-badge ac-badge-muted" style={{ fontSize: 9.5 }}>
+                                                HEALS: {watchdogStatus.restartsTotal ?? 0}
+                                            </span>
+                                        </span>
+                                    ) : null}
                                 </div>
+                                {watchdogStatus?.updatedAt && (
+                                    <div style={{ fontSize: 11, color: 'var(--ac-muted)' }}>
+                                        Last check: <span className="ac-mono">{watchdogStatus.updatedAt}</span> · Status:{' '}
+                                        <span className="ac-mono">{watchdogStatus.lastAction || 'healthy'}</span>
+                                        {watchdogStatus.quickUrl ? (
+                                            <>
+                                                {' '}· Quick URL:{' '}
+                                                <a href={watchdogStatus.quickUrl} target="_blank" rel="noreferrer" className="ac-mono" style={{ color: '#6ee7b7' }}>
+                                                    {watchdogStatus.quickUrl}
+                                                </a>
+                                            </>
+                                        ) : null}
+                                    </div>
+                                )}
                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                                     <code className="ac-mono" style={{ fontSize: 11, color: '#c7d2fe' }}>bash scripts/setup-autostart.sh --panel</code>
                                     <button
@@ -1515,6 +1567,16 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                         onClick={() => void copyToClipboard('bash scripts/setup-autostart.sh --node').then(() => toast.success('Copied Remote Node VPS autostart command!'))}
                                     >
                                         <Copy size={11} /> Copy Node Cmd
+                                    </button>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                    <code className="ac-mono" style={{ fontSize: 11, color: '#c7d2fe' }}>bash scripts/start-all.sh --panel --foreground</code>
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs"
+                                        onClick={() => void copyToClipboard('bash scripts/start-all.sh --panel --foreground').then(() => toast.success('Copied container startup command!'))}
+                                    >
+                                        <Copy size={11} /> Copy Container Entry
                                     </button>
                                 </div>
                             </div>

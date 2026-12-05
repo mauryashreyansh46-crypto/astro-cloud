@@ -26,7 +26,12 @@ for arg in "$@"; do
     esac
 done
 
-chmod +x "${SCRIPT_DIR}/watchdog.sh" "${SCRIPT_DIR}/setup-autostart.sh"
+chmod +x \
+    "${SCRIPT_DIR}/watchdog.sh" \
+    "${SCRIPT_DIR}/watchdog-daemon.sh" \
+    "${SCRIPT_DIR}/setup-autostart.sh" \
+    "${SCRIPT_DIR}/start-all.sh" \
+    "${SCRIPT_DIR}/cf-tunnel-runner.sh" 2>/dev/null || true
 
 PM2_BIN="$(command -v pm2 || true)"
 if [[ -z "${PM2_BIN}" ]]; then
@@ -36,6 +41,20 @@ fi
 
 RUN_USER="$(id -un)"
 RUN_HOME="${HOME:-/root}"
+
+# 0. Start/update continuous 24/7 PM2 `astro-watchdog` daemon (probes every 25s even WITHOUT cron or systemd!)
+echo "[setup-autostart] Starting 24/7 self-healing PM2 supervisor (astro-watchdog, mode=${MODE})..."
+"${PM2_BIN}" delete astro-watchdog >/dev/null 2>&1 || true
+ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${SCRIPT_DIR}/watchdog-daemon.sh" \
+    --interpreter bash \
+    --name astro-watchdog \
+    --exp-backoff-restart-delay 2000 \
+    --max-restarts 1000000 \
+    --min-uptime 5000 \
+    -- "${MODE}" >/dev/null 2>&1 || true
+
+# Run one immediate check so storage/watchdog-status.json is populated right away
+/usr/bin/env bash "${SCRIPT_DIR}/watchdog.sh" "${MODE}" >/dev/null 2>&1 || true
 
 echo "[setup-autostart] Saving current PM2 process list..."
 "${PM2_BIN}" save --force
@@ -83,8 +102,8 @@ fi
 CRON_OK="false"
 if command -v crontab >/dev/null 2>&1; then
     TAG="# astro-cloud-autostart"
-    REBOOT_LINE="@reboot sleep 10 && /usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} ${TAG}"
-    WATCH_LINE="*/2 * * * * /usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} ${TAG}"
+    REBOOT_LINE="@reboot sleep 8 && /usr/bin/env bash \"${APP_DIR}/scripts/start-all.sh\" --${MODE} ${TAG}"
+    WATCH_LINE="* * * * * /usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} ${TAG}"
     EXISTING="$(crontab -l 2>/dev/null | grep -v "${TAG}" || true)"
     {
         [[ -n "${EXISTING}" ]] && printf '%s\n' "${EXISTING}"
@@ -146,10 +165,13 @@ fi
 
 echo ""
 echo "================================================================"
-echo "  Astro Cloud Auto-Restart Ready (mode=${MODE})"
-echo "  • PM2 dump saved : ${RUN_HOME}/.pm2/dump.pm2"
-echo "  • systemd boot   : ${SYSTEMD_OK}"
-echo "  • cron @reboot   : ${CRON_OK} (plus every-2-min watchdog)"
-echo "  • rc.local hook  : ${RCLOCAL_OK}"
-echo "  • Watchdog log   : ${APP_DIR}/storage/watchdog.log"
+echo "  Astro Cloud 24/7 Self-Healing Ready (mode=${MODE})"
+echo "  • PM2 dump saved   : ${RUN_HOME}/.pm2/dump.pm2"
+echo "  • astro-watchdog   : running (checks every 25s, auto-fixes 1033!)"
+echo "  • systemd boot     : ${SYSTEMD_OK}"
+echo "  • cron @reboot     : ${CRON_OK} (plus every-1-min backup watchdog)"
+echo "  • rc.local hook    : ${RCLOCAL_OK}"
+echo "  • Container entry  : bash ${APP_DIR}/scripts/start-all.sh --${MODE} --foreground"
+echo "  • Watchdog log     : ${APP_DIR}/storage/watchdog.log"
+echo "  • Status snapshot  : ${APP_DIR}/storage/watchdog-status.json"
 echo "================================================================"

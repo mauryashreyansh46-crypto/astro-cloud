@@ -40,6 +40,9 @@ export interface MinekubeStatus {
 
 const detectedEndpoints = new Map<string, string>();
 const cfTunnelProcs = new Map<string, ChildProcess>();
+const cfTunnelTokens = new Map<string, string>();
+const cfTunnelTimers = new Map<string, NodeJS.Timeout>();
+const cfTunnelAttempts = new Map<string, number>();
 const boreProcs = new Map<string, ChildProcess>();
 const boreEndpoints = new Map<string, string>();
 let boreDownloadPromise: Promise<string> | null = null;
@@ -941,7 +944,17 @@ export async function saveCustomDomain(serverUuid: string, customDomain: string)
     await db.execute('UPDATE servers SET custom_domain = ? WHERE uuid = ?', [clean || null, serverUuid]);
 }
 
+function clearCfTunnelTimer(serverUuid: string): void {
+    const t = cfTunnelTimers.get(serverUuid);
+    if (t) {
+        clearTimeout(t);
+        cfTunnelTimers.delete(serverUuid);
+    }
+}
+
 function spawnCloudflared(serverUuid: string, plainToken: string): void {
+    clearCfTunnelTimer(serverUuid);
+    cfTunnelTokens.set(serverUuid, plainToken);
     const existing = cfTunnelProcs.get(serverUuid);
     if (existing) {
         try { existing.kill('SIGTERM'); } catch {}
@@ -950,22 +963,47 @@ function spawnCloudflared(serverUuid: string, plainToken: string): void {
     const cfBin = fs.existsSync(path.resolve(process.cwd(), 'runtime/bin/cloudflared'))
         ? path.resolve(process.cwd(), 'runtime/bin/cloudflared')
         : 'cloudflared';
+    const attempt = cfTunnelAttempts.get(serverUuid) || 0;
+    // Alternate http2 <-> quic every 3 consecutive drops so NAT/UDP firewalls auto-recover!
+    const protocol = Math.floor(attempt / 3) % 2 === 0 ? 'http2' : 'quic';
+    const startedAt = Date.now();
     // Pass token via TUNNEL_TOKEN env var so it is NOT exposed in `ps aux` / `/proc/<pid>/cmdline`!
-    const child = spawn(cfBin, ['tunnel', '--no-autoupdate', 'run'], {
-        stdio: 'ignore',
-        detached: false,
-        env: {
-            PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-            HOME: process.env.HOME || '/tmp',
-            TUNNEL_TOKEN: plainToken,
-        },
-    });
-    child.on('error', () => {
-        cfTunnelProcs.delete(serverUuid);
-    });
-    child.on('exit', () => {
-        cfTunnelProcs.delete(serverUuid);
-    });
+    const child = spawn(
+        cfBin,
+        ['tunnel', '--no-autoupdate', '--edge-ip-version', '4', '--protocol', protocol, '--retries', '5', 'run'],
+        {
+            stdio: 'ignore',
+            detached: false,
+            env: {
+                PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+                HOME: process.env.HOME || '/tmp',
+                GOGC: '50',
+                GOMEMLIMIT: '96MiB',
+                TUNNEL_TOKEN: plainToken,
+            },
+        }
+    );
+    const scheduleReconnect = () => {
+        if (cfTunnelProcs.get(serverUuid) === child) {
+            cfTunnelProcs.delete(serverUuid);
+        }
+        const desiredToken = cfTunnelTokens.get(serverUuid);
+        if (!desiredToken) return; // Explicitly stopped
+        const ranLongEnough = Date.now() - startedAt > 60_000;
+        const nextAttempt = ranLongEnough ? 0 : attempt + 1;
+        cfTunnelAttempts.set(serverUuid, nextAttempt);
+        const delayMs = ranLongEnough ? 3000 : Math.min(30_000, 3000 * Math.pow(2, Math.min(nextAttempt, 4)));
+        clearCfTunnelTimer(serverUuid);
+        const timer = setTimeout(() => {
+            cfTunnelTimers.delete(serverUuid);
+            const tok = cfTunnelTokens.get(serverUuid);
+            if (tok) spawnCloudflared(serverUuid, tok);
+        }, delayMs);
+        timer.unref?.();
+        cfTunnelTimers.set(serverUuid, timer);
+    };
+    child.on('error', scheduleReconnect);
+    child.on('exit', scheduleReconnect);
     cfTunnelProcs.set(serverUuid, child);
 }
 
@@ -1012,6 +1050,9 @@ export async function bootSavedCfTunnel(serverUuid: string): Promise<void> {
 }
 
 export async function stopServerCfTunnel(serverUuid: string, skipDbUpdate = false): Promise<void> {
+    cfTunnelTokens.delete(serverUuid);
+    cfTunnelAttempts.delete(serverUuid);
+    clearCfTunnelTimer(serverUuid);
     const existing = cfTunnelProcs.get(serverUuid);
     if (existing) {
         try { existing.kill('SIGTERM'); } catch {}
@@ -1127,6 +1168,12 @@ export function stopCrackedBoreTunnel(serverUuid: string): void {
 }
 
 export function stopAllTunnels(): void {
+    cfTunnelTokens.clear();
+    cfTunnelAttempts.clear();
+    for (const [, t] of cfTunnelTimers) {
+        clearTimeout(t);
+    }
+    cfTunnelTimers.clear();
     for (const [, p] of cfTunnelProcs) {
         try { p.kill('SIGTERM'); } catch {}
     }
