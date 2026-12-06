@@ -119,7 +119,7 @@ CRON_OK="false"
 if command -v crontab >/dev/null 2>&1; then
     TAG="# astro-cloud-autostart"
     REBOOT_LINE="@reboot sleep 8 && /usr/bin/env bash \"${APP_DIR}/scripts/start-all.sh\" --${MODE} ${TAG}"
-    WATCH_LINE="* * * * * /usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} ${TAG}"
+    WATCH_LINE="* * * * * /usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} --cron ${TAG}"
     EXISTING="$(crontab -l 2>/dev/null | grep -v "${TAG}" || true)"
     {
         [[ -n "${EXISTING}" ]] && printf '%s\n' "${EXISTING}"
@@ -160,12 +160,25 @@ if [[ "${SYSTEMD_OK}" == "false" ]] && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
             RCLOCAL_OK="true"
         fi
     fi
-    # Also ensure container entrypoint / first shell login auto-starts panel/node + watchdog if stopped
+    # Also ensure container entrypoint / first shell login auto-starts panel/node + watchdog if stopped.
+    # Checks local HTTP health / watchdog freshness instead of global `pgrep` so shared PID namespaces & compiled .mjs both work!
     PROFILE_HOOK="/etc/profile.d/astro-cloud-autostart.sh"
     cat > "${PROFILE_HOOK}" <<EOF
 # Auto-revive Astro Cloud if container restarted without systemd/cron daemon
-if [ -x "${APP_DIR}/scripts/start-all.sh" ] && ! pgrep -f "server.ts|astro-node.ts" >/dev/null 2>&1; then
-    (nohup /usr/bin/env bash "${APP_DIR}/scripts/start-all.sh" --${MODE} >/dev/null 2>&1 &)
+if [ -x "${APP_DIR}/scripts/start-all.sh" ]; then
+    _astro_st="${APP_DIR}/storage/watchdog-status.json"
+    _astro_fresh=0
+    if [ -f "\$_astro_st" ]; then
+        _astro_now="\$(date +%s 2>/dev/null || echo 0)"
+        _astro_mt="\$(stat -c %Y "\$_astro_st" 2>/dev/null || echo 0)"
+        if [ "\$((_astro_now - _astro_mt))" -lt 120 ] 2>/dev/null; then
+            _astro_fresh=1
+        fi
+    fi
+    if [ "\$_astro_fresh" -eq 0 ]; then
+        (nohup /usr/bin/env bash "${APP_DIR}/scripts/start-all.sh" --${MODE} >/dev/null 2>&1 &)
+    fi
+    unset _astro_st _astro_fresh _astro_now _astro_mt
 fi
 EOF
     chmod 644 "${PROFILE_HOOK}" 2>/dev/null || true

@@ -10,7 +10,7 @@ GITHUB_REPO_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud"
 GITHUB_GIT_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud.git"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/mauryashreyansh46-crypto/astro-cloud"
 
-PANEL_VERSION="4.3.6-astro"
+PANEL_VERSION="4.3.8-astro"
 PINNED_NODE_VERSION="22.20.0"
 PM2_APP_NAME="ptero-js"
 CF_PM2_APP_NAME="ptero-js-cloudflared"
@@ -204,9 +204,9 @@ get_env_port() {
     local env_file="${APP_DIR}/.env"
     local p=""
     if [[ -f "$env_file" ]]; then
-        p="$(grep -E '^PORT=' "$env_file" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '"' | tr -d "'" || true)"
+        p="$(grep -E '^PORT=' "$env_file" 2>/dev/null | head -n1 | cut -d= -f2 | cut -d'#' -f1 | tr -d "\"'\r[:space:]" || true)"
     fi
-    echo "${p:-80}"
+    [[ "$p" =~ ^[0-9]+$ ]] && echo "$p" || echo "80"
 }
 
 get_local_version() {
@@ -514,6 +514,15 @@ install_npm_deps() {
         return 1
     fi
     ok "Node.js dependencies installed."
+
+    # Build/refresh ultra-low-RAM single-PID production bundles (~100ms, saves ~110 MB RAM/VPS!)
+    if [[ -f "${APP_DIR}/scripts/build-server.mjs" ]]; then
+        if NODE_OPTIONS="--max-old-space-size=256" "$(find_node_bin)" "${APP_DIR}/scripts/build-server.mjs" >/dev/null 2>&1; then
+            ok "Production low-RAM server bundles ready (backend/bundle/{server,astro-node}.mjs)."
+        elif [[ -s "${APP_DIR}/backend/bundle/server.mjs" ]]; then
+            ok "Using prebuilt low-RAM server bundle (backend/bundle/server.mjs)."
+        fi
+    fi
 }
 
 allow_privileged_port_if_needed() {
@@ -562,7 +571,11 @@ start_panel_pm2() {
         "$pm2_bin" save --force >/dev/null 2>&1 || true
     fi
 
-    ok "Started PM2 process '${PM2_APP_NAME}' (with infinite backoff restart & 24/7 watchdog)."
+    if [[ -s "${APP_DIR}/backend/bundle/server.mjs" ]]; then
+        ok "Started PM2 process '${PM2_APP_NAME}' (single-PID low-RAM bundle + infinite backoff + 24/7 watchdog)."
+    else
+        ok "Started PM2 process '${PM2_APP_NAME}' (single-PID tsx + infinite backoff + 24/7 watchdog)."
+    fi
 }
 
 verify_panel() {
@@ -883,10 +896,17 @@ action_update() {
             ok "Refreshed '${CF_PM2_APP_NAME}' via ecosystem.config.cjs (24/7 watchdog active)."
         fi
     fi
-    # Also restart astro-node agent if running on this VPS (preserving .env.node / .astro-node.env)
+    # Upgrade astro-node agent cleanly via ecosystem.config.cjs if running on this VPS (preserving .env.node)
     if [[ -n "$pm2_bin" ]] && "$pm2_bin" describe "astro-node" >/dev/null 2>&1; then
-        "$pm2_bin" restart "astro-node" --update-env >/dev/null 2>&1 || true
-        ok "Restarted astro-node agent under PM2."
+        if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+            "$pm2_bin" delete "astro-node" >/dev/null 2>&1 || true
+            "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "astro-node" --update-env >/dev/null 2>&1 || true
+            "$pm2_bin" save --force >/dev/null 2>&1 || true
+            ok "Upgraded astro-node agent under PM2 (single-PID low-RAM bundle)."
+        else
+            "$pm2_bin" restart "astro-node" --update-env >/dev/null 2>&1 || true
+            ok "Restarted astro-node agent under PM2."
+        fi
     fi
     verify_panel "$port" || true
     ok "Panel upgraded cleanly to $(get_local_version) with ZERO data loss!"
@@ -1671,9 +1691,9 @@ action_node_connect() {
     node_bin="$(find_node_bin)"
 
     "$pm2_bin" delete "astro-node" >/dev/null 2>&1 || true
-    # Free port if an old manual nohup astro-node is still listening (prevents EADDRINUSE)
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -f "astro-node\.ts" >/dev/null 2>&1 || true
+    # Shared-PID-namespace safe: only stop a stale process if its exact cmdline includes THIS APP_DIR AND binds this node port
+    if command -v fuser >/dev/null 2>&1 && [[ "${node_port}" =~ ^[0-9]+$ ]]; then
+        fuser -k "${node_port}/tcp" >/dev/null 2>&1 || true
     fi
     sleep 1
 

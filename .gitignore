@@ -18,6 +18,10 @@ frontend/public/astro/*.map
 runtime/
 storage/.panel-secrets.json
 storage/.upload-tmp/
+storage/.watchdog.lock
+storage/.watchdog-state/
+storage/.cf-*
+storage/watchdog-status.json
 storage/servers/*
 storage/node-servers/*
 storage/node-logs/*

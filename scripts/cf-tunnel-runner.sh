@@ -26,9 +26,22 @@ mkdir -p "${STORAGE_DIR}" 2>/dev/null || true
 export HOME="${HOME:-/root}"
 export PATH="${APP_DIR}/runtime/node/bin:${APP_DIR}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.local/bin:${PATH:-}"
 
-# Keep Go runtime memory compact on 512MB-2GB container VPSes to avoid kernel OOM-kills
-export GOGC="${GOGC:-50}"
-export GOMEMLIMIT="${GOMEMLIMIT:-96MiB}"
+# Keep Go runtime memory compact on container VPSes to avoid kernel/host OOM-kills (SIGKILL 137)
+# Auto-tightens to 48MiB on <=1.5GB container cgroups (LXC/Docker/Railway/Alooz)
+_cf_default_gogc=50
+_cf_default_mem="96MiB"
+_cf_cg_max=""
+if [[ -r /sys/fs/cgroup/memory.max ]]; then
+    _cf_cg_max="$(tr -d '\r\n[:space:]' < /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
+    _cf_cg_max="$(tr -d '\r\n[:space:]' < /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)"
+fi
+if [[ "${_cf_cg_max}" =~ ^[0-9]+$ ]] && [[ "${_cf_cg_max}" -gt 67108864 ]] && [[ "${_cf_cg_max}" -le 1610612736 ]]; then
+    _cf_default_gogc=35
+    _cf_default_mem="48MiB"
+fi
+export GOGC="${GOGC:-${_cf_default_gogc}}"
+export GOMEMLIMIT="${GOMEMLIMIT:-${_cf_default_mem}}"
 
 # Best-effort OOM shield (silently ignored in unprivileged containers)
 if [[ -w /proc/$$/oom_score_adj ]]; then
@@ -69,7 +82,7 @@ read_trim() {
 resolve_panel_port() {
     local p=""
     if [[ -f "${APP_DIR}/.env" ]]; then
-        p="$(grep -E '^PORT=' "${APP_DIR}/.env" | tail -n 1 | cut -d= -f2 | tr -d "\"'[:space:]" || true)"
+        p="$(grep -E '^PORT=' "${APP_DIR}/.env" | head -n 1 | cut -d= -f2 | cut -d'#' -f1 | tr -d "\"'\r[:space:]" || true)"
     fi
     [[ "${p}" =~ ^[0-9]+$ ]] && echo "${p}" || echo "3000"
 }
@@ -208,14 +221,28 @@ CHILD_PID=""
 
 cleanup_child() {
     STOP_REQUESTED="true"
+    trap - SIGTERM SIGINT SIGHUP
     log "Shutdown signal received — stopping cloudflared cleanly..."
     if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
         kill -TERM "${CHILD_PID}" 2>/dev/null || true
-        for _ in $(seq 1 10); do
+        for _ in $(seq 1 4); do
             kill -0 "${CHILD_PID}" 2>/dev/null || break
-            sleep 0.5
+            sleep 0.25
         done
         kill -KILL "${CHILD_PID}" 2>/dev/null || true
+        wait "${CHILD_PID}" 2>/dev/null || true
+    fi
+    # Clean up ONLY direct helper children of this runner PID (e.g., sleep / tee) — safe in shared PID namespaces!
+    if command -v pgrep >/dev/null 2>&1; then
+        local _kids
+        _kids="$(pgrep -P $$ 2>/dev/null || true)"
+        if [[ -n "${_kids}" ]]; then
+            # shellcheck disable=SC2086
+            kill -TERM ${_kids} 2>/dev/null || true
+            sleep 0.2
+            # shellcheck disable=SC2086
+            kill -KILL ${_kids} 2>/dev/null || true
+        fi
     fi
     exit 0
 }
@@ -399,14 +426,33 @@ while [[ "${STOP_REQUESTED}" == "false" ]]; do
                     WAS_EVER_HEALTHY="true"
                     FAIL_STREAK=0
                     BACKOFF_SEC=2
-                elif [[ "${PUB_CODE}" == "530" || "${PUB_CODE}" == "502" || "${PUB_CODE}" == "504" ]]; then
+                elif [[ "${PUB_CODE}" == "502" || "${PUB_CODE}" == "504" ]]; then
+                    # HTTP 502/504 with readyConns>=1 means the TUNNEL IS HEALTHY and local panel (ptero-js)
+                    # is restarting or temporarily unreachable — NEVER kill cloudflared (especially in Quick mode,
+                    # where restarting would destroy the user's working *.trycloudflare.com URL!).
+                    if [[ "${READY_CONNS}" -ge 1 || "${READY_CODE}" == "200" ]]; then
+                        PUB_STRIKES=0
+                        WAS_EVER_HEALTHY="true"
+                        log "INFO: Public https://${PUB_DOM}/healthz -> HTTP ${PUB_CODE}, but tunnel is connected (readyConns=${READY_CONNS}) — waiting for local panel origin (NOT restarting cloudflared)."
+                    else
+                        PUB_STRIKES=$((PUB_STRIKES + 1))
+                        log "WARN: Public keep-alive https://${PUB_DOM}/healthz -> HTTP ${PUB_CODE} & readyConns=${READY_CONNS} (strike ${PUB_STRIKES}/${PUB_LIMIT})"
+                        if [[ "${PUB_STRIKES}" -ge "${PUB_LIMIT}" ]]; then
+                            log "Restarting cloudflared (PID ${CHILD_PID}) due to disconnected tunnel + HTTP ${PUB_CODE}..."
+                            kill -TERM "${CHILD_PID}" 2>/dev/null || true
+                            sleep 2
+                            kill -KILL "${CHILD_PID}" 2>/dev/null || true
+                            break
+                        fi
+                    fi
+                elif [[ "${PUB_CODE}" == "530" ]]; then
                     PUB_STRIKES=$((PUB_STRIKES + 1))
-                    log "WARN: Public keep-alive https://${PUB_DOM}/healthz -> HTTP ${PUB_CODE} (strike ${PUB_STRIKES}/${PUB_LIMIT}, readyConns=${READY_CONNS})"
+                    log "WARN: Public keep-alive https://${PUB_DOM}/healthz -> HTTP 530 / Error 1033 (strike ${PUB_STRIKES}/${PUB_LIMIT}, readyConns=${READY_CONNS})"
                     if [[ "${PUB_STRIKES}" -ge "${PUB_LIMIT}" ]]; then
-                        if [[ "${MODE}" == "config" && "${PUB_CODE}" == "530" && "${READY_CONNS}" -ge 1 ]]; then
+                        if [[ "${MODE}" == "config" && "${READY_CONNS}" -ge 1 ]]; then
                             maybe_repair_dns "${ACTIVE_CFG}" "${PUB_DOM}"
                         fi
-                        log "Restarting cloudflared (PID ${CHILD_PID}) to recover from HTTP ${PUB_CODE} (Error 1033/502)..."
+                        log "Restarting cloudflared (PID ${CHILD_PID}) to recover from HTTP 530 (Error 1033)..."
                         kill -TERM "${CHILD_PID}" 2>/dev/null || true
                         sleep 2
                         kill -KILL "${CHILD_PID}" 2>/dev/null || true

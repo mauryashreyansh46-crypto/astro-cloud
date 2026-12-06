@@ -1,9 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import mysql, { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { config } from '../config/index';
 import { logger } from '../utils/logger';
+
+let mysqlModulePromise: Promise<typeof import('mysql2/promise')> | null = null;
+function loadMysql(): Promise<typeof import('mysql2/promise')> {
+    if (!mysqlModulePromise) {
+        mysqlModulePromise = import('mysql2/promise');
+    }
+    return mysqlModulePromise;
+}
 
 export interface ExecResult {
     insertId: number;
@@ -43,6 +51,7 @@ class DatabaseManager {
     private async doInit(): Promise<void> {
         if (config.db.connection === 'mysql') {
             try {
+                const mysql = await loadMysql();
                 // Keep multipleStatements OFF on the general pool to prevent stacked SQL injection
                 const pool = mysql.createPool({
                     host: config.db.host,
@@ -154,6 +163,7 @@ class DatabaseManager {
     async execRaw(sql: string): Promise<void> {
         await this.init();
         if (this.driver === 'mysql') {
+            const mysql = await loadMysql();
             const conn = await mysql.createConnection({
                 host: config.db.host,
                 port: config.db.port,

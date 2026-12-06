@@ -1,8 +1,8 @@
 {
   "name": "astro-cloud",
   "private": true,
-  "version": "4.3.6",
-  "description": "Astro Cloud v4.3.6 — High-Performance Multi-Node Minecraft & Game Hosting Panel (Zero Docker / Zero systemd)",
+  "version": "4.3.8",
+  "description": "Astro Cloud v4.3.8 — High-Performance Multi-Node Minecraft & Game Hosting Panel (Zero Docker / Zero systemd)",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -10,11 +10,14 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "tsx server.ts",
-    "node": "tsx astro-node.ts",
+    "start": "node --no-warnings=ExperimentalWarning backend/bundle/server.mjs",
+    "start:tsx": "tsx server.ts",
+    "node": "node --no-warnings=ExperimentalWarning backend/bundle/astro-node.mjs",
+    "node:tsx": "tsx astro-node.ts",
     "build:ui": "esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --minify --target=es2020 --define:process.env.NODE_ENV='\"production\"'",
     "build:ui:dev": "esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --sourcemap --target=es2020",
-    "build": "npm run build:ui && npm run lint",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "npm run build:ui && npm run build:server && npm run lint",
     "lint": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.frontend.json",
     "test": "tsx --test backend/src/utils/*.test.ts backend/src/files/*.test.ts backend/src/minecraft/*.test.ts backend/src/backups/*.test.ts backend/src/processes/*.test.ts backend/src/network/*.test.ts",
     "clean": "rm -rf dist server.js frontend/public/astro/*.map"
