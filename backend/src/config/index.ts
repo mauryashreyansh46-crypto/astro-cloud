@@ -65,7 +65,7 @@ const secrets = loadOrGenerateSecrets();
 export const config = {
     rootDir: ROOT_DIR,
     appName: process.env.APP_NAME || 'Astro Cloud',
-    appVersion: process.env.APP_VERSION || '4.3.5-astro',
+    appVersion: process.env.APP_VERSION || '4.3.6-astro',
     appUrl: (process.env.APP_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, ''),
     port: Number(process.env.PORT || 3000),
     host: process.env.HOST || '0.0.0.0',

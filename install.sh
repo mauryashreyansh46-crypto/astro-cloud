@@ -10,7 +10,7 @@ GITHUB_REPO_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud"
 GITHUB_GIT_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud.git"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/mauryashreyansh46-crypto/astro-cloud"
 
-PANEL_VERSION="4.3.5-astro"
+PANEL_VERSION="4.3.6-astro"
 PINNED_NODE_VERSION="22.20.0"
 PM2_APP_NAME="ptero-js"
 CF_PM2_APP_NAME="ptero-js-cloudflared"
@@ -1066,24 +1066,54 @@ start_cloudflare_pm2_quick() {
 
     log "Waiting for TryCloudflare public URL (with 24/7 keep-alive + zombie auto-restart)..."
     local cf_url=""
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 25); do
         cf_url="$(extract_trycloudflare_url)"
         [[ -n "$cf_url" ]] && break
         sleep 1
     done
+
+    local cf_ready="false" cf_dns_live="false" maddr_q="127.0.0.1:20241"
+    if [[ -n "$cf_url" ]]; then
+        local cf_host="${cf_url#https://}"
+        cf_host="${cf_host%%/*}"
+        log "URL assigned (${cf_host}). Waiting for edge connection & DNS propagation (prevents browser NXDOMAIN cache)..."
+        for _ in $(seq 1 35); do
+            [[ -s "${APP_DIR}/storage/.cf-metrics-addr" ]] && maddr_q="$(tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-metrics-addr")"
+            if [[ "$cf_ready" == "false" ]] && curl -fsS --max-time 2 "http://${maddr_q}/ready" >/dev/null 2>&1; then
+                cf_ready="true"
+            fi
+            # Query Cloudflare 1.1.1.1 DoH directly (NEVER poisons local OS DNS cache with negative NXDOMAIN!)
+            if [[ "$cf_dns_live" == "false" ]]; then
+                local doh_res=""
+                doh_res="$(curl -fsS --max-time 3 -H 'accept: application/dns-json' "https://1.1.1.1/dns-query?name=${cf_host}&type=A" 2>/dev/null \
+                    || curl -fsS --max-time 3 "https://dns.google/resolve?name=${cf_host}&type=A" 2>/dev/null || true)"
+                if printf '%s' "$doh_res" | grep -Eq '"Status"[[:space:]]*:[[:space:]]*0' && printf '%s' "$doh_res" | grep -q '"Answer"'; then
+                    cf_dns_live="true"
+                fi
+            fi
+            [[ "$cf_ready" == "true" && "$cf_dns_live" == "true" ]] && break
+            sleep 1
+        done
+    fi
 
     printf "\n%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  %sCloudflare Quick Tunnel Running 24/7 (Self-Healing)%s         %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_WHITE}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
     printf "%s╠══════════════════════════════════════════════════════════════╣%s\n" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  PM2 App      : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$CF_PM2_APP_NAME" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  Target       : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$target_url" "${C_GREEN}" "${C_RESET}"
-    if [[ -n "$cf_url" ]]; then
-        printf "%s║%s  Public URL   : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$cf_url" "${C_GREEN}" "${C_RESET}"
-    else
-        printf "%s║%s  Public URL   : Check -> bash install.sh cloudflare status   %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
-    fi
+    printf "%s║%s  Edge /ready  : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$( [[ "$cf_ready" == "true" ]] && echo "CONNECTED (HTTP 200)" || echo "Handshaking (watchdog active)" )" "${C_GREEN}" "${C_RESET}"
+    printf "%s║%s  DNS (1.1.1.1): %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "$( [[ "$cf_dns_live" == "true" ]] && echo "PROPAGATED & LIVE!" || echo "Still propagating (wait ~20-30s)" )" "${C_GREEN}" "${C_RESET}"
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n" "${C_GREEN}" "${C_RESET}"
-    log "Note: If Cloudflare drops a free Quick Tunnel, astro-watchdog auto-restarts it & updates the URL in storage/.cf-tunnel-quick-url (for a FIXED URL that never changes, use Option [2] or [5])."
+    if [[ -n "$cf_url" ]]; then
+        printf "\n  %sPublic URL (copy & open):%s  %s%s%s\n\n" "${C_BOLD}${C_WHITE}" "${C_RESET}" "${C_GREEN}" "$cf_url" "${C_RESET}"
+        if [[ "$cf_dns_live" != "true" ]]; then
+            warn "Wait 20-30 seconds BEFORE opening the URL so your browser doesn't cache NXDOMAIN (negative DNS cache lasts up to 30 min on trycloudflare.com)!"
+        fi
+        log "Tip: If browser says 'DNS address could not be found', run 'ipconfig /flushdns' on Windows or turn ON Secure DNS (Cloudflare 1.1.1.1) in Edge/Chrome — some ISPs block/delay *.trycloudflare.com."
+    else
+        warn "Public URL not captured yet. Check -> bash install.sh cloudflare status"
+    fi
+    log "Note: For a FIXED custom URL that never has random DNS lag or rotation, use Option [5] (Browser Authorize) or [2] (Zero Trust Token)."
 }
 
 parse_cloudflare_token() {

@@ -420,7 +420,13 @@ ensure_panel() {
     fi
 
     # Probe 2: External public URL check (catches Error 1033 = HTTP 530 & Error 502 directly!)
-    if [[ -n "${PUBLIC_DOMAIN}" ]]; then
+    # Give free Quick Tunnels 60s warmup + 3 strikes so TryCloudflare DNS propagation (3-33s) doesn't trigger premature URL rotation
+    local pub_warmup=30 pub_strikes_max=2
+    if [[ "${TUNNEL_MODE}" == "quick" ]]; then
+        pub_warmup=60
+        pub_strikes_max=3
+    fi
+    if [[ -n "${PUBLIC_DOMAIN}" && "${cf_up}" -ge "${pub_warmup}" ]]; then
         PUBLIC_HTTP_CODE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${PUBLIC_DOMAIN}/healthz" 2>/dev/null || echo 000)"
         if [[ "${PUBLIC_HTTP_CODE}" == "200" ]]; then
             rm -f "${STATE_DIR}/tunnel_pub_fails" "${STATE_DIR}/tunnel_restart_streak"
@@ -431,8 +437,8 @@ ensure_panel() {
             pf=$((pf + 1))
             echo "${pf}" > "${STATE_DIR}/tunnel_pub_fails"
             TUNNEL_OK="false"
-            log_msg "WARN: Public https://${PUBLIC_DOMAIN}/healthz returned HTTP ${PUBLIC_HTTP_CODE} (strike=${pf}/2, readyConns=${TUNNEL_READY_CONNS})"
-            if [[ "${pf}" -ge 2 ]]; then
+            log_msg "WARN: Public https://${PUBLIC_DOMAIN}/healthz returned HTTP ${PUBLIC_HTTP_CODE} (strike=${pf}/${pub_strikes_max}, readyConns=${TUNNEL_READY_CONNS})"
+            if [[ "${pf}" -ge "${pub_strikes_max}" ]]; then
                 rm -f "${STATE_DIR}/tunnel_pub_fails"
                 if [[ "${PUBLIC_HTTP_CODE}" == "530" && "${TUNNEL_READY_CONNS}" -ge 1 ]]; then
                     # Tunnel IS connected locally, yet Cloudflare reports 1033 (530) -> stale DNS CNAME!

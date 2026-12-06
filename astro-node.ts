@@ -63,7 +63,7 @@ if (fs.existsSync(NODE_ENV_FILE)) {
 }
 dotenv.config();
 
-const AGENT_VERSION = '4.3.5-astro-node';
+const AGENT_VERSION = '4.3.6-astro-node';
 const PANEL_URL = (process.env.PANEL_URL || '').replace(/\/+$/, '');
 const NODE_TOKEN_ID = process.env.NODE_TOKEN_ID || '';
 const NODE_TOKEN = process.env.NODE_TOKEN || '';

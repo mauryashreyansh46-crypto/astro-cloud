@@ -383,7 +383,14 @@ while [[ "${STOP_REQUESTED}" == "false" ]]; do
         fi
 
         # 2) Public HTTPS keep-alive probe every 40 seconds (keeps NAT/edge TCP warm + detects Error 1033 = HTTP 530!)
-        if [[ $((TICK % 4)) -eq 0 ]]; then
+        #    Give quick mode a 60s warmup & 3 strikes so TryCloudflare DNS propagation (3-33s) never causes negative DNS caching or premature URL rotation!
+        PUB_WARMUP=35
+        PUB_LIMIT=2
+        if [[ "${MODE}" == "quick" ]]; then
+            PUB_WARMUP=60
+            PUB_LIMIT=3
+        fi
+        if [[ "${UP}" -ge "${PUB_WARMUP}" && $((TICK % 4)) -eq 0 ]]; then
             PUB_DOM="$(resolve_public_domain "${MODE}")"
             if [[ -n "${PUB_DOM}" ]]; then
                 PUB_CODE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${PUB_DOM}/healthz" 2>/dev/null || echo 000)"
@@ -394,8 +401,8 @@ while [[ "${STOP_REQUESTED}" == "false" ]]; do
                     BACKOFF_SEC=2
                 elif [[ "${PUB_CODE}" == "530" || "${PUB_CODE}" == "502" || "${PUB_CODE}" == "504" ]]; then
                     PUB_STRIKES=$((PUB_STRIKES + 1))
-                    log "WARN: Public keep-alive https://${PUB_DOM}/healthz -> HTTP ${PUB_CODE} (strike ${PUB_STRIKES}/2, readyConns=${READY_CONNS})"
-                    if [[ "${PUB_STRIKES}" -ge 2 ]]; then
+                    log "WARN: Public keep-alive https://${PUB_DOM}/healthz -> HTTP ${PUB_CODE} (strike ${PUB_STRIKES}/${PUB_LIMIT}, readyConns=${READY_CONNS})"
+                    if [[ "${PUB_STRIKES}" -ge "${PUB_LIMIT}" ]]; then
                         if [[ "${MODE}" == "config" && "${PUB_CODE}" == "530" && "${READY_CONNS}" -ge 1 ]]; then
                             maybe_repair_dns "${ACTIVE_CFG}" "${PUB_DOM}"
                         fi
