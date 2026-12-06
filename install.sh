@@ -10,7 +10,7 @@ GITHUB_REPO_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud"
 GITHUB_GIT_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud.git"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/mauryashreyansh46-crypto/astro-cloud"
 
-PANEL_VERSION="4.0.0-astro"
+PANEL_VERSION="4.3.5-astro"
 PINNED_NODE_VERSION="22.20.0"
 PM2_APP_NAME="ptero-js"
 CF_PM2_APP_NAME="ptero-js-cloudflared"
@@ -44,6 +44,7 @@ else
 fi
 
 log()  { printf "%s[astro-cloud]%s %s\n" "${C_CYAN}" "${C_RESET}" "$*"; }
+info() { log "$@"; }
 ok()   { printf "%s[  OK  ]%s %s\n" "${C_GREEN}" "${C_RESET}" "$*"; }
 warn() { printf "%s[ WARN ]%s %s\n" "${C_YELLOW}" "${C_RESET}" "$*" >&2; }
 err()  { printf "%s[ERROR ]%s %s\n" "${C_RED}" "${C_RESET}" "$*" >&2; }
@@ -51,7 +52,7 @@ step() { printf "\n%s==> %s%s\n" "${C_BLUE}" "$*" "${C_RESET}"; }
 
 pause_prompt() {
     if [[ -t 0 ]]; then
-        printf "\n%sPress Enter to return to the ptero-js main menu...%s" "${C_DIM}" "${C_RESET}"
+        printf "\n%sPress Enter to return to the Astro Cloud main menu...%s" "${C_DIM}" "${C_RESET}"
         read -r _
     fi
 }
@@ -462,8 +463,10 @@ set_env_var() {
     local file="$1"
     local key="$2"
     local val="$3"
+    local escaped_val
+    escaped_val="$(printf '%s' "$val" | sed -e 's/[\\&|]/\\&/g')"
     if grep -qE "^${key}=" "$file"; then
-        sed -i "s|^${key}=.*|${key}=${val}|" "$file"
+        sed -i "s|^${key}=.*|${key}=${escaped_val}|" "$file"
     else
         printf '%s=%s\n' "$key" "$val" >> "$file"
     fi
@@ -501,12 +504,10 @@ install_npm_deps() {
     export_runtime_path
     cd "$APP_DIR"
     log "Installing Node.js dependencies..."
-    export UV_THREADPOOL_SIZE=1
-    export NODE_OPTIONS="--max-old-space-size=512"
-    if ! npm install --omit=dev --no-audit --no-fund --maxsockets=3; then
+    if ! UV_THREADPOOL_SIZE=1 NODE_OPTIONS="--max-old-space-size=512" npm install --omit=dev --no-audit --no-fund --maxsockets=3; then
         warn "npm install hit an error; retrying with single-socket mode..."
         npm cache clean --force >/dev/null 2>&1 || true
-        npm install --omit=dev --no-audit --no-fund --maxsockets=1
+        UV_THREADPOOL_SIZE=1 NODE_OPTIONS="--max-old-space-size=512" npm install --omit=dev --no-audit --no-fund --maxsockets=1
     fi
     if [[ ! -x "${APP_DIR}/node_modules/.bin/tsx" ]]; then
         err "tsx binary missing after npm install. Check available RAM/disk."
@@ -541,14 +542,16 @@ start_panel_pm2() {
     allow_privileged_port_if_needed "$port"
 
     "$pm2_bin" delete "$PM2_APP_NAME" >/dev/null 2>&1 || true
-    "$pm2_bin" start "$tsx_bin" \
-        --interpreter "$node_bin" \
-        --name "$PM2_APP_NAME" \
-        --cwd "$APP_DIR" \
-        --exp-backoff-restart-delay 2000 \
-        --max-restarts 1000000 \
-        --min-uptime 5000 \
-        -- server.ts
+    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+        "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "$PM2_APP_NAME" --update-env
+    else
+        "$pm2_bin" start "$tsx_bin" \
+            --interpreter "$node_bin" \
+            --name "$PM2_APP_NAME" \
+            --cwd "$APP_DIR" \
+            --exp-backoff-restart-delay 2000 \
+            -- server.ts
+    fi
     "$pm2_bin" save --force >/dev/null 2>&1 || true
 
     if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
@@ -719,7 +722,7 @@ action_install() {
     local ip_addr
     ip_addr="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
     printf "\n%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_GREEN}" "${C_RESET}"
-    printf "%s║%s  %sptero-js Installation Complete!%s                              %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_WHITE}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
+    printf "%s║%s  %sAstro Cloud Installation Complete!%s                           %s║%s\n" "${C_GREEN}" "${C_RESET}" "${C_WHITE}" "${C_RESET}" "${C_GREEN}" "${C_RESET}"
     printf "%s╠══════════════════════════════════════════════════════════════╣%s\n" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  Panel URL    : http://%-37s %s║%s\n" "${C_GREEN}" "${C_RESET}" "${ip_addr}:${panel_port}" "${C_GREEN}" "${C_RESET}"
     printf "%s║%s  Admin Login  : %-44s %s║%s\n" "${C_GREEN}" "${C_RESET}" "${INPUT_ADMIN_USERNAME} / ${INPUT_ADMIN_EMAIL}" "${C_GREEN}" "${C_RESET}"
@@ -798,6 +801,7 @@ action_update() {
         "$tsx_bin" scripts/cli.ts db-backup "$dest" || warn "Database CLI backup skipped; copying raw sqlite files."
     fi
     [[ -f "${APP_DIR}/.env" ]] && cp -a "${APP_DIR}/.env" "${dest}/.env.bak"
+    [[ -f "${APP_DIR}/.env.node" ]] && cp -a "${APP_DIR}/.env.node" "${dest}/.env.node.bak"
     [[ -f "${APP_DIR}/.astro-node.env" ]] && cp -a "${APP_DIR}/.astro-node.env" "${dest}/.astro-node.env.bak"
     [[ -f "${APP_DIR}/storage/.panel-secrets.json" ]] && cp -a "${APP_DIR}/storage/.panel-secrets.json" "${dest}/panel-secrets.json.bak"
     [[ -f "${APP_DIR}/storage/database.sqlite" ]] && cp -a "${APP_DIR}/storage/database.sqlite"* "${dest}/" 2>/dev/null || true
@@ -820,13 +824,15 @@ action_update() {
         curl -fsSL "${GITHUB_REPO_URL}/archive/refs/heads/${branch}.tar.gz" -o "$tmp_tgz"
         mkdir -p "$tmp_dir"
         tar -xzf "$tmp_tgz" -C "$tmp_dir" --strip-components=1
-        # Remove obsolete legacy UI folders safely before copying v4.0 code
+        # Remove obsolete legacy UI folders safely before copying v4 code
         rm -rf "${APP_DIR}/frontend/public/assets" "${APP_DIR}/frontend/original-pterodactyl-ui" "${APP_DIR}/frontend/public/astro"/*.map
-        tar -cf - --exclude=.env --exclude=.astro-node.env --exclude=storage --exclude=volumes --exclude=runtime --exclude=node_modules -C "$tmp_dir" . | tar -xf - -C "$APP_DIR"
+        tar -cf - --exclude=.env --exclude=.env.node --exclude=.astro-node.env --exclude=.astro-backup.env --exclude=storage --exclude=volumes --exclude=runtime --exclude=node_modules -C "$tmp_dir" . | tar -xf - -C "$APP_DIR"
         rm -rf "$tmp_tgz" "$tmp_dir"
     fi
 
-    # CRITICAL: Restore storage/.panel-secrets.json if git removed it when dropping it from Git tracking!
+    chmod +x "${APP_DIR}/install.sh" "${APP_DIR}/update.sh" "${APP_DIR}/uninstall.sh" "${APP_DIR}/scripts/"*.sh 2>/dev/null || true
+
+    # CRITICAL: Restore storage/.panel-secrets.json & env files if git removed them!
     mkdir -p "${APP_DIR}/storage"
     if [[ ! -f "${APP_DIR}/storage/.panel-secrets.json" && -f "${dest}/panel-secrets.json.bak" ]]; then
         cp -a "${dest}/panel-secrets.json.bak" "${APP_DIR}/storage/.panel-secrets.json"
@@ -837,27 +843,47 @@ action_update() {
         cp -a "${dest}/.env.bak" "${APP_DIR}/.env"
         chmod 600 "${APP_DIR}/.env"
     fi
-    ok "Old panel code replaced cleanly with v4.0. All user servers, DB, ports & domains preserved."
+    if [[ ! -f "${APP_DIR}/.env.node" && -f "${dest}/.env.node.bak" ]]; then
+        cp -a "${dest}/.env.node.bak" "${APP_DIR}/.env.node"
+        chmod 600 "${APP_DIR}/.env.node"
+    fi
+    ok "Old panel code replaced cleanly. All user servers, DB, ports & domains preserved."
 
     step "[3/6] Auto-Checking VPS Requirements (Node.js >=22, Java 21, PM2)"
     ensure_node_runtime
     ensure_java_runtime
     ensure_pm2
 
-    step "[4/6] Installing Dependencies & Building v4.0 Obsidian Craft UI"
+    step "[4/6] Installing Dependencies & Verifying Obsidian Craft UI Bundle"
     install_npm_deps
-    npm run build:ui || warn "UI rebuild skipped (using bundled production assets)."
+    if [[ -x "${APP_DIR}/node_modules/.bin/esbuild" ]]; then
+        npm run build:ui || warn "UI rebuild skipped (using prebuilt production bundle)."
+    elif [[ -s "${APP_DIR}/frontend/public/astro/astro-cloud.js" ]]; then
+        ok "Using prebuilt production UI bundle (frontend/public/astro/astro-cloud.js)."
+    else
+        warn "Prebuilt UI bundle missing; installing esbuild temporarily to rebuild..."
+        npx --yes esbuild frontend/astro-ui/index.tsx --bundle --outfile=frontend/public/astro/astro-cloud.js --minify --target=es2020 --define:process.env.NODE_ENV='"production"' || true
+    fi
 
-    step "[5/6] Running Database Migrations (v3 -> v4) & Repairing Minekube Configs"
+    step "[5/6] Running Database Migrations & Verifying Configs"
     tsx_bin="$(find_tsx_bin)"
     "$tsx_bin" scripts/cli.ts migrate
-    "$tsx_bin" scripts/cli.ts repair-minekube || true
 
     step "[6/6] Restarting PM2 & Verifying Health"
+    pm2_bin="$(find_pm2_bin 2>/dev/null || true)"
     local port
     port="$(get_env_port)"
     start_panel_pm2 "$port"
-    # Also restart astro-node agent if running on this VPS (preserving .astro-node.env)
+    # Upgrade Cloudflare tunnel PM2 entry cleanly if active (adopts updated cf-tunnel-runner.sh + ecosystem.config.cjs)
+    if [[ -n "$pm2_bin" ]] && "$pm2_bin" describe "$CF_PM2_APP_NAME" >/dev/null 2>&1 && [[ ! -f "${APP_DIR}/storage/.cf-tunnel-disabled" ]]; then
+        if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+            "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
+            "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "$CF_PM2_APP_NAME" --update-env >/dev/null 2>&1 || true
+            "$pm2_bin" save --force >/dev/null 2>&1 || true
+            ok "Refreshed '${CF_PM2_APP_NAME}' via ecosystem.config.cjs (24/7 watchdog active)."
+        fi
+    fi
+    # Also restart astro-node agent if running on this VPS (preserving .env.node / .astro-node.env)
     if [[ -n "$pm2_bin" ]] && "$pm2_bin" describe "astro-node" >/dev/null 2>&1; then
         "$pm2_bin" restart "astro-node" --update-env >/dev/null 2>&1 || true
         ok "Restarted astro-node agent under PM2."
@@ -913,16 +939,34 @@ action_uninstall() {
         fi
     fi
 
-    step "Stopping and Removing PM2 Process..."
+    step "Stopping and Removing PM2 Processes & Autostart Hooks..."
+    export_runtime_path
     local pm2_bin=""
     pm2_bin="$(find_pm2_bin 2>/dev/null || true)"
     if [[ -n "$pm2_bin" ]]; then
-        "$pm2_bin" stop "$PM2_APP_NAME" >/dev/null 2>&1 || true
-        "$pm2_bin" delete "$PM2_APP_NAME" >/dev/null 2>&1 || true
-        "$pm2_bin" stop "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
-        "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
+        for app in "$PM2_APP_NAME" "$CF_PM2_APP_NAME" "astro-watchdog" "astro-node"; do
+            "$pm2_bin" stop "$app" >/dev/null 2>&1 || true
+            "$pm2_bin" delete "$app" >/dev/null 2>&1 || true
+        done
         "$pm2_bin" save --force >/dev/null 2>&1 || "$pm2_bin" save >/dev/null 2>&1 || true
-        ok "Removed PM2 process '${PM2_APP_NAME}'."
+        ok "Removed PM2 processes (${PM2_APP_NAME}, ${CF_PM2_APP_NAME}, astro-watchdog, astro-node)."
+    fi
+
+    # Remove crontab, /etc/rc.local, and /etc/profile.d watchdog hooks cleanly
+    if command -v crontab >/dev/null 2>&1; then
+        local cleaned_cron
+        cleaned_cron="$(crontab -l 2>/dev/null | grep -v '# astro-cloud-autostart' || true)"
+        if [[ -n "$cleaned_cron" ]]; then
+            printf '%s\n' "$cleaned_cron" | crontab - 2>/dev/null || true
+        else
+            crontab -r 2>/dev/null || true
+        fi
+    fi
+    if [[ -f /etc/rc.local ]] && grep -q '# astro-cloud-autostart' /etc/rc.local 2>/dev/null; then
+        run_priv sed -i '/# astro-cloud-autostart/d' /etc/rc.local 2>/dev/null || true
+    fi
+    if [[ -f /etc/profile.d/astro-cloud-autostart.sh ]]; then
+        run_priv rm -f /etc/profile.d/astro-cloud-autostart.sh 2>/dev/null || true
     fi
 
     if is_systemd_active && [[ -f "/etc/systemd/system/${LEGACY_SERVICE_NAME}.service" ]]; then
@@ -996,22 +1040,25 @@ start_cloudflare_pm2_quick() {
           "${APP_DIR}/storage/.cf-quick-capture.log" 2>/dev/null || true
 
     mkdir -p "${APP_DIR}/storage"
+    rm -f "${APP_DIR}/storage/.cf-tunnel-disabled" 2>/dev/null || true
     printf 'quick' > "${APP_DIR}/storage/.cf-tunnel-mode"
     printf '%s' "$target_url" > "${APP_DIR}/storage/.cf-tunnel-target"
     printf 'http2' > "${APP_DIR}/storage/.cf-tunnel-protocol"
     chmod +x "${APP_DIR}/scripts/cf-tunnel-runner.sh" 2>/dev/null || true
 
-    "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
-        --interpreter bash \
-        --name "$CF_PM2_APP_NAME" \
-        --exp-backoff-restart-delay 3000 \
-        --max-restarts 1000000 \
-        --min-uptime 10000
+    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+        "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "$CF_PM2_APP_NAME" --update-env
+    else
+        "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
+            --interpreter bash \
+            --name "$CF_PM2_APP_NAME" \
+            --exp-backoff-restart-delay 3000
+    fi
     "$pm2_bin" save --force >/dev/null 2>&1 || true
 
     if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
         chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
-        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel >/dev/null 2>&1 || true
+        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel || true
     elif is_systemd_active; then
         "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
         "$pm2_bin" save --force >/dev/null 2>&1 || true
@@ -1176,6 +1223,7 @@ start_cloudflare_pm2_token() {
     fi
 
     mkdir -p "${APP_DIR}/storage"
+    rm -f "${APP_DIR}/storage/.cf-tunnel-disabled" 2>/dev/null || true
     umask 077
     printf '%s' "$parsed_token" > "$cf_token_file"
     chmod 600 "$cf_token_file"
@@ -1189,17 +1237,19 @@ start_cloudflare_pm2_token() {
     umask 022
     chmod +x "${APP_DIR}/scripts/cf-tunnel-runner.sh" 2>/dev/null || true
 
-    "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
-        --interpreter bash \
-        --name "$CF_PM2_APP_NAME" \
-        --exp-backoff-restart-delay 3000 \
-        --max-restarts 1000000 \
-        --min-uptime 10000
+    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+        "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "$CF_PM2_APP_NAME" --update-env
+    else
+        "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
+            --interpreter bash \
+            --name "$CF_PM2_APP_NAME" \
+            --exp-backoff-restart-delay 3000
+    fi
     "$pm2_bin" save --force >/dev/null 2>&1 || true
 
     if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
         chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
-        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel >/dev/null 2>&1 || true
+        bash "${APP_DIR}/scripts/setup-autostart.sh" --panel || true
     elif is_systemd_active; then
         "$pm2_bin" startup systemd -u "$(whoami)" --hp "$HOME" >/dev/null 2>&1 || true
         "$pm2_bin" save --force >/dev/null 2>&1 || true
@@ -1256,9 +1306,11 @@ action_cloudflare_pm2() {
             stop)
                 "$pm2_bin" stop "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
                 "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
+                mkdir -p "${APP_DIR}/storage"
+                touch "${APP_DIR}/storage/.cf-tunnel-disabled"
                 rm -f "${APP_DIR}/storage/.cf-tunnel-mode" "${APP_DIR}/storage/.cf-tunnel-target" "${APP_DIR}/storage/.cf-tunnel-quick-url" 2>/dev/null || true
                 "$pm2_bin" save --force >/dev/null 2>&1 || true
-                ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}'."
+                ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}' (auto-revive paused until restarted)."
                 return 0
                 ;;
             status)
@@ -1293,17 +1345,26 @@ action_cloudflare_pm2() {
         2) start_cloudflare_pm2_token "$panel_port" ;;
         3)
             "$pm2_bin" status "$CF_PM2_APP_NAME" || true
-            local live_url
+            local live_url saved_mode saved_dom ma3
+            saved_mode="$( [[ -s "${APP_DIR}/storage/.cf-tunnel-mode" ]] && tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-tunnel-mode" || echo 'none' )"
+            saved_dom="$( [[ -s "${APP_DIR}/storage/.cf-tunnel-domain" ]] && tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-tunnel-domain" || true )"
+            echo "Mode        : ${saved_mode}"
+            [[ -n "$saved_dom" ]] && ok "Custom Domain: https://${saved_dom}"
             live_url="$(extract_trycloudflare_url)"
             [[ -n "$live_url" ]] && ok "Active TryCloudflare URL: ${live_url}"
+            ma3="127.0.0.1:20241"
+            [[ -s "${APP_DIR}/storage/.cf-metrics-addr" ]] && ma3="$(tr -d '\r\n[:space:]' < "${APP_DIR}/storage/.cf-metrics-addr")"
+            echo "Readiness (${ma3}/ready): $(curl -sS --max-time 2 "http://${ma3}/ready" 2>/dev/null || echo 'unreachable')"
             "$pm2_bin" logs "$CF_PM2_APP_NAME" --lines 20 --nostream || true
             ;;
         4)
             "$pm2_bin" stop "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
             "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
+            mkdir -p "${APP_DIR}/storage"
+            touch "${APP_DIR}/storage/.cf-tunnel-disabled"
             rm -f "${APP_DIR}/storage/.cf-tunnel-mode" "${APP_DIR}/storage/.cf-tunnel-target" "${APP_DIR}/storage/.cf-tunnel-quick-url" 2>/dev/null || true
             "$pm2_bin" save --force >/dev/null 2>&1 || true
-            ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}'."
+            ok "Stopped and removed Cloudflare PM2 tunnel '${CF_PM2_APP_NAME}' (auto-revive paused until restarted)."
             ;;
         5)
             local custom_dom cf_bin host_slug tunnel_name tunnel_id cred_file cfg_file create_out
@@ -1379,6 +1440,7 @@ EOF
 
             # Persist pointers so cf-tunnel-runner.sh + 24/7 astro-watchdog monitor & heal this exact domain!
             mkdir -p "${APP_DIR}/storage"
+            rm -f "${APP_DIR}/storage/.cf-tunnel-disabled" 2>/dev/null || true
             printf 'config' > "${APP_DIR}/storage/.cf-tunnel-mode"
             printf '%s' "$cfg_file" > "${APP_DIR}/storage/.cf-tunnel-config"
             printf '%s' "$custom_dom" > "${APP_DIR}/storage/.cf-tunnel-domain"
@@ -1390,12 +1452,14 @@ EOF
 
             "$pm2_bin" delete "$CF_PM2_APP_NAME" >/dev/null 2>&1 || true
             rm -f "${PM2_HOME:-${HOME}/.pm2}/logs/${CF_PM2_APP_NAME}-"*.log 2>/dev/null || true
-            "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
-                --interpreter bash \
-                --name "$CF_PM2_APP_NAME" \
-                --exp-backoff-restart-delay 3000 \
-                --max-restarts 1000000 \
-                --min-uptime 10000
+            if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+                "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "$CF_PM2_APP_NAME" --update-env
+            else
+                "$pm2_bin" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
+                    --interpreter bash \
+                    --name "$CF_PM2_APP_NAME" \
+                    --exp-backoff-restart-delay 3000
+            fi
             "$pm2_bin" save --force >/dev/null 2>&1 || true
 
             step "Enabling 24/7 self-healing watchdog (auto-fixes Error 1033, crashes & reboots)..."
@@ -1454,7 +1518,7 @@ clear_screen_safe() {
 print_section_header() {
     local title="$1"
     printf "%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_CYAN}" "${C_RESET}"
-    printf "%s║%s  %-60s%s║%s\n" "${C_CYAN}" "${C_RESET}" "${C_BOLD}${C_WHITE}${title}${C_RESET}" "${C_CYAN}" "${C_RESET}"
+    print_ansi_box_line "  ${C_BOLD}${C_WHITE}${title}${C_RESET}"
     printf "%s╚══════════════════════════════════════════════════════════════╝%s\n\n" "${C_CYAN}" "${C_RESET}"
 }
 
@@ -1508,7 +1572,7 @@ render_main_menu() {
     fi
 
     printf "%s╔══════════════════════════════════════════════════════════════╗%s\n" "${C_CYAN}" "${C_RESET}"
-    print_ansi_box_line "    ${C_WHITE}ASTRO CLOUD${C_RESET}  ${C_DIM}•  Multi-Node Panel v4.0.0-astro${C_RESET}"
+    print_ansi_box_line "    ${C_WHITE}ASTRO CLOUD${C_RESET}  ${C_DIM}•  Multi-Node Panel v${PANEL_VERSION}${C_RESET}"
     print_ansi_box_line "    ${C_DIM}Zero Docker / Zero systemd • White-Label Ready${C_RESET}"
     printf "%s╠══════════════════════════════════════════════════════════════╣%s\n" "${C_CYAN}" "${C_RESET}"
     print_ansi_box_line "  ${C_BOLD}Panel :${C_RESET} ${panel_badge}"
@@ -1571,9 +1635,10 @@ action_node_connect() {
         read -r -p "${C_YELLOW}Existing Token Secret: ${C_RESET}" token_secret
     fi
 
-    local tsx_bin pm2_bin
+    local tsx_bin pm2_bin node_bin
     tsx_bin="$(find_tsx_bin)"
     pm2_bin="$(find_pm2_bin)"
+    node_bin="$(find_node_bin)"
 
     "$pm2_bin" delete "astro-node" >/dev/null 2>&1 || true
     # Free port if an old manual nohup astro-node is still listening (prevents EADDRINUSE)
@@ -1582,20 +1647,34 @@ action_node_connect() {
     fi
     sleep 1
 
-    # Save persistent node env file (chmod 600) so `pm2 restart astro-node` keeps tokens
-    local node_env_file="${APP_DIR}/.astro-node.env"
+    # Save persistent .env.node (chmod 600) so `pm2 restart`, watchdog & reboots ALWAYS keep tokens
+    local node_env_file="${APP_DIR}/.env.node"
     umask 077
     {
         printf "PANEL_URL=%s\n" "$panel_url"
         printf "NODE_PORT=%s\n" "$node_port"
         printf "NODE_TOKEN_ID=%s\n" "$token_id"
         printf "NODE_TOKEN=%s\n" "$token_secret"
+        printf "NODE_SELF_HEAL_SERVERS=true\n"
     } > "$node_env_file"
     chmod 600 "$node_env_file"
+    umask 022
 
-    PANEL_URL="$panel_url" NODE_PORT="$node_port" NODE_TOKEN_ID="$token_id" NODE_TOKEN="$token_secret" \
-        "$pm2_bin" start "$tsx_bin" --name "astro-node" --cwd "${APP_DIR}" --update-env -- "${APP_DIR}/astro-node.ts"
-    "$pm2_bin" save >/dev/null 2>&1 || true
+    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+        PANEL_URL="$panel_url" NODE_PORT="$node_port" NODE_TOKEN_ID="$token_id" NODE_TOKEN="$token_secret" \
+            "$pm2_bin" start "${APP_DIR}/ecosystem.config.cjs" --only "astro-node" --update-env
+    else
+        PANEL_URL="$panel_url" NODE_PORT="$node_port" NODE_TOKEN_ID="$token_id" NODE_TOKEN="$token_secret" \
+            "$pm2_bin" start "$tsx_bin" --interpreter "$node_bin" --name "astro-node" --cwd "${APP_DIR}" --update-env -- "${APP_DIR}/astro-node.ts"
+    fi
+    "$pm2_bin" save --force >/dev/null 2>&1 || "$pm2_bin" save >/dev/null 2>&1 || true
+
+    if [[ -f "${APP_DIR}/scripts/setup-autostart.sh" ]]; then
+        chmod +x "${APP_DIR}/scripts/setup-autostart.sh" 2>/dev/null || true
+        local wd_flag="--node"
+        "$pm2_bin" describe "$PM2_APP_NAME" >/dev/null 2>&1 && wd_flag="--both"
+        bash "${APP_DIR}/scripts/setup-autostart.sh" "$wd_flag" || true
+    fi
 
     local priv_ip
     priv_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
@@ -1727,15 +1806,25 @@ action_backup_github() {
 
         step "Packaging Panel data (storage/, volumes/, .env without domain)..."
         cd "${APP_DIR}" || return 1
-        local env_backup="/tmp/${safe_tag}.env"
+        umask 077
+        local env_stage="/tmp/${safe_tag}-env"
+        mkdir -p "$env_stage"
+        local tar_args=()
+        [[ -d storage ]] && tar_args+=(storage)
+        [[ -d volumes ]] && tar_args+=(volumes)
         if [[ -f "${APP_DIR}/.env" ]]; then
-            grep -vE '^(APP_URL|CF_DOMAIN)=' "${APP_DIR}/.env" > "$env_backup" || true
+            grep -vE '^(APP_URL|CF_DOMAIN)=' "${APP_DIR}/.env" > "${env_stage}/.env" || true
+            chmod 600 "${env_stage}/.env"
+            tar_args+=(-C "$env_stage" .env)
         fi
-        tar -czf "$tmp_tar" \
-            $( [[ -d storage ]] && echo "storage" ) \
-            $( [[ -d volumes ]] && echo "volumes" ) \
-            -C /tmp "$(basename "$env_backup")" 2>/dev/null || tar -czf "$tmp_tar" storage volumes 2>/dev/null || true
-        rm -f "$env_backup"
+        tar -czf "$tmp_tar" "${tar_args[@]}" 2>/dev/null || tar -czf "$tmp_tar" storage 2>/dev/null || {
+            rm -rf "$env_stage" "$tmp_tar"
+            umask 022
+            err "Failed to build backup archive."
+            return 1
+        }
+        rm -rf "$env_stage"
+        umask 022
 
         if [[ -n "$enc_pass" ]]; then
             step "Encrypting archive with AES-256-CBC (PBKDF2)..."
@@ -1783,11 +1872,17 @@ action_backup_github() {
             err "Failed to fetch releases from GitHub."
             return 1
         }
-        "$node_bin" -e "
+        local list_out
+        list_out="$("$node_bin" -e "
             const list = JSON.parse(process.argv[1]);
             if (!Array.isArray(list) || !list.length) { console.log('NO_BACKUPS'); process.exit(0); }
             list.forEach((r, i) => console.log(\`  [\${i+1}] \${r.name || r.tag_name} (\${r.tag_name}) — \${(r.created_at||'').slice(0,10)}\`));
-        " "$rels_json"
+        " "$rels_json")"
+        if [[ "$list_out" == "NO_BACKUPS" ]]; then
+            warn "No backups found in '${gh_repo}' yet."
+            return 0
+        fi
+        printf '%s\n' "$list_out"
         local idx=""
         read -r -p "${C_YELLOW}Enter backup number: ${C_RESET}" idx
         if [[ -z "$idx" || ! "$idx" =~ ^[0-9]+$ ]]; then
@@ -1843,6 +1938,8 @@ action_backup_github() {
                 echo "$cur_app_url" >> "${APP_DIR}/.env.tmp"
                 mv "${APP_DIR}/.env.tmp" "${APP_DIR}/.env"
             fi
+            [[ -f "${APP_DIR}/.env" ]] && chmod 600 "${APP_DIR}/.env"
+            [[ -f "${APP_DIR}/storage/.panel-secrets.json" ]] && chmod 600 "${APP_DIR}/storage/.panel-secrets.json"
             rm -f "$dl_tar"
             export_runtime_path
             "$(find_pm2_bin)" restart "$PM2_APP_NAME" >/dev/null 2>&1 || start_panel_pm2 "$(get_env_port)"
@@ -1891,17 +1988,18 @@ action_migrate_old() {
     [[ -f "${real_old}/storage/database.sqlite" ]] && cp -a "${real_old}/storage/database.sqlite"* "${dest}/" 2>/dev/null || true
     ok "Backup saved to ${dest}"
 
-    step "[3/6] Installing v4.0 Code into ${real_app}"
+    step "[3/6] Installing v4 Code into ${real_app}"
     ensure_node_runtime
     ensure_java_runtime
     ensure_pm2
     if [[ ! -f "${real_app}/package.json" ]]; then
-        clone_or_download_repo "$GITHUB_BRANCH"
+        APP_DIR="$real_app" ensure_project_files
     fi
+    chmod +x "${real_app}/install.sh" "${real_app}/update.sh" "${real_app}/uninstall.sh" "${real_app}/scripts/"*.sh 2>/dev/null || true
 
     step "[4/6] Importing ALL Existing Data (Users, Servers, Worlds, Backups, Ports, Domains, Secrets)"
     mkdir -p "${real_app}/storage"
-    for f in .env .astro-node.env .gh-backup.conf; do
+    for f in .env .env.node .astro-node.env .astro-backup.env .gh-backup.conf; do
         if [[ -f "${real_old}/${f}" ]]; then
             cp -a "${real_old}/${f}" "${real_app}/${f}"
             chmod 600 "${real_app}/${f}" 2>/dev/null || true
@@ -1917,14 +2015,15 @@ action_migrate_old() {
     [[ -f "${real_app}/storage/.panel-secrets.json" ]] && chmod 600 "${real_app}/storage/.panel-secrets.json"
     ok "Copied database, server files, worlds, backups, secrets & .env safely."
 
-    step "[5/6] Installing Dependencies, Building UI, Running Migrations & Repairing Minekube"
+    step "[5/6] Installing Dependencies, Verifying UI & Running Migrations"
     cd "$real_app"
     install_npm_deps
-    npm run build:ui || warn "UI rebuild skipped (using bundled production assets)."
+    if [[ -x "${real_app}/node_modules/.bin/esbuild" ]]; then
+        npm run build:ui || warn "UI rebuild skipped (using prebuilt production bundle)."
+    fi
     local tsx_bin
     tsx_bin="$(find_tsx_bin)"
     "$tsx_bin" scripts/cli.ts migrate
-    "$tsx_bin" scripts/cli.ts repair-minekube || true
 
     step "[6/6] Starting v4.0 Panel Under PM2 (Same Port & Cloudflare Domain)"
     local port

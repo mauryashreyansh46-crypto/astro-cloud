@@ -24,7 +24,7 @@ STORAGE_DIR="${APP_DIR}/storage"
 mkdir -p "${STORAGE_DIR}" 2>/dev/null || true
 
 export HOME="${HOME:-/root}"
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.local/bin:${PATH:-}"
+export PATH="${APP_DIR}/runtime/node/bin:${APP_DIR}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.local/bin:${PATH:-}"
 
 # Keep Go runtime memory compact on 512MB-2GB container VPSes to avoid kernel OOM-kills
 export GOGC="${GOGC:-50}"

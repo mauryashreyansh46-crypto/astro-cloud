@@ -33,6 +33,8 @@ chmod +x \
     "${SCRIPT_DIR}/start-all.sh" \
     "${SCRIPT_DIR}/cf-tunnel-runner.sh" 2>/dev/null || true
 
+export PATH="${APP_DIR}/runtime/node/bin:${APP_DIR}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME:-/root}/.npm-global/bin:${HOME:-/root}/.local/bin:${PATH:-}"
+
 PM2_BIN="$(command -v pm2 || true)"
 if [[ -z "${PM2_BIN}" ]]; then
     echo "[setup-autostart] ERROR: pm2 is not installed. Run: npm install -g pm2"
@@ -45,13 +47,27 @@ RUN_HOME="${HOME:-/root}"
 # 0. Start/update continuous 24/7 PM2 `astro-watchdog` daemon (probes every 25s even WITHOUT cron or systemd!)
 echo "[setup-autostart] Starting 24/7 self-healing PM2 supervisor (astro-watchdog, mode=${MODE})..."
 "${PM2_BIN}" delete astro-watchdog >/dev/null 2>&1 || true
-ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${SCRIPT_DIR}/watchdog-daemon.sh" \
-    --interpreter bash \
-    --name astro-watchdog \
-    --exp-backoff-restart-delay 2000 \
-    --max-restarts 1000000 \
-    --min-uptime 5000 \
-    -- "${MODE}" >/dev/null 2>&1 || true
+WATCHDOG_STARTED="false"
+if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+    if ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${APP_DIR}/ecosystem.config.cjs" --only astro-watchdog --update-env >/tmp/astro-wd-start.log 2>&1; then
+        WATCHDOG_STARTED="true"
+    fi
+else
+    if ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${SCRIPT_DIR}/watchdog-daemon.sh" \
+        --interpreter bash \
+        --name astro-watchdog \
+        --exp-backoff-restart-delay 2000 \
+        -- "${MODE}" >/tmp/astro-wd-start.log 2>&1; then
+        WATCHDOG_STARTED="true"
+    fi
+fi
+if [[ "${WATCHDOG_STARTED}" == "true" ]]; then
+    echo "[setup-autostart] ✓ astro-watchdog PM2 daemon is online (checks every 25s)"
+else
+    echo "[setup-autostart] ! astro-watchdog start warning:"
+    tail -n 5 /tmp/astro-wd-start.log 2>/dev/null || true
+fi
+rm -f /tmp/astro-wd-start.log
 
 # Run one immediate check so storage/watchdog-status.json is populated right away
 /usr/bin/env bash "${SCRIPT_DIR}/watchdog.sh" "${MODE}" >/dev/null 2>&1 || true
@@ -83,10 +99,10 @@ else
     echo "[setup-autostart] ! No systemd detected (container/LXC/OpenVZ) — using cron @reboot + watchdog"
 fi
 
-# 2. ALWAYS install duplicate-free @reboot + every-2-minute crash watchdog crontab
+# 2. ALWAYS install duplicate-free @reboot + every-1-minute crash watchdog crontab
 #    On minimal container VPSes without cron pre-installed, auto-install cron when running as root.
 if ! command -v crontab >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    echo "[setup-autostart] Installing cron automatically for @reboot & 2-min watchdog..."
+    echo "[setup-autostart] Installing cron automatically for @reboot & 1-min watchdog..."
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cron >/dev/null 2>&1 || true
@@ -121,7 +137,7 @@ if command -v crontab >/dev/null 2>&1; then
     elif command -v crond >/dev/null 2>&1; then
         pgrep -x crond >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
     fi
-    echo "[setup-autostart] ✓ Cron @reboot + 2-min self-healing watchdog installed (mode=${MODE})"
+    echo "[setup-autostart] ✓ Cron @reboot + 1-min self-healing watchdog installed (mode=${MODE})"
 else
     echo "[setup-autostart] ! crontab not installed (install manually: apt-get update && apt-get install -y cron)"
 fi
@@ -131,7 +147,7 @@ RCLOCAL_OK="false"
 if [[ "${SYSTEMD_OK}" == "false" ]] && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     if [[ -d /etc ]]; then
         RC_TAG="# astro-cloud-autostart"
-        RC_LINE="/usr/bin/env bash \"${APP_DIR}/scripts/watchdog.sh\" ${MODE} >/dev/null 2>&1 & ${RC_TAG}"
+        RC_LINE="/usr/bin/env bash \"${APP_DIR}/scripts/start-all.sh\" --${MODE} >/dev/null 2>&1 & ${RC_TAG}"
         if [[ ! -f /etc/rc.local ]]; then
             printf '#!/bin/sh\n%s\nexit 0\n' "${RC_LINE}" > /etc/rc.local
             chmod +x /etc/rc.local
@@ -144,12 +160,12 @@ if [[ "${SYSTEMD_OK}" == "false" ]] && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
             RCLOCAL_OK="true"
         fi
     fi
-    # Also ensure container entrypoint / first shell login auto-starts watchdog if stopped
+    # Also ensure container entrypoint / first shell login auto-starts panel/node + watchdog if stopped
     PROFILE_HOOK="/etc/profile.d/astro-cloud-autostart.sh"
     cat > "${PROFILE_HOOK}" <<EOF
 # Auto-revive Astro Cloud if container restarted without systemd/cron daemon
-if [ -x "${APP_DIR}/scripts/watchdog.sh" ] && ! pgrep -f "server.ts|astro-node.ts" >/dev/null 2>&1; then
-    (nohup /usr/bin/env bash "${APP_DIR}/scripts/watchdog.sh" ${MODE} >/dev/null 2>&1 &)
+if [ -x "${APP_DIR}/scripts/start-all.sh" ] && ! pgrep -f "server.ts|astro-node.ts" >/dev/null 2>&1; then
+    (nohup /usr/bin/env bash "${APP_DIR}/scripts/start-all.sh" --${MODE} >/dev/null 2>&1 &)
 fi
 EOF
     chmod 644 "${PROFILE_HOOK}" 2>/dev/null || true
@@ -167,7 +183,7 @@ echo ""
 echo "================================================================"
 echo "  Astro Cloud 24/7 Self-Healing Ready (mode=${MODE})"
 echo "  • PM2 dump saved   : ${RUN_HOME}/.pm2/dump.pm2"
-echo "  • astro-watchdog   : running (checks every 25s, auto-fixes 1033!)"
+echo "  • astro-watchdog   : $( [[ "${WATCHDOG_STARTED}" == "true" ]] && echo "running (checks every 25s, auto-fixes 1033!)" || echo "warning — check pm2 logs astro-watchdog" )"
 echo "  • systemd boot     : ${SYSTEMD_OK}"
 echo "  • cron @reboot     : ${CRON_OK} (plus every-1-min backup watchdog)"
 echo "  • rc.local hook    : ${RCLOCAL_OK}"

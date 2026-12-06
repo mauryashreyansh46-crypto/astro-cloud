@@ -1,4 +1,4 @@
-<%- include('partials/header', { title: 'Application API', activeNav: 'api', contentHeader: '<h1>Application API<small>Control access credentials for managing this Panel via the API.</small></h1><ol class="breadcrumb"><li><a href="/admin">Admin</a></li><li class="active">Application API</li></ol>' }) %>
+<%- include('partials/header', { title: 'Application API', activeNav: 'api', contentHeader: '<h1>Application API<small>Control access credentials for managing this Panel via the API.</small></h1><ol class="breadcrumb"><li><a href="/admin-classic">Admin</a></li><li class="active">Application API</li></ol>' }) %>
 
 <% if (newToken) { %>
 <div class="row">
@@ -36,7 +36,7 @@
                             <td><%= k.last_used_at || 'Never' %></td>
                             <td><%= k.created_at %></td>
                             <td>
-                                <form action="/admin/api/delete/<%= k.id %>" method="POST" style="display:inline;">
+                                <form action="/admin-classic/api/delete/<%= k.id %>" method="POST" style="display:inline;">
                                     <button type="submit" class="btn btn-xs btn-danger"><i class="fa fa-trash-o"></i></button>
                                 </form>
                             </td>
@@ -50,7 +50,7 @@
     <div class="col-md-4">
         <div class="box box-success">
             <div class="box-header with-border"><h3 class="box-title">Create New Key</h3></div>
-            <form action="/admin/api/new" method="POST">
+            <form action="/admin-classic/api/new" method="POST">
                 <div class="box-body">
                     <div class="form-group">
                         <label>Description / Memo</label>

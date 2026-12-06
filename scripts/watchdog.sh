@@ -26,7 +26,7 @@ METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:20241}"
 # Ensure Node/NVM/PM2/cloudflared binaries are always on PATH (even inside minimal cron / rc.local!)
 export HOME="${HOME:-/root}"
 export PM2_HOME="${PM2_HOME:-${HOME}/.pm2}"
-EXTRA_PATHS="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:/opt/ptero-js/runtime/node/bin:/opt/node/bin"
+EXTRA_PATHS="${APP_DIR}/runtime/node/bin:${APP_DIR}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:/opt/ptero-js/runtime/node/bin:/opt/node/bin"
 if [[ -d "${HOME}/.nvm/versions/node" ]]; then
     LATEST_NVM="$(ls -1d "${HOME}/.nvm/versions/node/"v* 2>/dev/null | sort -V | tail -n 1 || true)"
     [[ -n "${LATEST_NVM}" ]] && EXTRA_PATHS="${LATEST_NVM}/bin:${EXTRA_PATHS}"
@@ -117,11 +117,13 @@ if [[ "$(pm2_count)" == "0" ]] && [[ -f "${PM2_HOME}/dump.pm2" ]]; then
     refresh_jlist
 fi
 
-# Auto-detect role if not passed explicitly
+# Auto-detect role if not passed explicitly (supports both .env.node and legacy .astro-node.env)
+HAS_NODE_ENV="false"
+[[ -f "${APP_DIR}/.env.node" || -f "${APP_DIR}/.astro-node.env" ]] && HAS_NODE_ENV="true"
 if [[ "${MODE}" == "auto" ]]; then
-    if [[ -f "${APP_DIR}/.env.node" ]] && [[ ! -f "${APP_DIR}/storage/database.sqlite" ]] && [[ "$(pm2_status_of ptero-js)" == "missing" ]]; then
+    if [[ "${HAS_NODE_ENV}" == "true" ]] && [[ ! -f "${APP_DIR}/storage/database.sqlite" ]] && [[ "$(pm2_status_of ptero-js)" == "missing" ]]; then
         MODE="node"
-    elif [[ -f "${APP_DIR}/.env.node" ]] && [[ "$(pm2_status_of ptero-js)" != "missing" ]]; then
+    elif [[ "${HAS_NODE_ENV}" == "true" ]] && [[ "$(pm2_status_of ptero-js)" != "missing" ]]; then
         MODE="both"
     else
         MODE="panel"
@@ -142,6 +144,8 @@ PUBLIC_HTTP_CODE="0"
 NODE_OK="null"
 
 has_tunnel_config() {
+    # Respect intentional manual stop (`install.sh cloudflare stop` / menu 5 -> [4])
+    [[ -f "${APP_DIR}/storage/.cf-tunnel-disabled" ]] && return 1
     [[ -s "${APP_DIR}/storage/.cf-tunnel-token" ]] && return 0
     [[ -s "${APP_DIR}/storage/.cf-tunnel-config" ]] && return 0
     [[ -s "${APP_DIR}/storage/.cf-tunnel-target" ]] && return 0
@@ -210,12 +214,14 @@ detect_tunnel_protocol() {
 start_tunnel_managed() {
     chmod +x "${APP_DIR}/scripts/cf-tunnel-runner.sh" 2>/dev/null || true
     "${PM2_BIN}" delete ptero-js-cloudflared >/dev/null 2>&1 || true
-    "${PM2_BIN}" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
-        --interpreter bash \
-        --name ptero-js-cloudflared \
-        --exp-backoff-restart-delay 3000 \
-        --max-restarts 1000000 \
-        --min-uptime 10000 >> "${LOG_FILE}" 2>&1 || true
+    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+        "${PM2_BIN}" start "${APP_DIR}/ecosystem.config.cjs" --only ptero-js-cloudflared --update-env >> "${LOG_FILE}" 2>&1 || true
+    else
+        "${PM2_BIN}" start "${APP_DIR}/scripts/cf-tunnel-runner.sh" \
+            --interpreter bash \
+            --name ptero-js-cloudflared \
+            --exp-backoff-restart-delay 3000 >> "${LOG_FILE}" 2>&1 || true
+    fi
     "${PM2_BIN}" save --force >/dev/null 2>&1 || true
     inc_total_restarts
     refresh_jlist
@@ -456,14 +462,20 @@ ensure_panel() {
 }
 
 ensure_node() {
+    local node_env=""
+    if [[ -f "${APP_DIR}/.env.node" ]]; then
+        node_env="${APP_DIR}/.env.node"
+    elif [[ -f "${APP_DIR}/.astro-node.env" ]]; then
+        node_env="${APP_DIR}/.astro-node.env"
+    fi
     local nstatus
     nstatus="$(pm2_status_of astro-node)"
     if [[ "${nstatus}" == "missing" ]]; then
         NODE_OK="false"
-        if [[ -f "${APP_DIR}/.env.node" ]]; then
-            log_msg "astro-node missing from PM2 — starting from .env.node"
+        if [[ -n "${node_env}" ]]; then
+            log_msg "astro-node missing from PM2 — starting from $(basename "${node_env}")"
             set_last_action "started missing astro-node"
-            "${PM2_BIN}" start "${APP_DIR}/ecosystem.config.cjs" --only astro-node >> "${LOG_FILE}" 2>&1 || true
+            "${PM2_BIN}" start "${APP_DIR}/ecosystem.config.cjs" --only astro-node --update-env >> "${LOG_FILE}" 2>&1 || true
             "${PM2_BIN}" save --force >/dev/null 2>&1 || true
             inc_total_restarts
         else
@@ -481,9 +493,9 @@ ensure_node() {
     fi
 
     local nport="8080"
-    if [[ -f "${APP_DIR}/.env.node" ]]; then
+    if [[ -n "${node_env}" ]]; then
         local np
-        np="$(grep -E '^NODE_PORT=' "${APP_DIR}/.env.node" | tail -n 1 | cut -d= -f2 | tr -d "\"'[:space:]" || true)"
+        np="$(grep -E '^NODE_PORT=' "${node_env}" | tail -n 1 | cut -d= -f2 | tr -d "\"'[:space:]" || true)"
         [[ -n "${np}" ]] && nport="${np}"
     fi
     local nup

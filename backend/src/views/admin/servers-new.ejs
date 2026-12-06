@@ -1,6 +1,6 @@
-<%- include('partials/header', { title: 'New Server', activeNav: 'servers', contentHeader: '<h1>Create Server<small>Add a new Minecraft server to the panel.</small></h1><ol class="breadcrumb"><li><a href="/admin">Admin</a></li><li><a href="/admin/servers">Servers</a></li><li class="active">Create Server</li></ol>' }) %>
+<%- include('partials/header', { title: 'New Server', activeNav: 'servers', contentHeader: '<h1>Create Server<small>Add a new Minecraft server to the panel.</small></h1><ol class="breadcrumb"><li><a href="/admin-classic">Admin</a></li><li><a href="/admin-classic/servers">Servers</a></li><li class="active">Create Server</li></ol>' }) %>
 
-<form action="/admin/servers/new" method="POST">
+<form action="/admin-classic/servers/new" method="POST">
     <div class="row">
         <div class="col-xs-12">
             <div class="box box-primary">
@@ -55,7 +55,7 @@
                             <% } %>
                         </select>
                         <% if (freeAllocations.length === 0) { %>
-                        <p class="text-danger small">No unassigned allocations available. <a href="/admin/allocations">Add new port allocations</a>.</p>
+                        <p class="text-danger small">No unassigned allocations available. <a href="/admin-classic/allocations">Add new port allocations</a>.</p>
                         <% } %>
                     </div>
                 </div>

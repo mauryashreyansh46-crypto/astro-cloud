@@ -53,14 +53,17 @@ import { safeEqual } from './backend/src/utils/crypto';
 import { isValidServerPort, safeFetchBuffer, sanitizeJarFilename } from './backend/src/utils/networkSafety';
 import { detectHostMemoryLimitMb, protectHostFromChildProcess, tuneLowCpuPaperSpark } from './backend/src/utils/startup';
 
-// Load dedicated .env.node first so PM2 restarts & VPS reboots ALWAYS keep remote node tokens!
+// Load dedicated .env.node first (with legacy .astro-node.env fallback) so PM2 restarts & VPS reboots ALWAYS keep remote node tokens!
 const NODE_ENV_FILE = path.resolve(process.cwd(), '.env.node');
+const LEGACY_NODE_ENV_FILE = path.resolve(process.cwd(), '.astro-node.env');
 if (fs.existsSync(NODE_ENV_FILE)) {
     dotenv.config({ path: NODE_ENV_FILE });
+} else if (fs.existsSync(LEGACY_NODE_ENV_FILE)) {
+    dotenv.config({ path: LEGACY_NODE_ENV_FILE });
 }
 dotenv.config();
 
-const AGENT_VERSION = '4.3.0-astro-node';
+const AGENT_VERSION = '4.3.5-astro-node';
 const PANEL_URL = (process.env.PANEL_URL || '').replace(/\/+$/, '');
 const NODE_TOKEN_ID = process.env.NODE_TOKEN_ID || '';
 const NODE_TOKEN = process.env.NODE_TOKEN || '';
@@ -80,7 +83,7 @@ fs.mkdirSync(LOGS_DIR, { recursive: true });
 
 if (!NODE_TOKEN_ID || !NODE_TOKEN) {
     console.error('[astro-node] ERROR: NODE_TOKEN_ID and NODE_TOKEN env vars are required!');
-    console.error('Example: PANEL_URL="https://panel.example.com" NODE_TOKEN_ID="xxx" NODE_TOKEN="yyy" pm2 start "npx tsx astro-node.ts" --name astro-node');
+    console.error('Example: save credentials in .env.node and run: pm2 start ecosystem.config.cjs --only astro-node --update-env');
     process.exit(1);
 }
 

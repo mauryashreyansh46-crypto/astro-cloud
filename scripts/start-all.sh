@@ -23,7 +23,7 @@ done
 
 export HOME="${HOME:-/root}"
 export PM2_HOME="${PM2_HOME:-${HOME}/.pm2}"
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:/opt/ptero-js/runtime/node/bin:${PATH:-}"
+export PATH="${APP_DIR}/runtime/node/bin:${APP_DIR}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:/opt/ptero-js/runtime/node/bin:${PATH:-}"
 
 cd "${APP_DIR}" || exit 1
 
@@ -39,16 +39,19 @@ fi
 # Bring up all services via watchdog immediately
 /usr/bin/env bash "${SCRIPT_DIR}/watchdog.sh" "${MODE}" || true
 
-# Ensure continuous 24/7 astro-watchdog PM2 daemon is running
+# Ensure continuous 24/7 astro-watchdog PM2 daemon is running (via ecosystem.config.cjs for PM2 v4-v7+ compat)
 PM2_BIN="$(command -v pm2 2>/dev/null || true)"
 if [[ -n "${PM2_BIN}" ]]; then
     if ! "${PM2_BIN}" describe astro-watchdog >/dev/null 2>&1; then
-        ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${SCRIPT_DIR}/watchdog-daemon.sh" \
-            --interpreter bash \
-            --name astro-watchdog \
-            --exp-backoff-restart-delay 2000 \
-            --max-restarts 1000000 \
-            -- "${MODE}" >/dev/null 2>&1 || true
+        if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+            ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${APP_DIR}/ecosystem.config.cjs" --only astro-watchdog --update-env >/dev/null 2>&1 || true
+        else
+            ASTRO_WATCHDOG_MODE="${MODE}" "${PM2_BIN}" start "${SCRIPT_DIR}/watchdog-daemon.sh" \
+                --interpreter bash \
+                --name astro-watchdog \
+                --exp-backoff-restart-delay 2000 \
+                -- "${MODE}" >/dev/null 2>&1 || true
+        fi
         "${PM2_BIN}" save --force >/dev/null 2>&1 || true
     fi
 fi

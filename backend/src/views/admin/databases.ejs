@@ -1,4 +1,4 @@
-<%- include('partials/header', { title: 'Databases', activeNav: 'databases', contentHeader: '<h1>Database Hosts<small>Database hosts that servers can have databases created on.</small></h1><ol class="breadcrumb"><li><a href="/admin">Admin</a></li><li class="active">Databases</li></ol>' }) %>
+<%- include('partials/header', { title: 'Databases', activeNav: 'databases', contentHeader: '<h1>Database Hosts<small>Database hosts that servers can have databases created on.</small></h1><ol class="breadcrumb"><li><a href="/admin-classic">Admin</a></li><li class="active">Databases</li></ol>' }) %>
 
 <div class="row">
     <div class="col-md-8">
@@ -26,7 +26,7 @@
                             <td><code><%= h.username %></code></td>
                             <td><%= h.db_count %></td>
                             <td>
-                                <form action="/admin/databases/delete/<%= h.id %>" method="POST" style="display:inline;">
+                                <form action="/admin-classic/databases/delete/<%= h.id %>" method="POST" style="display:inline;">
                                     <button type="submit" class="btn btn-xs btn-danger"><i class="fa fa-trash-o"></i></button>
                                 </form>
                             </td>
@@ -40,7 +40,7 @@
     <div class="col-md-4">
         <div class="box box-success">
             <div class="box-header with-border"><h3 class="box-title">Create New Database Host</h3></div>
-            <form action="/admin/databases" method="POST">
+            <form action="/admin-classic/databases" method="POST">
                 <div class="box-body">
                     <div class="form-group"><label>Name</label><input type="text" name="name" class="form-control" required></div>
                     <div class="form-group"><label>Host</label><input type="text" name="host" class="form-control" value="127.0.0.1" required></div>

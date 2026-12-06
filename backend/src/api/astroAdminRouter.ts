@@ -93,7 +93,7 @@ function buildJoinCommand(panelUrl: string, node: any): string {
         `NODE_PORT=${node.daemonListen || 8080}`,
         `NODE_SELF_HEAL_SERVERS=true`,
     ].join('\\n');
-    return `printf ${sq(envLines + '\\n')} > .env.node && chmod 600 .env.node && (pm2 delete astro-node 2>/dev/null || true) && pm2 start ecosystem.config.cjs --only astro-node && pm2 save --force && bash scripts/setup-autostart.sh --node`;
+    return `export PATH="$PWD/runtime/node/bin:$PWD/runtime/bin:$PATH" && printf ${sq(envLines + '\\n')} > .env.node && chmod 600 .env.node && (pm2 delete astro-node 2>/dev/null || true) && pm2 start ecosystem.config.cjs --only astro-node --update-env && pm2 save --force && bash scripts/setup-autostart.sh --node`;
 }
 
 router.get('/overview', async (_req: Request, res: Response) => {

@@ -1,4 +1,4 @@
-<%- include('partials/header', { title: 'Servers', activeNav: 'servers', contentHeader: '<h1>Servers<small>All servers available on the system.</small></h1><ol class="breadcrumb"><li><a href="/admin">Admin</a></li><li class="active">Servers</li></ol>' }) %>
+<%- include('partials/header', { title: 'Servers', activeNav: 'servers', contentHeader: '<h1>Servers<small>All servers available on the system.</small></h1><ol class="breadcrumb"><li><a href="/admin-classic">Admin</a></li><li class="active">Servers</li></ol>' }) %>
 
 <div class="row">
     <div class="col-xs-12">
@@ -6,12 +6,12 @@
             <div class="box-header with-border">
                 <h3 class="box-title">Server List</h3>
                 <div class="box-tools search01">
-                    <form action="/admin/servers" method="GET">
+                    <form action="/admin-classic/servers" method="GET">
                         <div class="input-group input-group-sm">
                             <input type="text" name="query" class="form-control pull-right" value="<%= query %>" placeholder="Search Servers">
                             <div class="input-group-btn">
                                 <button type="submit" class="btn btn-default"><i class="fa fa-search"></i></button>
-                                <a href="/admin/servers/new"><button type="button" class="btn btn-sm btn-primary" style="border-radius: 0 3px 3px 0;margin-left:-1px;">Create New</button></a>
+                                <a href="/admin-classic/servers/new"><button type="button" class="btn btn-sm btn-primary" style="border-radius: 0 3px 3px 0;margin-left:-1px;">Create New</button></a>
                             </div>
                         </div>
                     </form>
@@ -34,9 +34,9 @@
                         <% } %>
                         <% for (const s of servers) { %>
                         <tr>
-                            <td><a href="/admin/servers/view/<%= s.id %>"><%= s.name %></a></td>
+                            <td><a href="/admin-classic/servers/view/<%= s.id %>"><%= s.name %></a></td>
                             <td><code><%= s.uuid %></code></td>
-                            <td><a href="/admin/users/view/<%= s.owner_id %>"><%= s.owner_username %></a></td>
+                            <td><a href="/admin-classic/users/view/<%= s.owner_id %>"><%= s.owner_username %></a></td>
                             <td><span class="label label-info"><%= s.egg_name %></span></td>
                             <td><code><%= s.ip %>:<%= s.port %></code></td>
                             <td class="text-center">

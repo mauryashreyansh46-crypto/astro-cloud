@@ -287,11 +287,26 @@ start_cloudflare() {
 
     write_runner_and_boot_hook || true
 
+    local cf_eco="${INSTALL_DIR}/ecosystem.config.cjs"
+    cat > "$cf_eco" <<ECO_EOF
+module.exports = {
+  apps: [{
+    name: "${APP_NAME}",
+    script: "${RUNNER}",
+    interpreter: "bash",
+    exec_mode: "fork",
+    instances: 1,
+    autorestart: true,
+    exp_backoff_restart_delay: 3000,
+    max_restarts: 1000000,
+    min_uptime: 10000
+  }]
+};
+ECO_EOF
     if pm2_has_app; then
-        pm2_cmd restart "$APP_NAME" --update-env
-    else
-        pm2_cmd start "$RUNNER" --name "$APP_NAME" --interpreter bash --exp-backoff-restart-delay 3000 --max-restarts 1000000 --min-uptime 10000
+        pm2_cmd delete "$APP_NAME" >/dev/null 2>&1 || true
     fi
+    pm2_cmd start "$cf_eco" --only "$APP_NAME" --update-env
     pm2_cmd save --force
     green "Cloudflare PM2 process '${APP_NAME}' is running and saved."
     verify_tunnel_connection || true
@@ -304,7 +319,7 @@ stop_cloudflare() {
     fi
     if pm2_has_app; then
         pm2_cmd stop "$APP_NAME"
-        pm2_cmd save
+        pm2_cmd save --force >/dev/null 2>&1 || pm2_cmd save
         green "Stopped PM2 process '${APP_NAME}'."
     else
         yellow "PM2 process '${APP_NAME}' is not registered."
@@ -318,7 +333,7 @@ restart_cloudflare() {
     fi
     if pm2_has_app; then
         pm2_cmd restart "$APP_NAME" --update-env
-        pm2_cmd save
+        pm2_cmd save --force >/dev/null 2>&1 || pm2_cmd save
         green "Restarted PM2 process '${APP_NAME}'."
         verify_tunnel_connection || true
     else

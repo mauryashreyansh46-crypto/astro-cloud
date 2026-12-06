@@ -1137,11 +1137,11 @@ class DiscordBotManager {
                         state.status = 'online';
                         state.lastError = undefined;
                         state.username = payload.d?.user?.username || row.name;
-                        void db.execute("UPDATE discord_bots SET status = 'online' WHERE id = ?", [botId]);
-                        void this.updatePresence(ws, botId);
-                        void this.registerSlashCommands(row, payload.d?.application?.id);
+                        void db.execute("UPDATE discord_bots SET status = 'online' WHERE id = ?", [botId]).catch(() => {});
+                        void this.updatePresence(ws, botId).catch(() => {});
+                        void this.registerSlashCommands(row, payload.d?.application?.id).catch(() => {});
                         if (state.presenceTimer) clearInterval(state.presenceTimer);
-                        state.presenceTimer = setInterval(() => void this.updatePresence(ws, botId), 30_000);
+                        state.presenceTimer = setInterval(() => void this.updatePresence(ws, botId).catch(() => {}), 30_000);
                         logger.info('Discord bot connected', { botId, username: state.username });
                     } else if (payload.t === 'MESSAGE_CREATE') {
                         // Fast-skip bot chatter & empty messages BEFORE hitting the database!
@@ -1149,13 +1149,13 @@ class DiscordBotManager {
                         if (!msgData || msgData.author?.bot || typeof msgData.content !== 'string' || !msgData.content.trim()) {
                             return;
                         }
-                        void this.getFreshBotRow(botId).then((latest) => {
-                            if (latest) void this.handleCommand(latest, msgData);
-                        });
+                        void this.getFreshBotRow(botId)
+                            .then((latest) => (latest ? this.handleCommand(latest, msgData) : undefined))
+                            .catch(() => {});
                     } else if (payload.t === 'INTERACTION_CREATE') {
-                        void this.getFreshBotRow(botId).then((latest) => {
-                            if (latest) void this.handleInteraction(latest, payload.d);
-                        });
+                        void this.getFreshBotRow(botId)
+                            .then((latest) => (latest ? this.handleInteraction(latest, payload.d) : undefined))
+                            .catch(() => {});
                     }
                 } catch {
                     // ignore
@@ -1168,19 +1168,19 @@ class DiscordBotManager {
                 const reasonText = reason?.toString() || '';
                 if (state.manualStop) {
                     state.status = 'offline';
-                    void db.execute("UPDATE discord_bots SET status = 'offline' WHERE id = ?", [botId]);
+                    void db.execute("UPDATE discord_bots SET status = 'offline' WHERE id = ?", [botId]).catch(() => {});
                     return;
                 }
                 if (code === 4004) {
                     state.status = 'error';
                     state.lastError = 'Invalid Bot Token (use Bot -> Reset Token, not Client Secret).';
-                    void db.execute("UPDATE discord_bots SET status = 'error' WHERE id = ?", [botId]);
+                    void db.execute("UPDATE discord_bots SET status = 'error' WHERE id = ?", [botId]).catch(() => {});
                     return;
                 }
                 if (code === 4014) {
                     state.status = 'error';
                     state.lastError = 'Enable MESSAGE CONTENT INTENT & SERVER MEMBERS INTENT in Discord Developer Portal -> Bot!';
-                    void db.execute("UPDATE discord_bots SET status = 'error' WHERE id = ?", [botId]);
+                    void db.execute("UPDATE discord_bots SET status = 'error' WHERE id = ?", [botId]).catch(() => {});
                     return;
                 }
                 state.status = 'connecting';

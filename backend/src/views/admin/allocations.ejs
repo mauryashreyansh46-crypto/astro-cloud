@@ -1,4 +1,4 @@
-<%- include('partials/header', { title: 'Local Allocations', activeNav: 'allocations', contentHeader: '<h1>Local Node Allocations<small>Manage IP and port allocations on this single-node instance.</small></h1><ol class="breadcrumb"><li><a href="/admin">Admin</a></li><li class="active">Allocations</li></ol>' }) %>
+<%- include('partials/header', { title: 'Local Allocations', activeNav: 'allocations', contentHeader: '<h1>Local Node Allocations<small>Manage IP and port allocations on this single-node instance.</small></h1><ol class="breadcrumb"><li><a href="/admin-classic">Admin</a></li><li class="active">Allocations</li></ol>' }) %>
 
 <div class="row">
     <div class="col-sm-8">
@@ -6,7 +6,7 @@
             <div class="box-header with-border">
                 <h3 class="box-title">Existing Allocations (<%= node.name %>)</h3>
                 <div class="box-tools pull-right">
-                    <form id="massDeleteAllocationsForm" action="/admin/allocations/delete-mass" method="POST" style="display:inline;">
+                    <form id="massDeleteAllocationsForm" action="/admin-classic/allocations/delete-mass" method="POST" style="display:inline;">
                         <button type="submit" id="massDeleteAllocationsBtn" class="btn btn-xs btn-danger" disabled>
                             <i class="fa fa-trash-o"></i> Delete Selected (<span id="selectedAllocationsCount">0</span>)
                         </button>
@@ -40,14 +40,14 @@
                             <td><code><%= a.port %></code></td>
                             <td>
                                 <% if (a.server_name) { %>
-                                    <a href="/admin/servers/view/<%= a.server_id %>"><%= a.server_name %></a>
+                                    <a href="/admin-classic/servers/view/<%= a.server_id %>"><%= a.server_name %></a>
                                 <% } else { %>
                                     <span class="label label-default">Unassigned</span>
                                 <% } %>
                             </td>
                             <td>
                                 <% if (!a.server_id) { %>
-                                <form action="/admin/allocations/delete/<%= a.id %>" method="POST" style="display:inline;">
+                                <form action="/admin-classic/allocations/delete/<%= a.id %>" method="POST" style="display:inline;">
                                     <button type="submit" class="btn btn-xs btn-danger"><i class="fa fa-trash-o"></i></button>
                                 </form>
                                 <% } %>
@@ -62,7 +62,7 @@
     <div class="col-sm-4">
         <div class="box box-success">
             <div class="box-header with-border"><h3 class="box-title">Assign New Allocations</h3></div>
-            <form action="/admin/allocations" method="POST">
+            <form action="/admin-classic/allocations" method="POST">
                 <div class="box-body">
                     <div class="form-group">
                         <label>IP Address</label>

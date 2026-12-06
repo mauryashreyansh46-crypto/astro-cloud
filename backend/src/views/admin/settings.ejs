@@ -1,4 +1,4 @@
-<%- include('partials/header', { title: 'Settings', activeNav: 'settings', contentHeader: '<h1>Panel Settings<small>Configure Pterodactyl to your liking.</small></h1><ol class="breadcrumb"><li><a href="/admin">Admin</a></li><li class="active">Settings</li></ol>' }) %>
+<%- include('partials/header', { title: 'Settings', activeNav: 'settings', contentHeader: '<h1>Panel Settings<small>Configure Pterodactyl to your liking.</small></h1><ol class="breadcrumb"><li><a href="/admin-classic">Admin</a></li><li class="active">Settings</li></ol>' }) %>
 
 <div class="row">
     <div class="col-xs-12">
@@ -6,7 +6,7 @@
             <div class="box-header with-border">
                 <h3 class="box-title">Panel Settings</h3>
             </div>
-            <form action="/admin/settings" method="POST">
+            <form action="/admin-classic/settings" method="POST">
                 <input type="hidden" name="_csrf" value="<%= csrfToken %>">
                 <div class="box-body">
                     <div class="row">

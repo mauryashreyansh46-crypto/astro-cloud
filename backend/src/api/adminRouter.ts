@@ -69,7 +69,7 @@ router.all('/nodes/new', (_req: Request, res: Response) => {
     );
 });
 router.get('/nodes*', (_req: Request, res: Response) => {
-    res.redirect('/admin/allocations');
+    res.redirect('/admin-classic/allocations');
 });
 
 // Settings
@@ -97,7 +97,7 @@ router.post('/settings', async (req: Request, res: Response) => {
         }
     }
     setFlash(res, 'success', 'Panel settings have been updated.');
-    res.redirect('/admin/settings');
+    res.redirect('/admin-classic/settings');
 });
 
 // Application API
@@ -120,13 +120,13 @@ router.post('/api/new', async (req: Request, res: Response) => {
         [req.user!.id, identifier, sha256Hex(secret), memo]
     );
     res.cookie('pterodactyl_new_apikey', `ptla_${identifier}${secret}`, { httpOnly: false, path: '/', maxAge: 30_000 });
-    res.redirect('/admin/api');
+    res.redirect('/admin-classic/api');
 });
 
 router.post('/api/delete/:id', async (req: Request, res: Response) => {
     await db.execute('DELETE FROM api_keys WHERE id = ? AND key_type = 2', [req.params.id]);
     setFlash(res, 'success', 'API key deleted.');
-    res.redirect('/admin/api');
+    res.redirect('/admin-classic/api');
 });
 
 // Databases
@@ -145,13 +145,13 @@ router.post('/databases', async (req: Request, res: Response) => {
         [String(name), String(host), Number(port || 3306), String(username), String(password)]
     );
     setFlash(res, 'success', 'Database host created.');
-    res.redirect('/admin/databases');
+    res.redirect('/admin-classic/databases');
 });
 
 router.post('/databases/delete/:id', async (req: Request, res: Response) => {
     await db.execute('DELETE FROM database_hosts WHERE id = ?', [req.params.id]);
     setFlash(res, 'success', 'Database host removed.');
-    res.redirect('/admin/databases');
+    res.redirect('/admin-classic/databases');
 });
 
 // Locations
@@ -170,7 +170,7 @@ router.post('/locations', async (req: Request, res: Response) => {
         await db.execute('INSERT INTO locations (short, `long`) VALUES (?, ?)', [short, long]);
         setFlash(res, 'success', 'Location created.');
     }
-    res.redirect('/admin/locations');
+    res.redirect('/admin-classic/locations');
 });
 
 // Single-Node Allocations
@@ -216,13 +216,13 @@ router.post('/allocations', async (req: Request, res: Response) => {
         }
     }
     setFlash(res, 'success', `Added ${ports.length} allocation(s) on ${ip}.`);
-    res.redirect('/admin/allocations');
+    res.redirect('/admin-classic/allocations');
 });
 
 router.post('/allocations/delete/:id', async (req: Request, res: Response) => {
     await db.execute('DELETE FROM allocations WHERE id = ? AND server_id IS NULL', [req.params.id]);
     setFlash(res, 'success', 'Allocation removed.');
-    res.redirect('/admin/allocations');
+    res.redirect('/admin-classic/allocations');
 });
 
 router.post('/allocations/delete-mass', async (req: Request, res: Response) => {
@@ -233,7 +233,7 @@ router.post('/allocations/delete-mass', async (req: Request, res: Response) => {
 
     if (idList.length === 0) {
         setFlash(res, 'error', 'No unused allocations selected.');
-        res.redirect('/admin/allocations');
+        res.redirect('/admin-classic/allocations');
         return;
     }
 
@@ -243,7 +243,7 @@ router.post('/allocations/delete-mass', async (req: Request, res: Response) => {
         idList
     );
     setFlash(res, 'success', `Removed ${result.affectedRows} unused allocation(s).`);
-    res.redirect('/admin/allocations');
+    res.redirect('/admin-classic/allocations');
 });
 
 // Users
@@ -275,7 +275,7 @@ router.post('/users/new', async (req: Request, res: Response) => {
     const { email, username, name_first, name_last, password, root_admin } = req.body || {};
     if (!email || !username || !name_first || !name_last || !password) {
         setFlash(res, 'error', 'All user fields are required.');
-        res.redirect('/admin/users/new');
+        res.redirect('/admin-classic/users/new');
         return;
     }
     const existing = await db.queryOne('SELECT id FROM users WHERE email = ? OR username = ?', [
@@ -284,7 +284,7 @@ router.post('/users/new', async (req: Request, res: Response) => {
     ]);
     if (existing) {
         setFlash(res, 'error', 'A user with that email or username already exists.');
-        res.redirect('/admin/users/new');
+        res.redirect('/admin-classic/users/new');
         return;
     }
     const hash = await bcrypt.hash(String(password), 10);
@@ -302,13 +302,13 @@ router.post('/users/new', async (req: Request, res: Response) => {
         ]
     );
     setFlash(res, 'success', 'User account created.');
-    res.redirect(`/admin/users/view/${result.insertId}`);
+    res.redirect(`/admin-classic/users/view/${result.insertId}`);
 });
 
 router.get('/users/view/:id', async (req: Request, res: Response) => {
     const user = await db.queryOne<any>('SELECT * FROM users WHERE id = ?', [req.params.id]);
     if (!user) {
-        res.redirect('/admin/users');
+        res.redirect('/admin-classic/users');
         return;
     }
     const owned = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM servers WHERE owner_id = ?', [user.id]);
@@ -443,14 +443,14 @@ router.post('/servers/new', async (req: Request, res: Response) => {
     ]);
     if (!alloc) {
         setFlash(res, 'error', 'Selected allocation is invalid or already assigned.');
-        res.redirect('/admin/servers/new');
+        res.redirect('/admin-classic/servers/new');
         return;
     }
 
     const egg = await db.queryOne<any>('SELECT * FROM eggs WHERE id = ?', [Number(egg_id)]);
     if (!egg) {
         setFlash(res, 'error', 'Selected server software egg was not found.');
-        res.redirect('/admin/servers/new');
+        res.redirect('/admin-classic/servers/new');
         return;
     }
 
@@ -531,7 +531,7 @@ router.post('/servers/new', async (req: Request, res: Response) => {
     }
 
     setFlash(res, 'success', `Server "${name}" created successfully.`);
-    res.redirect(`/admin/servers/view/${serverId}`);
+    res.redirect(`/admin-classic/servers/view/${serverId}`);
 });
 
 router.get('/servers/view/:id', async (req: Request, res: Response) => {
@@ -544,7 +544,7 @@ router.get('/servers/view/:id', async (req: Request, res: Response) => {
         [req.params.id]
     );
     if (!server) {
-        res.redirect('/admin/servers');
+        res.redirect('/admin-classic/servers');
         return;
     }
     const processState = processManager.getState(server.uuid);
@@ -576,14 +576,14 @@ router.post('/servers/view/:id/update', async (req: Request, res: Response) => {
         ]
     );
     setFlash(res, 'success', 'Server details updated.');
-    res.redirect(`/admin/servers/view/${req.params.id}`);
+    res.redirect(`/admin-classic/servers/view/${req.params.id}`);
 });
 
 router.post('/servers/view/:id/reinstall', async (req: Request, res: Response) => {
     const id = Number(req.params.id);
     processManager.installServer(id).catch(() => {});
     setFlash(res, 'success', 'Server software installation started in background.');
-    res.redirect(`/admin/servers/view/${id}`);
+    res.redirect(`/admin-classic/servers/view/${id}`);
 });
 
 router.post('/servers/view/:id/suspension', async (req: Request, res: Response) => {
@@ -598,7 +598,7 @@ router.post('/servers/view/:id/suspension', async (req: Request, res: Response) 
             setFlash(res, 'success', 'Server suspended.');
         }
     }
-    res.redirect(`/admin/servers/view/${req.params.id}`);
+    res.redirect(`/admin-classic/servers/view/${req.params.id}`);
 });
 
 router.post('/servers/view/:id/delete', async (req: Request, res: Response) => {
@@ -611,7 +611,7 @@ router.post('/servers/view/:id/delete', async (req: Request, res: Response) => {
         fs.rmSync(path.join(config.paths.backupsDir, server.uuid), { recursive: true, force: true });
         setFlash(res, 'success', `Server "${server.name}" deleted.`);
     }
-    res.redirect('/admin/servers');
+    res.redirect('/admin-classic/servers');
 });
 
 // Nests
