@@ -174,8 +174,8 @@ module.exports = {
             min_uptime: 10000,
             kill_timeout: 8000,
             env: {
-                GOGC: process.env.GOGC || (IS_LOW_RAM ? '35' : '50'),
-                GOMEMLIMIT: process.env.GOMEMLIMIT || (IS_LOW_RAM ? '48MiB' : '96MiB'),
+                GOGC: process.env.GOGC || (IS_LOW_RAM ? '40' : '50'),
+                GOMEMLIMIT: process.env.GOMEMLIMIT || (IS_LOW_RAM ? '64MiB' : '96MiB'),
                 PATH: MERGED_PATH,
             },
         },

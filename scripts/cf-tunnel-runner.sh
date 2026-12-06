@@ -37,8 +37,8 @@ elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
     _cf_cg_max="$(tr -d '\r\n[:space:]' < /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)"
 fi
 if [[ "${_cf_cg_max}" =~ ^[0-9]+$ ]] && [[ "${_cf_cg_max}" -gt 67108864 ]] && [[ "${_cf_cg_max}" -le 1610612736 ]]; then
-    _cf_default_gogc=35
-    _cf_default_mem="48MiB"
+    _cf_default_gogc=40
+    _cf_default_mem="64MiB"
 fi
 export GOGC="${GOGC:-${_cf_default_gogc}}"
 export GOMEMLIMIT="${GOMEMLIMIT:-${_cf_default_mem}}"
@@ -158,14 +158,17 @@ pick_metrics_addr() {
     fi
     local port
     for port in 20241 20242 20243 20244 20245 20246 20247 20248 20249 20250; do
-        if command -v node >/dev/null 2>&1; then
-            if node -e "const n=require('net');const s=n.createServer();s.once('error',()=>process.exit(1));s.listen(${port},'127.0.0.1',()=>s.close(()=>process.exit(0)));" 2>/dev/null; then
+        # Zero-RAM pure-shell/ss check (never spawns Node.js 42MB processes per port!)
+        if command -v ss >/dev/null 2>&1; then
+            if ! ss -tln 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]"; then
                 echo "127.0.0.1:${port}"
                 return 0
             fi
-        else
+        elif ! (exec 3<>/dev/tcp/127.0.0.1/"${port}") 2>/dev/null; then
             echo "127.0.0.1:${port}"
             return 0
+        else
+            exec 3>&- 2>/dev/null || true
         fi
     done
     echo "127.0.0.1:20241"
@@ -393,8 +396,9 @@ while [[ "${STOP_REQUESTED}" == "false" ]]; do
 
         if [[ "${READY_CODE}" == "503" || "${READY_CONNS}" == "0" ]]; then
             READY_STRIKES=$((READY_STRIKES + 1))
-            log "WARN: Zombie check failed — /ready HTTP=${READY_CODE} readyConnections=${READY_CONNS} (strike ${READY_STRIKES}/2)"
-            if [[ "${READY_STRIKES}" -ge 2 ]]; then
+            log "WARN: Zombie check failed — /ready HTTP=${READY_CODE} readyConnections=${READY_CONNS} (strike ${READY_STRIKES}/3)"
+            # Give cloudflared's built-in --retries 5 a full 60s (3 strikes) to reconnect the SAME URL before killing!
+            if [[ "${READY_STRIKES}" -ge 3 ]]; then
                 log "Killing zombie cloudflared (PID ${CHILD_PID}) for immediate reconnect..."
                 kill -TERM "${CHILD_PID}" 2>/dev/null || true
                 sleep 2
@@ -410,12 +414,12 @@ while [[ "${STOP_REQUESTED}" == "false" ]]; do
         fi
 
         # 2) Public HTTPS keep-alive probe every 40 seconds (keeps NAT/edge TCP warm + detects Error 1033 = HTTP 530!)
-        #    Give quick mode a 60s warmup & 3 strikes so TryCloudflare DNS propagation (3-33s) never causes negative DNS caching or premature URL rotation!
+        #    Give Quick Tunnels 120s warmup & 6 strikes (4 min) so transient TryCloudflare edge blips NEVER rotate the user's open URL mid-login!
         PUB_WARMUP=35
-        PUB_LIMIT=2
+        PUB_LIMIT=3
         if [[ "${MODE}" == "quick" ]]; then
-            PUB_WARMUP=60
-            PUB_LIMIT=3
+            PUB_WARMUP=120
+            PUB_LIMIT=6
         fi
         if [[ "${UP}" -ge "${PUB_WARMUP}" && $((TICK % 4)) -eq 0 ]]; then
             PUB_DOM="$(resolve_public_domain "${MODE}")"

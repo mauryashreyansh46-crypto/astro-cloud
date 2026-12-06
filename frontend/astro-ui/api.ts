@@ -36,10 +36,58 @@ async function ensureCsrfCookie(force = false): Promise<string> {
     return getCookie('XSRF-TOKEN');
 }
 
+const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
+const RETRYABLE_POST_PATHS = new Set(['/auth/login', '/auth/login/checkpoint', '/sanctum/csrf-cookie']);
+
+function isQuickTunnelHost(): boolean {
+    try {
+        return typeof window !== 'undefined' && /\.trycloudflare\.com$/i.test(window.location.hostname || '');
+    } catch {
+        return false;
+    }
+}
+
+function formatGatewayError(status: number): string | null {
+    if (status === 530) {
+        if (isQuickTunnelHost()) {
+            return (
+                'Cloudflare Quick Tunnel disconnected or rotated (Error 1033 / HTTP 530). ' +
+                'Open the latest URL from your VPS (cat /root/astro-cloud/storage/.cf-tunnel-quick-url), ' +
+                'or switch to a permanent custom domain (bash install.sh -> 5 -> [5]).'
+            );
+        }
+        return (
+            'Cloudflare Tunnel offline (Error 1033 / HTTP 530). ' +
+            'The tunnel is reconnecting — wait 10 seconds and try again, or check "pm2 status" on your VPS.'
+        );
+    }
+    if (status === 502 || status === 504) {
+        return `Panel server is restarting or temporarily unreachable (HTTP ${status}). Wait a few seconds and try again.`;
+    }
+    if (status === 503) {
+        return 'Panel service is temporarily unavailable (HTTP 503). Please retry in a few seconds.';
+    }
+    if (status >= 520 && status <= 526) {
+        return `Cloudflare edge could not reach the panel origin (HTTP ${status}). Wait a few seconds and retry.`;
+    }
+    return null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function canAutoRetry(method: string, url: string): boolean {
+    if (method === 'GET' || method === 'HEAD') return true;
+    const cleanPath = url.split('?')[0];
+    return method === 'POST' && RETRYABLE_POST_PATHS.has(cleanPath);
+}
+
 export async function apiRequest<T = any>(
     url: string,
     options: RequestInit = {},
-    _retriedCsrf = false
+    _retriedCsrf = false,
+    _gatewayAttempt = 0
 ): Promise<T> {
     const method = (options.method || 'GET').toUpperCase();
     const headers = new Headers(options.headers || {});
@@ -54,16 +102,39 @@ export async function apiRequest<T = any>(
         }
     }
 
-    const res = await fetch(url, {
-        ...options,
-        credentials: 'same-origin',
-        headers,
-    });
+    let res: Response;
+    try {
+        res = await fetch(url, {
+            ...options,
+            credentials: 'same-origin',
+            headers,
+        });
+    } catch {
+        if (_gatewayAttempt < 2 && canAutoRetry(method, url)) {
+            await sleepMs(_gatewayAttempt === 0 ? 1200 : 2500);
+            return apiRequest<T>(url, options, _retriedCsrf, _gatewayAttempt + 1);
+        }
+        throw new ApiError(
+            isQuickTunnelHost()
+                ? 'Cannot reach panel (Quick Tunnel or DNS offline). Check your latest URL on VPS or refresh with 1.1.1.1 DNS.'
+                : 'Cannot reach panel server (network or tunnel offline). Wait a few seconds and try again.',
+            0,
+            'NetworkError'
+        );
+    }
+
+    // Automatically retry transient Cloudflare/origin reconnect blips (502/503/504/52x/530)
+    // Skip retry loop on permanent 530 for dead Quick Tunnel after 1 quick check so UX stays snappy
+    const maxGatewayRetries = res.status === 530 && isQuickTunnelHost() ? 1 : 2;
+    if (TRANSIENT_GATEWAY_STATUSES.has(res.status) && _gatewayAttempt < maxGatewayRetries && canAutoRetry(method, url)) {
+        await sleepMs(_gatewayAttempt === 0 ? 1200 : 2500);
+        return apiRequest<T>(url, options, _retriedCsrf, _gatewayAttempt + 1);
+    }
 
     // Transparently refresh stale CSRF token once on HTTP 419
     if (res.status === 419 && !_retriedCsrf && method !== 'GET' && method !== 'HEAD') {
         await ensureCsrfCookie(true);
-        return apiRequest<T>(url, options, true);
+        return apiRequest<T>(url, options, true, _gatewayAttempt);
     }
 
     if (res.status === 401 && !url.startsWith('/auth/')) {
@@ -78,13 +149,20 @@ export async function apiRequest<T = any>(
     const payload = ct.includes('application/json') ? await res.json().catch(() => null) : await res.text();
 
     if (!res.ok) {
+        const gatewayMsg = formatGatewayError(res.status);
+        const rawText = typeof payload === 'string' ? payload.trim() : '';
+        const looksLikeHtml =
+            ct.includes('text/html') || /^<!doctype\s+html/i.test(rawText) || /^<html[\s>]/i.test(rawText);
         const errDetail =
             (typeof payload === 'object' && payload?.errors?.[0]?.detail) ||
             (typeof payload === 'object' && payload?.error) ||
             (typeof payload === 'object' && payload?.message) ||
-            (typeof payload === 'string' && payload.trim().slice(0, 220)) ||
-            `Request failed (${res.status})`;
-        const errCode = typeof payload === 'object' ? payload?.errors?.[0]?.code : undefined;
+            gatewayMsg ||
+            (!looksLikeHtml && rawText ? rawText.slice(0, 220) : null) ||
+            `Request failed (HTTP ${res.status})`;
+        const errCode =
+            (typeof payload === 'object' && payload?.errors?.[0]?.code) ||
+            (res.status === 530 ? 'CloudflareTunnelOffline' : undefined);
         throw new ApiError(errDetail, res.status, errCode, payload);
     }
 

@@ -527,8 +527,8 @@ ensure_panel() {
             zf=$((zf + 1))
             echo "${zf}" > "${STATE_DIR}/tunnel_ready_fails"
             TUNNEL_OK="false"
-            log_msg "WARN: ${TUNNEL_APP} /ready returned HTTP ${ready_code} (readyConnections=${TUNNEL_READY_CONNS}, strike=${zf}/2)"
-            if [[ "${zf}" -ge 2 ]]; then
+            log_msg "WARN: ${TUNNEL_APP} /ready returned HTTP ${ready_code} (readyConnections=${TUNNEL_READY_CONNS}, strike=${zf}/3)"
+            if [[ "${zf}" -ge 3 ]]; then
                 rm -f "${STATE_DIR}/tunnel_ready_fails"
                 maybe_flip_tunnel_protocol
                 log_msg "ZOMBIE TUNNEL DETECTED (0 ready connections) — restarting ${TUNNEL_APP}!"
@@ -548,11 +548,11 @@ ensure_panel() {
     fi
 
     # Probe 2: External public URL check (catches Error 1033 = HTTP 530 directly!)
-    # Quick Tunnels get 60s warmup + 3 strikes so TryCloudflare DNS propagation (3-33s) never causes premature URL rotation.
-    local pub_warmup=30 pub_strikes_max=2
+    # Quick Tunnels get 120s warmup + 6 strikes so transient TryCloudflare edge blips NEVER rotate the user's open URL mid-login!
+    local pub_warmup=35 pub_strikes_max=3
     if [[ "${TUNNEL_MODE}" == "quick" ]]; then
-        pub_warmup=60
-        pub_strikes_max=3
+        pub_warmup=120
+        pub_strikes_max=6
     fi
     if [[ -n "${PUBLIC_DOMAIN}" && "${cf_up}" -ge "${pub_warmup}" ]]; then
         PUBLIC_HTTP_CODE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${PUBLIC_DOMAIN}/healthz" 2>/dev/null || echo 000)"

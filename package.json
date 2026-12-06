@@ -1,8 +1,8 @@
 {
   "name": "astro-cloud",
   "private": true,
-  "version": "4.3.8",
-  "description": "Astro Cloud v4.3.8 — High-Performance Multi-Node Minecraft & Game Hosting Panel (Zero Docker / Zero systemd)",
+  "version": "4.3.9",
+  "description": "Astro Cloud v4.3.9 — High-Performance Multi-Node Minecraft & Game Hosting Panel (Zero Docker / Zero systemd)",
   "license": "MIT",
   "type": "module",
   "engines": {
