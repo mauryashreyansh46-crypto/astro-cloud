@@ -38,7 +38,9 @@ import {
     formatSubdomainFqdn,
     getRoutingSettings,
     invalidateRoutingSettingsCache,
+    parseHostAndPort,
     saveRoutingSetting,
+    syncAllServerCloudflareDns,
     syncCloudflareSrvRecord,
 } from '../network/subdomains';
 import { encryptSecret, maskToken, safeEqual } from '../utils/crypto';
@@ -1326,9 +1328,12 @@ router.get('/settings', async (req: Request, res: Response) => {
         watchdogStatus,
         routing: {
             baseDomain: routing.baseDomain,
+            targetRaw: routing.targetRaw,
             targetHost: routing.targetHost,
+            targetPort: routing.targetPort,
             routerEnabled: routing.routerEnabled,
             routerPort: routing.routerPort,
+            routerAutoBore: routing.routerAutoBore,
             autoSubdomain: routing.autoSubdomain,
             cfZoneId: superAdmin ? routing.cfZoneId : '',
             hasCfToken: routing.hasCfToken,
@@ -1394,14 +1399,10 @@ router.put('/settings', async (req: Request, res: Response) => {
                 .replace(/\/.*$/, '')
                 .replace(/^\.+|\.+$/g, '') !== (currentRouting.baseDomain || '')) ||
         (req.body?.playTargetHost !== undefined &&
-            String(req.body.playTargetHost || '')
-                .trim()
-                .toLowerCase()
-                .replace(/^https?:\/\//i, '')
-                .replace(/\/.*$/, '')
-                .replace(/:\d+$/, '') !== (currentRouting.targetHost || '')) ||
+            parseHostAndPort(String(req.body.playTargetHost || '')).raw !== (currentRouting.targetRaw || '')) ||
         (req.body?.mcRouterEnabled !== undefined && Boolean(req.body.mcRouterEnabled) !== currentRouting.routerEnabled) ||
         (req.body?.mcRouterPort !== undefined && (Math.floor(Number(req.body.mcRouterPort) || 25565) !== currentRouting.routerPort)) ||
+        (req.body?.mcRouterAutoBore !== undefined && Boolean(req.body.mcRouterAutoBore) !== currentRouting.routerAutoBore) ||
         (req.body?.autoSubdomain !== undefined && Boolean(req.body.autoSubdomain) !== currentRouting.autoSubdomain) ||
         (req.body?.cfZoneId !== undefined && String(req.body.cfZoneId || '').trim() !== (currentRouting.cfZoneId || '')) ||
         Boolean(req.body?.clearCfToken) ||
@@ -1437,15 +1438,10 @@ router.put('/settings', async (req: Request, res: Response) => {
             touchedRouting = true;
         }
         if (req.body?.playTargetHost !== undefined) {
-            const cleaned = String(req.body.playTargetHost || '')
-                .trim()
-                .toLowerCase()
-                .replace(/^https?:\/\//i, '')
-                .replace(/\/.*$/, '')
-                .replace(/:\d+$/, '')
-                .slice(0, 180);
+            const parsedTarget = parseHostAndPort(String(req.body.playTargetHost || ''));
+            const cleaned = parsedTarget.raw.slice(0, 180);
             await saveRoutingSetting('settings:network:target_host', cleaned);
-            if (cleaned !== currentRouting.targetHost) domainOrTargetChanged = true;
+            if (cleaned !== currentRouting.targetRaw) domainOrTargetChanged = true;
             nextTargetHost = cleaned;
             touchedRouting = true;
         }
@@ -1457,6 +1453,10 @@ router.put('/settings', async (req: Request, res: Response) => {
             const p = Math.floor(Number(req.body.mcRouterPort) || 25565);
             const clamped = p >= 1024 && p <= 65535 ? p : 25565;
             await saveRoutingSetting('settings:network:router_port', String(clamped));
+            touchedRouting = true;
+        }
+        if (req.body?.mcRouterAutoBore !== undefined) {
+            await saveRoutingSetting('settings:network:router_auto_bore', req.body.mcRouterAutoBore ? 'true' : 'false');
             touchedRouting = true;
         }
         if (req.body?.autoSubdomain !== undefined) {
@@ -1493,20 +1493,48 @@ router.put('/settings', async (req: Request, res: Response) => {
     if (touchedRouting) {
         await syncMcRouterFromSettings();
     }
-    const routing = await getRoutingSettings(true, getRequestHost(req));
+    let routing = await getRoutingSettings(true, getRequestHost(req));
+    const routerStatus = getMcRouterStatus();
+    let dnsSync = null;
+    if (touchedRouting && superAdmin && routing.cfApiToken && (routing.targetHost || routerStatus.relayActive)) {
+        dnsSync = await syncAllServerCloudflareDns().catch(() => null);
+        // Re-read in case Zone ID was auto-detected and saved
+        routing = await getRoutingSettings(true, getRequestHost(req));
+    }
     res.json({
         ok: true,
         appName: cleanName,
         updatedCustomDomains,
+        dnsSync,
         routing: {
             baseDomain: routing.baseDomain,
+            targetRaw: routing.targetRaw,
             targetHost: routing.targetHost,
+            targetPort: routing.targetPort,
             routerEnabled: routing.routerEnabled,
             routerPort: routing.routerPort,
+            routerAutoBore: routing.routerAutoBore,
             autoSubdomain: routing.autoSubdomain,
             cfZoneId: superAdmin ? routing.cfZoneId : '',
             hasCfToken: routing.hasCfToken,
         },
+        routerStatus,
+    });
+});
+
+router.post('/network/sync-dns', async (req: Request, res: Response) => {
+    const superAdmin = isSuperAdminUser(req.user);
+    if (!superAdmin) {
+        res.status(403).json(
+            formatApiError(403, 'SuperAdminRequiredException', 'Only the Protected Super Admin can sync Cloudflare DNS records.')
+        );
+        return;
+    }
+    const result = await syncAllServerCloudflareDns();
+    const routing = await getRoutingSettings(true, getRequestHost(req));
+    res.status(result.ok ? 200 : 400).json({
+        ...result,
+        cfZoneId: routing.cfZoneId,
         routerStatus: getMcRouterStatus(),
     });
 });

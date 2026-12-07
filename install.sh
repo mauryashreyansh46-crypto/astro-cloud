@@ -10,7 +10,7 @@ GITHUB_REPO_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud"
 GITHUB_GIT_URL="https://github.com/mauryashreyansh46-crypto/astro-cloud.git"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/mauryashreyansh46-crypto/astro-cloud"
 
-PANEL_VERSION="4.3.9-astro"
+PANEL_VERSION="4.4.0-astro"
 PINNED_NODE_VERSION="22.20.0"
 PM2_APP_NAME="ptero-js"
 CF_PM2_APP_NAME="ptero-js-cloudflared"

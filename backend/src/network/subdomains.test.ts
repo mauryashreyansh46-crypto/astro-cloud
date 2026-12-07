@@ -4,6 +4,7 @@ import { normalizeHandshakeHost, parseMinecraftHandshake } from './mcSubdomainRo
 import {
     deriveBaseDomainFromHost,
     formatSubdomainFqdn,
+    parseHostAndPort,
     slugifySubdomain,
     validateCustomDomain,
     validateSubdomainLabel,
@@ -87,4 +88,29 @@ test('parseMinecraftHandshake decodes standard, Forge FML, status ping, and inco
     assert.equal(parsedForge.serverAddress, 'modded.pinehut.dpdns.org');
     assert.equal(parsedForge.nextState, 1);
     assert.equal(normalizeHandshakeHost('smp.example.com///extra.'), 'smp.example.com');
+});
+
+test('parseHostAndPort preserves host:port for playit.gg / bore.pub relays and bare IPv4 hosts', () => {
+    assert.deepEqual(parseHostAndPort('agent.gl.joinmc.link:31415'), {
+        raw: 'agent.gl.joinmc.link:31415',
+        host: 'agent.gl.joinmc.link',
+        port: 31415,
+    });
+    assert.deepEqual(parseHostAndPort('https://Bore.Pub:44210/path'), {
+        raw: 'bore.pub:44210',
+        host: 'bore.pub',
+        port: 44210,
+    });
+    assert.deepEqual(parseHostAndPort('203.0.113.10'), {
+        raw: '203.0.113.10',
+        host: '203.0.113.10',
+        port: null,
+    });
+    assert.deepEqual(parseHostAndPort('203.0.113.10:25570'), {
+        raw: '203.0.113.10:25570',
+        host: '203.0.113.10',
+        port: 25570,
+    });
+    assert.deepEqual(parseHostAndPort(''), { raw: '', host: '', port: null });
+    assert.deepEqual(parseHostAndPort('bad.host:99999'), { raw: 'bad.host', host: 'bad.host', port: null });
 });

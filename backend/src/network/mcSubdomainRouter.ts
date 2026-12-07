@@ -1,9 +1,16 @@
+import { ChildProcess, spawn } from 'node:child_process';
 import net from 'node:net';
 import { db } from '../database/connection';
+import { ensureBoreBinary } from '../minecraft/minekub';
 import { getNodeForServer, hasActiveAgentTunnel, isRemoteNode, openRemoteTcpStream } from '../nodes/nodeBridge';
 import { processManager } from '../processes/ServerProcessManager';
 import { logger } from '../utils/logger';
-import { formatSubdomainFqdn, getRoutingSettings } from './subdomains';
+import {
+    formatSubdomainFqdn,
+    getRoutingSettings,
+    registerRouterRelayEndpointProvider,
+    syncAllServerCloudflareDns,
+} from './subdomains';
 import { getAllKnownPlayDomainNames } from './playDomains';
 
 export interface ParsedMcHandshake {
@@ -217,12 +224,144 @@ let routerListeningPort: number | null = null;
 let routerLastError: string | null = null;
 let activeConnections = 0;
 
+// Built-in self-healing free NAT relay (`bore local <routerPort> --to bore.pub`)
+// Exposes the MC Hostname Router worldwide with ZERO public IP & ZERO playit.gg account,
+// and auto-syncs every `<server>.<baseDomain>` Cloudflare SRV record whenever the port connects/rotates!
+let relayProc: ChildProcess | null = null;
+let relayEndpoint: { host: string; port: number } | null = null;
+let relayError: string | null = null;
+let relayWanted = false;
+let relayTargetPort: number | null = null;
+let relayReconnectTimer: NodeJS.Timeout | null = null;
+let relayBackoffMs = 3000;
+
+registerRouterRelayEndpointProvider(() => relayEndpoint);
+
+function stopRouterRelay(): void {
+    relayWanted = false;
+    relayTargetPort = null;
+    if (relayReconnectTimer) {
+        clearTimeout(relayReconnectTimer);
+        relayReconnectTimer = null;
+    }
+    if (relayProc) {
+        try {
+            relayProc.kill('SIGTERM');
+        } catch {}
+        relayProc = null;
+    }
+    relayEndpoint = null;
+    relayError = null;
+    relayBackoffMs = 3000;
+}
+
+async function startRouterRelay(port: number): Promise<void> {
+    if (relayProc && relayTargetPort === port && relayWanted) {
+        return;
+    }
+    stopRouterRelay();
+    relayWanted = true;
+    relayTargetPort = port;
+    relayError = null;
+
+    let boreBin: string;
+    try {
+        boreBin = await ensureBoreBinary();
+    } catch (err) {
+        relayError = `Could not prepare bore binary: ${(err as Error).message}`;
+        logger.warn('MC Router Auto-Bore relay unavailable', { err: relayError });
+        return;
+    }
+
+    if (!relayWanted || relayTargetPort !== port) return;
+
+    const child = spawn(boreBin, ['local', String(port), '--to', 'bore.pub'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    relayProc = child;
+
+    await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(finish, 8000);
+
+        const onData = (chunk: Buffer) => {
+            const text = chunk.toString('utf8');
+            const m = text.match(/bore\.pub:(\d{2,5})/i);
+            if (m) {
+                const assignedPort = Number(m[1]);
+                if (Number.isInteger(assignedPort) && assignedPort >= 1 && assignedPort <= 65535) {
+                    const prevPort = relayEndpoint?.port;
+                    relayEndpoint = { host: 'bore.pub', port: assignedPort };
+                    relayError = null;
+                    relayBackoffMs = 3000;
+                    logger.info(`MC Router Free NAT Relay active: bore.pub:${assignedPort} -> 127.0.0.1:${port}`);
+                    if (prevPort !== assignedPort) {
+                        // Automatically refresh all `<server>.<baseDomain>` Cloudflare SRV records!
+                        void getRoutingSettings(true)
+                            .then((s) => {
+                                if (s.cfApiToken && !s.targetHost) {
+                                    return syncAllServerCloudflareDns({
+                                        overrideTargetHost: 'bore.pub',
+                                        overrideTargetPort: assignedPort,
+                                    });
+                                }
+                                return null;
+                            })
+                            .catch(() => {});
+                    }
+                    finish();
+                }
+            }
+        };
+
+        child.stdout?.on('data', onData);
+        child.stderr?.on('data', onData);
+        child.on('error', (err) => {
+            if (relayProc === child) {
+                relayProc = null;
+                relayEndpoint = null;
+                relayError = err.message;
+            }
+            finish();
+        });
+        child.on('exit', (code) => {
+            const wasActive = relayProc === child;
+            if (wasActive) {
+                relayProc = null;
+                relayEndpoint = null;
+            }
+            finish();
+            if (wasActive && relayWanted && relayTargetPort === port) {
+                const waitMs = relayBackoffMs;
+                relayBackoffMs = Math.min(20_000, Math.floor(relayBackoffMs * 1.8));
+                relayError = `Reconnecting relay (exit ${code ?? 'null'})…`;
+                relayReconnectTimer = setTimeout(() => {
+                    relayReconnectTimer = null;
+                    if (relayWanted && relayTargetPort === port) {
+                        void startRouterRelay(port);
+                    }
+                }, waitMs);
+                relayReconnectTimer.unref?.();
+            }
+        });
+    });
+}
+
 export function getMcRouterStatus() {
     return {
         running: Boolean(routerServer && routerServer.listening),
         port: routerListeningPort,
         activeConnections,
         lastError: routerLastError,
+        relayActive: Boolean(relayProc && relayEndpoint),
+        relayEndpoint: relayEndpoint ? `${relayEndpoint.host}:${relayEndpoint.port}` : null,
+        relayError,
     };
 }
 
@@ -372,6 +511,7 @@ async function handleClientSocket(client: net.Socket): Promise<void> {
 }
 
 export async function stopMcRouter(): Promise<void> {
+    stopRouterRelay();
     if (!routerServer) {
         routerListeningPort = null;
         return;
@@ -397,6 +537,11 @@ export async function syncMcRouterFromSettings(): Promise<void> {
         return;
     }
     if (routerServer && routerServer.listening && routerListeningPort === settings.routerPort) {
+        if (settings.routerAutoBore) {
+            await startRouterRelay(settings.routerPort);
+        } else {
+            stopRouterRelay();
+        }
         return;
     }
     await stopMcRouter();
@@ -407,7 +552,7 @@ export async function syncMcRouterFromSettings(): Promise<void> {
     srv.on('error', (err: NodeJS.ErrnoException) => {
         routerLastError =
             err.code === 'EADDRINUSE'
-                ? `Port ${settings.routerPort} is already in use (stop the Minecraft server using ${settings.routerPort} or move it to ${settings.routerPort + 1}).`
+                ? `Port ${settings.routerPort} is already in use (stop the Minecraft server using ${settings.routerPort}, or set Router Port to e.g. 25560 when using Playit/Bore relay).`
                 : err.message;
         logger.warn('Minecraft hostname router could not bind', { port: settings.routerPort, err: routerLastError });
         if (routerServer === srv) {
@@ -428,4 +573,8 @@ export async function syncMcRouterFromSettings(): Promise<void> {
         });
         srv.once('error', () => resolve());
     });
+
+    if (routerServer && routerServer.listening && settings.routerAutoBore) {
+        await startRouterRelay(settings.routerPort);
+    }
 }

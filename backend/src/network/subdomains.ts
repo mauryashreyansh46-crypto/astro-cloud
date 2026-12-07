@@ -6,13 +6,65 @@ import { logger } from '../utils/logger';
 
 export interface RoutingSettings {
     baseDomain: string;
+    targetRaw: string;
     targetHost: string;
+    targetPort: number | null;
     routerEnabled: boolean;
     routerPort: number;
+    routerAutoBore: boolean;
     autoSubdomain: boolean;
     cfZoneId: string;
     cfApiToken: string;
     hasCfToken: boolean;
+}
+
+type RelayEndpointProvider = () => { host: string; port: number } | null;
+let routerRelayProvider: RelayEndpointProvider | null = null;
+
+export function registerRouterRelayEndpointProvider(fn: RelayEndpointProvider): void {
+    routerRelayProvider = fn;
+}
+
+export function getActiveRouterRelayEndpoint(): { host: string; port: number } | null {
+    try {
+        return routerRelayProvider ? routerRelayProvider() : null;
+    } catch {
+        return null;
+    }
+}
+
+export function parseHostAndPort(rawInput?: string | null): { raw: string; host: string; port: number | null } {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return { raw: '', host: '', port: null };
+    let host = '';
+    let port: number | null = null;
+    try {
+        if (/^https?:\/\//i.test(trimmed)) {
+            const u = new URL(trimmed);
+            host = u.hostname.toLowerCase().replace(/\.+$/, '');
+            if (u.port) {
+                const p = Number(u.port);
+                if (Number.isInteger(p) && p >= 1 && p <= 65535) port = p;
+            }
+            return { raw: port ? `${host}:${port}` : host, host, port };
+        }
+    } catch {
+        // fall through
+    }
+    const stripped = trimmed
+        .replace(/^https?:\/\//i, '')
+        .split('/')[0]
+        .split('?')[0]
+        .trim();
+    const m = stripped.match(/^([^:\s]+):(\d{1,5})$/);
+    if (m) {
+        host = m[1].toLowerCase().replace(/\.+$/, '');
+        const p = Number(m[2]);
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) port = p;
+    } else {
+        host = stripped.replace(/:\d+$/, '').toLowerCase().replace(/\.+$/, '');
+    }
+    return { raw: host ? (port ? `${host}:${port}` : host) : '', host, port };
 }
 
 const RESERVED_SUBDOMAINS = new Set([
@@ -172,6 +224,7 @@ export async function getRoutingSettings(forceFresh = false, reqHost?: string | 
                 'settings:network:target_host',
                 'settings:network:router_enabled',
                 'settings:network:router_port',
+                'settings:network:router_auto_bore',
                 'settings:network:auto_subdomain',
                 'settings:network:cf_zone_id',
                 'settings:network:cf_api_token',
@@ -192,7 +245,7 @@ export async function getRoutingSettings(forceFresh = false, reqHost?: string | 
         );
         if (activeRow?.domain) {
             activePlayDomain = extractHostOnly(activeRow.domain);
-            activePlayTarget = extractHostOnly(activeRow.target_host || '');
+            activePlayTarget = parseHostAndPort(activeRow.target_host || '').raw;
         }
     } catch {
         // play_domains table may not exist yet before migration 008
@@ -208,13 +261,15 @@ export async function getRoutingSettings(forceFresh = false, reqHost?: string | 
         deriveBaseDomainFromHost(reqHost) ||
         '';
 
-    const targetHost = extractHostOnly(
+    const parsedTarget = parseHostAndPort(
         map['settings:network:target_host'] || activePlayTarget || process.env.PLAY_TARGET_HOST || ''
     );
     const routerEnabledRaw = map['settings:network:router_enabled'] ?? process.env.MC_ROUTER_ENABLED ?? 'false';
     const routerEnabled = String(routerEnabledRaw).toLowerCase() === 'true' || routerEnabledRaw === '1';
     const parsedPort = Number(map['settings:network:router_port'] || process.env.MC_ROUTER_PORT || 25565);
     const routerPort = Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535 ? parsedPort : 25565;
+    const autoBoreRaw = map['settings:network:router_auto_bore'] ?? process.env.MC_ROUTER_AUTO_BORE ?? 'false';
+    const routerAutoBore = String(autoBoreRaw).toLowerCase() === 'true' || autoBoreRaw === '1';
     const autoSubRaw = map['settings:network:auto_subdomain'] ?? 'true';
     const autoSubdomain = String(autoSubRaw).toLowerCase() !== 'false' && autoSubRaw !== '0';
     const cfZoneId = (map['settings:network:cf_zone_id'] || process.env.CF_DNS_ZONE_ID || '').trim();
@@ -223,9 +278,12 @@ export async function getRoutingSettings(forceFresh = false, reqHost?: string | 
 
     const data: RoutingSettings = {
         baseDomain: derivedBase,
-        targetHost,
+        targetRaw: parsedTarget.raw,
+        targetHost: parsedTarget.host,
+        targetPort: parsedTarget.port,
         routerEnabled,
         routerPort,
+        routerAutoBore,
         autoSubdomain,
         cfZoneId,
         cfApiToken: cfApiToken.trim(),
@@ -433,9 +491,125 @@ export async function backfillExistingServerSubdomains(): Promise<number> {
 }
 
 /**
- * Optional Cloudflare DNS SRV Auto-Sync:
+ * Auto-detects the Cloudflare Zone ID from `baseDomain` using `GET /zones?name=...`
+ * whenever the admin provided a Cloudflare API Token without manually copying the Zone ID.
+ */
+export async function resolveCloudflareZoneId(
+    apiToken: string,
+    baseDomain: string,
+    configuredZoneId?: string
+): Promise<{ zoneId: string; error?: string }> {
+    const existing = String(configuredZoneId || '').trim();
+    if (existing) return { zoneId: existing };
+    const cleanDom = extractHostOnly(baseDomain);
+    if (!apiToken || !cleanDom) return { zoneId: '', error: 'Missing Cloudflare API token or Base Play Domain.' };
+
+    const parts = cleanDom.split('.').filter(Boolean);
+    const candidates: string[] = [];
+    for (let i = 0; i <= Math.max(0, parts.length - 2); i++) {
+        candidates.push(parts.slice(i).join('.'));
+    }
+
+    const headers = { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' };
+    for (const cand of candidates) {
+        try {
+            const res = await fetch(
+                `https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(cand)}&status=active&per_page=1`,
+                { headers, signal: AbortSignal.timeout(8000) }
+            );
+            const data = (await res.json().catch(() => ({}))) as any;
+            const foundId = String(data?.result?.[0]?.id || '').trim();
+            if (res.ok && data?.success && foundId) {
+                await saveRoutingSetting('settings:network:cf_zone_id', foundId).catch(() => {});
+                logger.info(`Auto-detected Cloudflare Zone ID for ${cand}`, { zoneId: foundId });
+                return { zoneId: foundId };
+            }
+        } catch {
+            // try next suffix
+        }
+    }
+    return {
+        zoneId: '',
+        error: `Could not auto-detect Cloudflare Zone ID for "${cleanDom}". Grant Zone:Read permission or paste Zone ID manually.`,
+    };
+}
+
+function isIpv4Literal(host: string): boolean {
+    return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(String(host || '').trim());
+}
+
+/**
+ * Creates or updates a Grey-Cloud (DNS Only, proxied=false) A record in Cloudflare.
+ * Used both for wildcard `*.<baseDomain>` AND for `mc-origin.<baseDomain>` when an SRV target is a bare IPv4.
+ */
+async function upsertCloudflareARecord(
+    apiToken: string,
+    zoneId: string,
+    fqdn: string,
+    ipv4: string,
+    ttl = 120
+): Promise<{ ok: boolean; recordId?: string; error?: string }> {
+    const baseApi = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`;
+    const headers = { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' };
+    try {
+        const listRes = await fetch(
+            `${baseApi}?type=A&name=${encodeURIComponent(fqdn)}&per_page=1`,
+            { headers, signal: AbortSignal.timeout(8000) }
+        );
+        const listData = (await listRes.json().catch(() => ({}))) as any;
+        const existingId = String(listData?.result?.[0]?.id || '').trim();
+
+        const body = JSON.stringify({
+            type: 'A',
+            name: fqdn,
+            content: ipv4,
+            ttl,
+            proxied: false, // MUST be Grey Cloud (DNS Only) — Orange Cloud blocks Minecraft TCP!
+        });
+        const res = await fetch(existingId ? `${baseApi}/${encodeURIComponent(existingId)}` : baseApi, {
+            method: existingId ? 'PUT' : 'POST',
+            headers,
+            body,
+            signal: AbortSignal.timeout(8000),
+        });
+        const data = (await res.json().catch(() => ({}))) as any;
+        if (!res.ok || !data?.success) {
+            return { ok: false, error: data?.errors?.[0]?.message || `Cloudflare API HTTP ${res.status}` };
+        }
+        return { ok: true, recordId: String(data?.result?.id || existingId || '') };
+    } catch (err) {
+        return { ok: false, error: (err as Error).message };
+    }
+}
+
+async function findExistingCloudflareSrvId(
+    apiToken: string,
+    zoneId: string,
+    srvName: string
+): Promise<string | null> {
+    try {
+        const url =
+            `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records` +
+            `?type=SRV&name=${encodeURIComponent(srvName)}&per_page=1`;
+        const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(8000),
+        });
+        const data = (await res.json().catch(() => ({}))) as any;
+        const id = String(data?.result?.[0]?.id || '').trim();
+        return id || null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Automatic Cloudflare DNS SRV Sync (supports Public IPv4, NAT playit.gg `host:port`, AND 1-click `bore.pub:port`!):
  * Creates or updates `_minecraft._tcp.<label>.<baseDomain>` -> `<targetHost>:<port>`
- * so Minecraft Java players join `hellsmp.<baseDomain>` with NO port number!
+ * so Minecraft Java players join `<servername>.<baseDomain>` with ZERO port number!
+ *  - Auto-detects Cloudflare Zone ID from API token if omitted.
+ *  - Automatically maps bare IPv4 targets via a Grey-Cloud `mc-origin.<baseDomain>` A record (RFC 2782 compliant).
+ *  - Handles duplicate record error 81057 by looking up & updating the existing record cleanly.
  */
 export async function syncCloudflareSrvRecord(opts: {
     serverId: number;
@@ -443,26 +617,64 @@ export async function syncCloudflareSrvRecord(opts: {
     port: number;
     prevRecordId?: string | null;
     overrideTargetHost?: string | null;
-}): Promise<{ synced: boolean; recordId?: string | null; error?: string }> {
+    overrideTargetPort?: number | null;
+    resolvedZoneId?: string | null;
+}): Promise<{ synced: boolean; recordId?: string | null; target?: string; error?: string }> {
     const settings = await getRoutingSettings();
-    if (!settings.cfApiToken || !settings.cfZoneId || !settings.baseDomain) {
+    if (!settings.cfApiToken || !settings.baseDomain) {
         return { synced: false };
     }
-    const target = extractHostOnly(opts.overrideTargetHost || settings.targetHost);
-    if (!target) {
-        return { synced: false, error: 'Set Public Target Host in Admin Settings to enable Cloudflare auto-DNS.' };
+
+    const zoneRes = opts.resolvedZoneId
+        ? { zoneId: opts.resolvedZoneId }
+        : await resolveCloudflareZoneId(settings.cfApiToken, settings.baseDomain, settings.cfZoneId);
+    if (!zoneRes.zoneId) {
+        return { synced: false, error: zoneRes.error || 'Missing Cloudflare Zone ID.' };
     }
-    // If built-in hostname router is enabled on the target host, point SRV to routerPort; else server allocation port
-    const targetPort = settings.routerEnabled ? settings.routerPort : opts.port;
+
+    const parsedOverride = opts.overrideTargetHost ? parseHostAndPort(opts.overrideTargetHost) : { raw: '', host: '', port: null };
+    const relay = !parsedOverride.host ? getActiveRouterRelayEndpoint() : null;
+
+    let rawHost = parsedOverride.host || settings.targetHost || relay?.host || '';
+    let targetPort =
+        (opts.overrideTargetPort && opts.overrideTargetPort >= 1 && opts.overrideTargetPort <= 65535
+            ? opts.overrideTargetPort
+            : null) ??
+        parsedOverride.port ??
+        (settings.targetHost ? settings.targetPort : null) ??
+        (!settings.targetHost && relay ? relay.port : null) ??
+        (settings.routerEnabled ? settings.routerPort : opts.port);
+
+    if (!rawHost) {
+        return {
+            synced: false,
+            error: 'Set Public Target Host (e.g. VPS IP or playit host:port) OR enable Built-In NAT Relay (bore.pub) in Admin Settings.',
+        };
+    }
+
+    // RFC 2782 & Cloudflare forbid bare IPv4 inside SRV data.target -> map through Grey-Cloud mc-origin.<baseDomain>
+    let srvTargetHost = rawHost;
+    if (isIpv4Literal(rawHost)) {
+        const originFqdn = `mc-origin.${settings.baseDomain}`;
+        const aRes = await upsertCloudflareARecord(settings.cfApiToken, zoneRes.zoneId, originFqdn, rawHost, 120);
+        if (!aRes.ok) {
+            return { synced: false, error: `Failed to create origin A record (${originFqdn}): ${aRes.error}` };
+        }
+        srvTargetHost = originFqdn;
+    }
+
+    const cleanLabel = slugifySubdomain(opts.label) || opts.label.trim().toLowerCase();
+    const srvName = `_minecraft._tcp.${cleanLabel}.${settings.baseDomain}`;
+    const ttl = srvTargetHost.endsWith('bore.pub') ? 60 : 120;
     const payload = {
         type: 'SRV',
-        name: `_minecraft._tcp.${opts.label}.${settings.baseDomain}`,
-        ttl: 120,
+        name: srvName,
+        ttl,
         data: {
             priority: 0,
             weight: 5,
             port: Number(targetPort || 25565),
-            target,
+            target: srvTargetHost,
         },
     };
     const headers = {
@@ -470,9 +682,13 @@ export async function syncCloudflareSrvRecord(opts: {
         'Content-Type': 'application/json',
     };
     try {
-        const baseApi = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(settings.cfZoneId)}/dns_records`;
-        const isUpdate = Boolean(opts.prevRecordId);
-        const res = await fetch(isUpdate ? `${baseApi}/${encodeURIComponent(String(opts.prevRecordId))}` : baseApi, {
+        const baseApi = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneRes.zoneId)}/dns_records`;
+        let recId = String(opts.prevRecordId || '').trim();
+        if (!recId) {
+            recId = (await findExistingCloudflareSrvId(settings.cfApiToken, zoneRes.zoneId, srvName)) || '';
+        }
+        const isUpdate = Boolean(recId);
+        const res = await fetch(isUpdate ? `${baseApi}/${encodeURIComponent(recId)}` : baseApi, {
             method: isUpdate ? 'PUT' : 'POST',
             headers,
             body: JSON.stringify(payload),
@@ -480,22 +696,185 @@ export async function syncCloudflareSrvRecord(opts: {
         });
         const data = (await res.json().catch(() => ({}))) as any;
         if (!res.ok || !data?.success) {
-            // If old record was deleted manually in Cloudflare, retry once as POST
+            const cfCode = Number(data?.errors?.[0]?.code || 0);
             if (isUpdate && res.status === 404) {
-                return await syncCloudflareSrvRecord({ ...opts, prevRecordId: null });
+                return await syncCloudflareSrvRecord({ ...opts, prevRecordId: null, resolvedZoneId: zoneRes.zoneId });
+            }
+            // Error 81057 = "The record already exists" -> fetch existing record ID and update via PUT
+            if (!isUpdate && cfCode === 81057) {
+                const found = await findExistingCloudflareSrvId(settings.cfApiToken, zoneRes.zoneId, srvName);
+                if (found) {
+                    return await syncCloudflareSrvRecord({ ...opts, prevRecordId: found, resolvedZoneId: zoneRes.zoneId });
+                }
             }
             const errMsg = data?.errors?.[0]?.message || `Cloudflare API HTTP ${res.status}`;
-            logger.warn('Cloudflare SRV sync failed', { serverId: opts.serverId, label: opts.label, err: errMsg });
+            logger.warn('Cloudflare SRV sync failed', { serverId: opts.serverId, label: cleanLabel, err: errMsg });
             return { synced: false, error: errMsg };
         }
-        const recordId = String(data.result?.id || '');
+        const recordId = String(data.result?.id || recId || '');
         if (recordId) {
             await db.execute('UPDATE servers SET cf_dns_record_id = ? WHERE id = ?', [recordId, opts.serverId]);
         }
-        return { synced: true, recordId };
+        return { synced: true, recordId, target: `${srvTargetHost}:${payload.data.port}` };
     } catch (err) {
         return { synced: false, error: (err as Error).message };
     }
+}
+
+export interface BulkDnsSyncResult {
+    ok: boolean;
+    baseDomain: string;
+    resolvedZoneId: string;
+    effectiveTarget: string | null;
+    wildcardSynced: boolean;
+    total: number;
+    synced: number;
+    failed: number;
+    errors: string[];
+}
+
+/**
+ * Syncs wildcard A record (when target is Public IPv4 on default port 25565) AND all servers'
+ * `_minecraft._tcp.<subdomain>.<baseDomain>` SRV records to Cloudflare in one click!
+ */
+export async function syncAllServerCloudflareDns(opts?: {
+    overrideTargetHost?: string | null;
+    overrideTargetPort?: number | null;
+}): Promise<BulkDnsSyncResult> {
+    await backfillExistingServerSubdomains();
+    const settings = await getRoutingSettings(true);
+    const baseDomain = settings.baseDomain;
+    if (!settings.cfApiToken) {
+        return {
+            ok: false,
+            baseDomain,
+            resolvedZoneId: settings.cfZoneId,
+            effectiveTarget: null,
+            wildcardSynced: false,
+            total: 0,
+            synced: 0,
+            failed: 0,
+            errors: ['Cloudflare DNS API Token is not configured yet.'],
+        };
+    }
+    if (!baseDomain) {
+        return {
+            ok: false,
+            baseDomain: '',
+            resolvedZoneId: settings.cfZoneId,
+            effectiveTarget: null,
+            wildcardSynced: false,
+            total: 0,
+            synced: 0,
+            failed: 0,
+            errors: ['Base Play Domain is empty (e.g. hellsmp.dpdns.org).'],
+        };
+    }
+
+    const zoneRes = await resolveCloudflareZoneId(settings.cfApiToken, baseDomain, settings.cfZoneId);
+    if (!zoneRes.zoneId) {
+        return {
+            ok: false,
+            baseDomain,
+            resolvedZoneId: '',
+            effectiveTarget: null,
+            wildcardSynced: false,
+            total: 0,
+            synced: 0,
+            failed: 0,
+            errors: [zoneRes.error || 'Could not resolve Cloudflare Zone ID.'],
+        };
+    }
+
+    const parsedOverride = opts?.overrideTargetHost ? parseHostAndPort(opts.overrideTargetHost) : { raw: '', host: '', port: null };
+    const relay = !parsedOverride.host ? getActiveRouterRelayEndpoint() : null;
+    const effectiveHost = parsedOverride.host || settings.targetHost || relay?.host || '';
+    const effectivePort =
+        opts?.overrideTargetPort ??
+        parsedOverride.port ??
+        (settings.targetHost ? settings.targetPort : null) ??
+        (!settings.targetHost && relay ? relay.port : null) ??
+        (settings.routerEnabled ? settings.routerPort : null);
+
+    if (!effectiveHost) {
+        return {
+            ok: false,
+            baseDomain,
+            resolvedZoneId: zoneRes.zoneId,
+            effectiveTarget: null,
+            wildcardSynced: false,
+            total: 0,
+            synced: 0,
+            failed: 0,
+            errors: [
+                'No target configured yet. Enter a Public Target Host (VPS IP or playit.gg host:port) OR turn ON Built-In Free NAT Relay (bore.pub).',
+            ],
+        };
+    }
+
+    const errors: string[] = [];
+    let wildcardSynced = false;
+    if (isIpv4Literal(effectiveHost)) {
+        // Also ensure wildcard `*.<baseDomain>` Grey-Cloud A record exists so default-port 25565 joins work instantly!
+        const wc = await upsertCloudflareARecord(settings.cfApiToken, zoneRes.zoneId, `*.${baseDomain}`, effectiveHost, 120);
+        if (wc.ok) wildcardSynced = true;
+        else errors.push(`Wildcard *.${baseDomain}: ${wc.error}`);
+    }
+
+    const servers = await db.query<{
+        id: number;
+        subdomain: string | null;
+        cf_dns_record_id: string | null;
+        port: number | null;
+    }>(
+        `SELECT s.id, s.subdomain, s.cf_dns_record_id, a.port
+         FROM servers s
+         LEFT JOIN allocations a ON a.id = s.allocation_id
+         WHERE s.subdomain IS NOT NULL AND TRIM(s.subdomain) != ''
+         ORDER BY s.id ASC`
+    );
+
+    let synced = 0;
+    let failed = 0;
+    for (const s of servers) {
+        const label = String(s.subdomain || '').trim();
+        if (!label) continue;
+        const r = await syncCloudflareSrvRecord({
+            serverId: Number(s.id),
+            label,
+            port: Number(s.port || 25565),
+            prevRecordId: s.cf_dns_record_id,
+            overrideTargetHost: effectiveHost,
+            overrideTargetPort: effectivePort,
+            resolvedZoneId: zoneRes.zoneId,
+        });
+        if (r.synced) synced++;
+        else {
+            failed++;
+            if (r.error && errors.length < 5) errors.push(`${label}.${baseDomain}: ${r.error}`);
+        }
+    }
+
+    const effectiveTarget = effectivePort ? `${effectiveHost}:${effectivePort}` : effectiveHost;
+    logger.info('Bulk Cloudflare subdomain DNS sync completed', {
+        baseDomain,
+        effectiveTarget,
+        wildcardSynced,
+        total: servers.length,
+        synced,
+        failed,
+    });
+    return {
+        ok: failed === 0 && (synced > 0 || wildcardSynced || servers.length === 0),
+        baseDomain,
+        resolvedZoneId: zoneRes.zoneId,
+        effectiveTarget,
+        wildcardSynced,
+        total: servers.length,
+        synced,
+        failed,
+        errors,
+    };
 }
 
 export async function deleteCloudflareSrvRecord(recordId?: string | null): Promise<void> {

@@ -186,11 +186,30 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
     const [playTargetHost, setPlayTargetHost] = useState('');
     const [mcRouterEnabled, setMcRouterEnabled] = useState(false);
     const [mcRouterPort, setMcRouterPort] = useState('25565');
+    const [mcRouterAutoBore, setMcRouterAutoBore] = useState(false);
     const [cfZoneId, setCfZoneId] = useState('');
     const [cfApiToken, setCfApiToken] = useState('');
     const [hasCfToken, setHasCfToken] = useState(false);
     const [clearCfToken, setClearCfToken] = useState(false);
-    const [routerStatus, setRouterStatus] = useState<{ running?: boolean; port?: number; activeConnections?: number; lastError?: string | null } | null>(null);
+    const [syncingDns, setSyncingDns] = useState(false);
+    const [dnsSyncSummary, setDnsSyncSummary] = useState<{
+        ok: boolean;
+        effectiveTarget?: string | null;
+        wildcardSynced?: boolean;
+        total?: number;
+        synced?: number;
+        failed?: number;
+        errors?: string[];
+    } | null>(null);
+    const [routerStatus, setRouterStatus] = useState<{
+        running?: boolean;
+        port?: number;
+        activeConnections?: number;
+        lastError?: string | null;
+        relayActive?: boolean;
+        relayEndpoint?: string | null;
+        relayError?: string | null;
+    } | null>(null);
 
     useEffect(() => {
         if (!addSrvOpen) {
@@ -373,9 +392,10 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                     setWatchdogStatus(r?.watchdogStatus || null);
                     if (r?.routing) {
                         setPlayBaseDomain(r.routing.baseDomain || '');
-                        setPlayTargetHost(r.routing.targetHost || '');
+                        setPlayTargetHost(r.routing.targetRaw || r.routing.targetHost || '');
                         setMcRouterEnabled(Boolean(r.routing.routerEnabled));
                         setMcRouterPort(String(r.routing.routerPort || 25565));
+                        setMcRouterAutoBore(Boolean(r.routing.routerAutoBore));
                         setCfZoneId(r.routing.cfZoneId || '');
                         setHasCfToken(Boolean(r.routing.hasCfToken));
                         setCfApiToken('');
@@ -642,6 +662,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                               playTargetHost: playTargetHost.trim(),
                               mcRouterEnabled,
                               mcRouterPort: Number(mcRouterPort) || 25565,
+                              mcRouterAutoBore,
                               cfZoneId: cfZoneId.trim(),
                               ...(cfApiToken.trim() ? { cfApiToken: cfApiToken.trim() } : {}),
                               ...(clearCfToken ? { clearCfToken: true } : {}),
@@ -651,19 +672,51 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
             });
             if (res?.routing) {
                 setPlayBaseDomain(res.routing.baseDomain || '');
-                setPlayTargetHost(res.routing.targetHost || '');
+                setPlayTargetHost(res.routing.targetRaw || res.routing.targetHost || '');
                 setMcRouterEnabled(Boolean(res.routing.routerEnabled));
                 setMcRouterPort(String(res.routing.routerPort || 25565));
+                setMcRouterAutoBore(Boolean(res.routing.routerAutoBore));
+                if (res.routing.cfZoneId !== undefined) setCfZoneId(res.routing.cfZoneId || '');
                 setHasCfToken(Boolean(res.routing.hasCfToken));
                 setCfApiToken('');
                 setClearCfToken(false);
             }
             if (res?.routerStatus) setRouterStatus(res.routerStatus);
+            if (res?.dnsSync) setDnsSyncSummary(res.dnsSync);
             onSiteUpdated?.(finalName, appLogo.trim());
             document.title = finalName;
-            toast.success('Branding, subdomain routing & panel settings saved!');
+            if (res?.dnsSync?.ok) {
+                toast.success(
+                    `Saved! Synced ${res.dnsSync.synced}/${res.dnsSync.total} server subdomain(s) to Cloudflare (${res.dnsSync.effectiveTarget}).`
+                );
+            } else if (res?.dnsSync && !res.dnsSync.ok && res.dnsSync.errors?.[0]) {
+                toast.success('Settings saved! Check Cloudflare DNS sync warning below.');
+            } else {
+                toast.success('Branding, subdomain routing & panel settings saved!');
+            }
         } catch (err: any) {
             toast.error(err?.message || 'Failed to save settings.');
+        }
+    };
+
+    const handleSyncAllCloudflareDns = async () => {
+        setSyncingDns(true);
+        try {
+            const res = await apiRequest<any>('/api/admin/network/sync-dns', { method: 'POST' });
+            setDnsSyncSummary(res);
+            if (res?.cfZoneId) setCfZoneId(res.cfZoneId);
+            if (res?.routerStatus) setRouterStatus(res.routerStatus);
+            toast.success(
+                `Cloudflare DNS synced: ${res?.synced ?? 0}/${res?.total ?? 0} server(s) → ${res?.effectiveTarget || 'target'}${res?.wildcardSynced ? ' (+ wildcard * A)' : ''}!`
+            );
+        } catch (err: any) {
+            const data = err?.data;
+            if (data && typeof data === 'object') {
+                setDnsSyncSummary(data);
+            }
+            toast.error(data?.errors?.[0] || err?.message || 'Cloudflare DNS sync failed.');
+        } finally {
+            setSyncingDns(false);
         }
     };
 
@@ -1364,10 +1417,10 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                     />
                                 </div>
                                 <div>
-                                    <label className="ac-label">Public Target Host / VPS IP (shown in DNS guide)</label>
+                                    <label className="ac-label">Public Target Host / Playit `host:port` / VPS IP</label>
                                     <input
                                         className="ac-input ac-mono"
-                                        placeholder="e.g. 203.0.113.10 or play.pinehut.dpdns.org"
+                                        placeholder="203.0.113.10 OR my-tunnel.gl.joinmc.link:31415 (blank = Auto-Bore)"
                                         value={playTargetHost}
                                         onChange={(e) => setPlayTargetHost(e.target.value)}
                                     />
@@ -1377,7 +1430,7 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                 <div>
                                     <div style={{ fontWeight: 600, fontSize: 13 }}>Enable Built-In Minecraft Java Hostname Router</div>
                                     <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>
-                                        Listens on TCP port {mcRouterPort || '25565'} and forwards <code className="ac-mono">hellsmp.{playBaseDomain || 'yourdomain.com'}</code> to the right local or remote NAT node automatically. (Make sure no single MC server is already bound to that same port.)
+                                        Listens on TCP port {mcRouterPort || '25565'} and forwards <code className="ac-mono">&lt;servername&gt;.{playBaseDomain || 'yourdomain.com'}</code> to the right local or remote NAT node automatically. (Tip: if a server already uses 25565 and you use Playit/Auto-Bore, set Router Port to <code className="ac-mono">25560</code>!)
                                     </div>
                                 </div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
@@ -1389,30 +1442,62 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                         max={65535}
                                         value={mcRouterPort}
                                         onChange={(e) => setMcRouterPort(e.target.value)}
-                                        title="Router TCP Port (default 25565)"
+                                        title="Router TCP Port (default 25565, or 25560 with NAT relay)"
                                     />
                                     <button type="button" className={`ac-switch ${mcRouterEnabled ? 'on' : ''}`} onClick={() => setMcRouterEnabled((v) => !v)} aria-label="Toggle Minecraft Hostname Router" />
                                 </div>
                             </div>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 12px', borderRadius: 10, background: 'rgba(56,189,248,0.06)', border: '1px solid rgba(56,189,248,0.25)' }}>
+                                <div>
+                                    <div style={{ fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                        Built-In Free NAT Relay (bore.pub → MC Router)
+                                        {routerStatus?.relayEndpoint && (
+                                            <span className="ac-badge ac-badge-running ac-mono" style={{ fontSize: 10 }}>
+                                                Relay: {routerStatus.relayEndpoint}
+                                            </span>
+                                        )}
+                                        {!routerStatus?.relayEndpoint && mcRouterAutoBore && routerStatus?.relayError && (
+                                            <span className="ac-badge ac-badge-warn" style={{ fontSize: 10 }}>
+                                                {routerStatus.relayError}
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div style={{ fontSize: 11.5, color: 'var(--ac-muted)' }}>
+                                        For NAT VPSes with <strong>NO public IP / NO playit.gg</strong>: opens 1 free TCP tunnel to the router and auto-updates every server&apos;s <code className="ac-mono">&lt;name&gt;.{playBaseDomain || 'yourdomain.com'}</code> Cloudflare SRV record (leave Public Target Host blank to use this).
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    className={`ac-switch ${mcRouterAutoBore ? 'on' : ''}`}
+                                    onClick={() => {
+                                        setMcRouterAutoBore((v) => {
+                                            const next = !v;
+                                            if (next) setMcRouterEnabled(true);
+                                            return next;
+                                        });
+                                    }}
+                                    aria-label="Toggle Built-In Free NAT Relay"
+                                />
+                            </div>
                             <div className="ac-grid-2" style={{ gap: 10 }}>
                                 <div>
-                                    <label className="ac-label">Cloudflare Zone ID (optional — auto SRV sync)</label>
+                                    <label className="ac-label">Cloudflare Zone ID (optional — auto-detected from token!)</label>
                                     <input
                                         className="ac-input ac-mono"
-                                        placeholder="Leave blank if using wildcard *.domain A record"
+                                        placeholder="Auto-detected automatically when API Token is saved"
                                         value={cfZoneId}
                                         onChange={(e) => setCfZoneId(e.target.value)}
                                     />
                                 </div>
                                 <div>
                                     <label className="ac-label">
-                                        Cloudflare DNS API Token {hasCfToken && !clearCfToken ? <span style={{ color: '#4ade80' }}>(Saved · Encrypted)</span> : '(optional)'}
+                                        Cloudflare DNS API Token {hasCfToken && !clearCfToken ? <span style={{ color: '#4ade80' }}>(Saved · Encrypted)</span> : '(required for auto-DNS)'}
                                     </label>
                                     <div style={{ display: 'flex', gap: 6 }}>
                                         <input
                                             type="password"
                                             className="ac-input ac-mono"
-                                            placeholder={hasCfToken && !clearCfToken ? '•••••••• (enter new to replace)' : 'Zone:DNS:Edit token'}
+                                            placeholder={hasCfToken && !clearCfToken ? '•••••••• (enter new to replace)' : 'Zone:DNS:Edit + Zone:Read token'}
                                             value={cfApiToken}
                                             onChange={(e) => {
                                                 setCfApiToken(e.target.value);
@@ -1427,11 +1512,54 @@ export const AdminView: React.FC<Props> = ({ user, initialTab = 'overview', onOp
                                     </div>
                                 </div>
                             </div>
-                            <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', padding: '8px 11px', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid var(--ac-border)', lineHeight: 1.55 }}>
-                                <strong>One-Time Wildcard DNS Setup:</strong> In Cloudflare DNS for{' '}
-                                <code className="ac-mono">{playBaseDomain || 'yourdomain.com'}</code>, add{' '}
-                                <code className="ac-mono">A  *  →  {playTargetHost || 'YOUR_VPS_PUBLIC_IP'}</code> with{' '}
-                                <strong style={{ color: '#fde68a' }}>Proxy: OFF (Grey Cloud ☁️ DNS Only)</strong>. Orange Cloud blocks Minecraft TCP traffic.
+                            {hasCfToken && !clearCfToken && (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                                    <button
+                                        type="button"
+                                        className="ac-btn ac-btn-xs"
+                                        disabled={syncingDns}
+                                        onClick={() => void handleSyncAllCloudflareDns()}
+                                        style={{ borderColor: 'rgba(52,211,153,0.45)', color: '#a7f3d0' }}
+                                    >
+                                        <RefreshCw size={12} className={syncingDns ? 'ac-spin' : ''} />{' '}
+                                        {syncingDns ? 'Syncing all subdomains to Cloudflare…' : 'Sync All Existing Server Subdomains to Cloudflare DNS'}
+                                    </button>
+                                    <span style={{ fontSize: 11, color: 'var(--ac-muted)' }}>
+                                        New servers &amp; renames also sync automatically!
+                                    </span>
+                                </div>
+                            )}
+                            {dnsSyncSummary && (
+                                <div
+                                    style={{
+                                        fontSize: 11.5,
+                                        padding: '8px 11px',
+                                        borderRadius: 8,
+                                        border: `1px solid ${dnsSyncSummary.ok ? 'rgba(52,211,153,0.4)' : 'rgba(251,191,36,0.45)'}`,
+                                        background: dnsSyncSummary.ok ? 'rgba(16,185,129,0.08)' : 'rgba(245,158,11,0.08)',
+                                        color: dnsSyncSummary.ok ? '#a7f3d0' : '#fde68a',
+                                    }}
+                                >
+                                    {dnsSyncSummary.ok ? (
+                                        <>
+                                            ✓ Synced <strong>{dnsSyncSummary.synced}/{dnsSyncSummary.total}</strong> subdomain SRV record(s) →{' '}
+                                            <code className="ac-mono">{dnsSyncSummary.effectiveTarget}</code>
+                                            {dnsSyncSummary.wildcardSynced ? ' (+ wildcard * A Grey Cloud)' : ''}. Players can join{' '}
+                                            <code className="ac-mono">&lt;name&gt;.{playBaseDomain || 'domain'}</code> with no port!
+                                        </>
+                                    ) : (
+                                        <>
+                                            ⚠ DNS Sync: {dnsSyncSummary.synced ?? 0}/{dnsSyncSummary.total ?? 0} synced.{' '}
+                                            {dnsSyncSummary.errors?.[0] || 'Check API token permissions (Zone:Read + Zone:DNS:Edit).'}
+                                        </>
+                                    )}
+                                </div>
+                            )}
+                            <div style={{ fontSize: 11.5, color: 'var(--ac-muted)', padding: '8px 11px', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid var(--ac-border)', lineHeight: 1.6 }}>
+                                <strong>Auto-Subdomain Works on ANY VPS (pick 1):</strong>
+                                <br />• <strong>Public IP VPS:</strong> Enter VPS IPv4 + save CF Token (auto-creates <code className="ac-mono">A * → IP</code> <strong style={{ color: '#fde68a' }}>Grey Cloud ☁️ DNS Only</strong>).
+                                <br />• <strong>NAT VPS + playit.gg:</strong> Point 1 playit.gg TCP tunnel → <code className="ac-mono">127.0.0.1:{mcRouterPort || '25565'}</code>, paste <code className="ac-mono">xxx.gl.joinmc.link:PORT</code> above + save CF Token.
+                                <br />• <strong>NAT VPS (Free, Zero Playit):</strong> Leave Target Host blank, turn <strong>ON</strong> both Router + <strong>Free NAT Relay (bore.pub)</strong> + save CF Token!
                             </div>
                         </div>
                         )}

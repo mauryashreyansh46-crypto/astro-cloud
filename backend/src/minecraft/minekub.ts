@@ -1066,7 +1066,7 @@ export async function stopServerCfTunnel(serverUuid: string, skipDbUpdate = fals
 /**
  * Non-blocking async download & extraction of `bore` v0.6.0 (replaces blocking execSync).
  */
-async function ensureBoreBinary(): Promise<string> {
+export async function ensureBoreBinary(): Promise<string> {
     if (process.platform === 'win32') return 'bore';
     const binDir = path.resolve(process.cwd(), 'runtime/bin');
     const borePath = path.join(binDir, 'bore');

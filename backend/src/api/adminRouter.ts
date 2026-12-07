@@ -8,7 +8,7 @@ import { db } from '../database/connection';
 import { discoverJavaRuntimes } from '../minecraft/java';
 import { ensureCsrfCookie, requireAdmin, sha256Hex } from '../middleware/auth';
 import { invalidateMcRouterCache } from '../network/mcSubdomainRouter';
-import { checkServerIdentityAvailable } from '../network/subdomains';
+import { checkServerIdentityAvailable, syncCloudflareSrvRecord } from '../network/subdomains';
 import { processManager } from '../processes/ServerProcessManager';
 import { gravatarUrl } from './transformers';
 
@@ -502,6 +502,7 @@ router.post('/servers/new', async (req: Request, res: Response) => {
     const serverId = resIns.insertId;
     await db.execute('UPDATE allocations SET server_id = ? WHERE id = ?', [serverId, alloc.id]);
     invalidateMcRouterCache();
+    void syncCloudflareSrvRecord({ serverId, label: idCheck.label, port: Number(alloc.port || 25565) }).catch(() => {});
 
     // Populate server_variables from egg_variables
     const eggVars = await db.query<any>('SELECT * FROM egg_variables WHERE egg_id = ?', [egg.id]);

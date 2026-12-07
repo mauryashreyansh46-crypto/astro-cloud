@@ -383,7 +383,11 @@ export const ServerWorkspace: React.FC<Props> = ({ serverId, onBack }) => {
         try {
             const res = await apiRequest<any>(`/api/client/servers/${serverId}/network/bore`, { method: 'POST' });
             const ep = res?.endpoint || res?.address;
-            toast.success(ep ? `Direct Cracked + Online IP ready: ${ep}` : 'Direct Bore TCP tunnel started!');
+            if (res?.dnsSynced && res?.fqdn) {
+                toast.success(`Live! Join via ${res.fqdn} (no port) — or direct ${ep}`);
+            } else {
+                toast.success(ep ? `Direct Cracked + Online IP ready: ${ep}` : 'Direct Bore TCP tunnel started!');
+            }
             if (ep) setDomainInfo((prev: any) => ({ ...(prev || {}), boreEndpoint: ep, boreActive: true }));
         } catch (err: any) {
             toast.error(err?.message || 'Could not start Bore TCP tunnel.');

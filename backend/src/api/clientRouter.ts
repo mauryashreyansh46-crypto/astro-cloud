@@ -25,6 +25,8 @@ import {
     deleteCloudflareSrvRecord,
     formatSubdomainFqdn,
     getRoutingSettings,
+    parseHostAndPort,
+    slugifySubdomain,
     syncCloudflareSrvRecord,
     verifyDomainDns,
 } from '../network/subdomains';
@@ -1951,7 +1953,39 @@ router.post('/servers/:server/settings/rename', requireServerAccess('settings.re
         );
         return;
     }
-    await db.execute('UPDATE servers SET name = ?, description = ? WHERE id = ?', [name, description, req.server!.id]);
+    const oldName = String(req.server!.name || '');
+    const oldSub = String(req.server!.subdomain || '').trim().toLowerCase();
+    const shouldAutoSyncSub = !oldSub || oldSub === slugifySubdomain(oldName);
+    let nextSub = oldSub;
+    if (shouldAutoSyncSub) {
+        const candidateCheck = await checkServerIdentityAvailable({
+            name,
+            subdomain: slugifySubdomain(name),
+            excludeServerId: req.server!.id,
+            reqHost: getRequestHost(req),
+        });
+        if (candidateCheck.ok && candidateCheck.label && candidateCheck.label !== oldSub) {
+            nextSub = candidateCheck.label;
+        }
+    }
+    if (nextSub && nextSub !== oldSub) {
+        await db.execute('UPDATE servers SET name = ?, description = ?, subdomain = ? WHERE id = ?', [
+            name,
+            description,
+            nextSub,
+            req.server!.id,
+        ]);
+        invalidateMcRouterCache();
+        const alloc = await db.queryOne<{ port: number }>('SELECT port FROM allocations WHERE id = ?', [req.server!.allocation_id]);
+        void syncCloudflareSrvRecord({
+            serverId: req.server!.id,
+            label: nextSub,
+            port: Number(alloc?.port || 25565),
+            prevRecordId: req.server!.cf_dns_record_id || null,
+        }).catch(() => {});
+    } else {
+        await db.execute('UPDATE servers SET name = ?, description = ? WHERE id = ?', [name, description, req.server!.id]);
+    }
     await logActivity({
         event: 'server:settings.rename',
         ip: req.ip,
@@ -2645,6 +2679,26 @@ router.delete('/servers/:server/network/cf-tunnel', requireServerAccess('file.up
     res.status(204).end();
 });
 
+async function autoSyncBoreToCloudflareSrv(server: any, endpoint?: string | null, reqHost?: string | null) {
+    const parsed = parseHostAndPort(endpoint || '');
+    const sub = String(server?.subdomain || '').trim().toLowerCase();
+    if (!parsed.host || !parsed.port || !sub) return { fqdn: null, dnsSynced: false, dnsError: undefined };
+    const routing = await getRoutingSettings(false, reqHost);
+    const fqdn = routing.baseDomain ? formatSubdomainFqdn(sub, routing.baseDomain) : null;
+    if (!routing.cfApiToken || !routing.baseDomain) {
+        return { fqdn, dnsSynced: false, dnsError: undefined };
+    }
+    const r = await syncCloudflareSrvRecord({
+        serverId: Number(server.id),
+        label: sub,
+        port: parsed.port,
+        prevRecordId: server.cf_dns_record_id || null,
+        overrideTargetHost: parsed.host,
+        overrideTargetPort: parsed.port,
+    }).catch((err: Error) => ({ synced: false, error: err.message }));
+    return { fqdn, dnsSynced: Boolean(r.synced), dnsError: r.error };
+}
+
 router.post('/servers/:server/network/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
     const server = req.server!;
     const alloc = await db.queryOne<any>('SELECT port FROM allocations WHERE id = ?', [server.allocation_id]);
@@ -2652,13 +2706,18 @@ router.post('/servers/:server/network/bore', requireServerAccess('file.update'),
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
         try {
-            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/minekube/bore`, { port }));
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/bore`, { port });
+            const ep = out?.endpoint || out?.address || null;
+            const dns = await autoSyncBoreToCloudflareSrv(server, ep, getRequestHost(req));
+            res.json({ ...out, ...dns });
         } catch (err) {
             res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
         }
         return;
     }
-    res.json(await startCrackedBoreTunnel(server.uuid, port));
+    const out = await startCrackedBoreTunnel(server.uuid, port);
+    const dns = await autoSyncBoreToCloudflareSrv(server, out?.endpoint, getRequestHost(req));
+    res.json({ ...out, ...dns });
 });
 
 router.delete('/servers/:server/network/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
@@ -2717,14 +2776,18 @@ router.post('/servers/:server/minekube/bore', requireServerAccess('file.update')
     const node = await getNodeForServer(server.node_id);
     if (isRemoteNode(node)) {
         try {
-            res.json(await callRemoteNode(node!, 'POST', `/agent/servers/${server.uuid}/minekube/bore`, { port }));
+            const out = await callRemoteNode<any>(node!, 'POST', `/agent/servers/${server.uuid}/minekube/bore`, { port });
+            const ep = out?.endpoint || out?.address || null;
+            const dns = await autoSyncBoreToCloudflareSrv(server, ep, getRequestHost(req));
+            res.json({ ...out, ...dns });
         } catch (err) {
             res.status(502).json(formatApiError(502, 'RemoteNodeException', (err as Error).message));
         }
         return;
     }
     const out = await startCrackedBoreTunnel(server.uuid, port);
-    res.json(out);
+    const dns = await autoSyncBoreToCloudflareSrv(server, out?.endpoint, getRequestHost(req));
+    res.json({ ...out, ...dns });
 });
 
 router.delete('/servers/:server/minekube/bore', requireServerAccess('file.update'), async (req: Request, res: Response) => {
